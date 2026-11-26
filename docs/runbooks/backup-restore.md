@@ -1,0 +1,106 @@
+# Runbook — backup and restore
+
+Backups are a separate script, not in-process. The shape deliberately matches the
+existing SQLite projects (`staticsend/backup.sh`), so operational habits carry over.
+
+## Non-negotiable facts
+
+1. **The database is encrypted with a key that is not in the file.** Losing
+   `CAFF_DB_KEY` is permanent, total loss of every backup you hold. The key belongs in
+   a password manager *and* wherever Coolify stores secrets — two independent copies,
+   neither of them in this repo, neither of them in the bucket.
+2. **Never `cp` a live database.** Copying `.db` without checkpointing the WAL captures
+   a torn state. Use `sqlite3 .backup` (or `VACUUM INTO`), which goes through the live
+   connection and therefore produces a consistent, correctly-encrypted copy.
+3. **A backup that has never been restored is not a backup.** The restore drill is part
+   of M1's acceptance, and is repeated in M13 against the real bucket.
+4. **Uploaded statement PDFs and receipts live next to the DB.** If they are stored
+   unencrypted on the volume, the backup inherits that, and the threat model in
+   `requirements.md` S11 must say so explicitly. Do not back up an encrypted DB and an
+   unencrypted set of PDFs and call the result "encrypted backups".
+
+## What is backed up
+
+| Path | What | Encryption |
+|---|---|---|
+| `/data/*.db` (+ `-wal`, `-shm`) | The database | Encrypted at rest (ADR-002) |
+| `/data/blobs/` | Statement PDFs, receipts | **Decide and document** (S11) |
+| `/data/certs/` (if any) | Nothing yet | — |
+
+## Script outline (`scripts/backup.sh`)
+
+Same skeleton as `staticsend/backup.sh`, adapted:
+
+```bash
+#!/bin/bash
+set -euo pipefail
+
+# 1. Validate env: S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY, DATABASE_PATH
+# 2. Monitor ping "start" (Cronivore or equivalent), with a failure trap
+# 3. sqlite3 "$DATABASE_PATH" ".backup '$STAGE/app.db'"      # consistent copy
+# 4. Copy /data/blobs into the staging dir
+# 5. tar -czf archive.tar.gz -C "$STAGE" .                   # code + blobs together
+# 6. aws s3 cp archive "s3://$BUCKET/caff-invoices-backup-$(date +%F-%H%M%S).tar.gz"
+# 7. Prune backups older than RETENTION_DAYS
+# 8. Monitor ping "success"
+```
+
+Notes carried over from the sibling script because they were learned the hard way:
+
+- Set `AWS_CONFIG_FILE` with
+  `request_checksum_calculation = when_required` /
+  `response_checksum_validation = when_required`. Newer AWS CLI versions otherwise
+  fail against StorJ with a Content-Length/checksum error.
+- `aws-cli` must be present in the runtime image (or the backup container).
+- `curl -fsS --retry 3` for the monitor ping so a flaky network does not page you.
+- Trap on `ERR` and ping a **failure** with the line number. A backup that silently
+  stops running is the normal failure mode, and the monitor is the only thing that
+  catches it.
+
+## Restore drill (run this, do not just read it)
+
+```bash
+# 1. Fetch the newest archive
+aws s3 ls "s3://$BUCKET/" --endpoint-url "$S3_ENDPOINT" | sort | tail -1
+aws s3 cp "s3://$BUCKET/<archive>" /tmp/ --endpoint-url "$S3_ENDPOINT"
+
+# 2. Unpack to a scratch dir — never over the live volume
+mkdir -p /tmp/restore && tar -xzf /tmp/<archive> -C /tmp/restore
+
+# 3. Prove the key opens it and the data is intact
+CAFF_DB_KEY=... ./caff-invoices --db /tmp/restore/app.db healthcheck   # must exit 0
+sqlite3 -readonly /tmp/restore/app.db \
+  "select 'customers', count(*) from customers
+   union all select 'invoices', count(*) from invoices
+   union all select 'payments', count(*) from payments
+   union all select 'bank_transactions', count(*) from bank_transactions;"
+
+# 4. Prove a WRONG key fails closed (does not silently create an empty DB)
+CAFF_DB_KEY=0000... ./caff-invoices --db /tmp/restore/app.db healthcheck
+#   must exit non-zero, and /tmp/restore/app.db must still be the same size
+
+# 5. Prove the restored DB is usable, not just readable
+#    Point a scratch instance at it, log in, open an invoice, render a PDF.
+```
+
+Record the observed output and date in `PROGRESS.md` under M1, and again under M13.
+
+## Restore into production
+
+1. Stop the `serve` and `worker` processes (Coolify: stop the app, so nothing writes).
+2. Move the current `/data` aside — do not delete it. You may need to recover a
+   single invoice from it.
+3. Unpack the archive into `/data`, owned by the runtime uid (`65532` in the
+   distroless image, or whatever the Dockerfile sets).
+4. Start. `/healthz` must be green, which proves the key matches the file.
+5. Verify row counts against the pre-restore numbers you wrote down.
+6. Only then delete the old `/data` directory.
+
+## Retention
+
+Default 30 days of daily backups. Financial records have a **five-year** ATO
+record-keeping requirement, so the bucket needs a monthly-longer-term tier: keep
+monthly backups for seven years (e.g. S3 lifecycle rule to colder storage, or a
+separate monthly prefix that the prune script never touches).
+
+**Do not let a 30-day retention policy delete the only copy of a financial year.**

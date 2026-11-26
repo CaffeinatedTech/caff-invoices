@@ -1,0 +1,380 @@
+# Requirements — caff-invoices
+
+Single-user invoicing, expense tracking and bank reconciliation for an Australian
+business. Status: **draft for approval**. This document is the spec; if code and this
+document disagree, one of them is a bug. Update this file when behaviour changes.
+
+---
+
+## 1. Purpose and problem
+
+Running a small Australian business on invoices issued by hand, with payments recorded
+manually and reconciled against bank statements by eye. The goal is not to build a
+general accounting package — it is to remove the copy-paste, guarantee the invoice
+numbering is never wrong or duplicated, and make the monthly reconcile a ten-minute job
+instead of an evening.
+
+The system is the **system of record for invoices and payments**. It is *not* the
+system of record for the bank: statements arrive as PDFs and are treated as external,
+authoritative evidence that is compared against what the business believes.
+
+## 2. Target user and operating context
+
+- **Exactly one user.** No teams, roles, permissions, sharing, or multi-tenancy.
+- The user is also the business owner and the person who issues and chases invoices.
+- Accessed from a laptop and occasionally a phone, over the public internet, behind TLS.
+- Runs in one container on a Coolify host, with a private registry for images.
+- Australian context: GST, tax invoices, financial year 1 July – 30 June.
+
+## 3. Non-goals (v1)
+
+Recorded so they are not invented later:
+
+- Multi-currency. AUD only. (Store a currency column anyway; hardcode `AUD`.)
+- Multi-user, roles, or audit-per-user.
+- Payroll, STP, superannuation.
+- BAS/IAS preparation or lodgement, ATO integration.
+- Bank API feeds. Statements arrive as PDF (or CSV) and are parsed. See
+  `research/bank-statement-parsing.md`.
+- Payment gateways, card processing, "pay now" links.
+- Inventory, stock levels, billable time tracking.
+- Quotes/estimates. (If needed later, invoices and quotes share a document core.)
+- Customer-facing portal, or anything a customer logs into.
+- Public API. The only network surface is the authenticated web UI.
+- Open banking / CDR, in any form.
+
+## 4. Glossary
+
+| Term | Meaning here |
+|---|---|
+| **Tax invoice** | An invoice meeting ATO requirements. Has ABN, GST amount, the words "Tax invoice". |
+| **Financial year (FY)** | 1 July to 30 June. `FY2026-27` = 2026-07-01 .. 2027-06-30. |
+| **GST** | Australian Goods and Services Tax. Rate 10%, i.e. 1/11 of a GST-inclusive price. |
+| **Recurring invoice** | A template that generates a real invoice on a schedule. |
+| **Reconciliation** | Matching a bank statement transaction to a recorded payment, or classifying it as an expense/transfer. |
+| **Statement** | A PDF the bank issues. Authoritative, self-validating (opening + movements = closing). |
+| **Ledger** | Only this app's own records. Nothing else in this document calls the bank's ledger. |
+
+## 5. Functional requirements
+
+### F1 — Authentication, sessions and access control
+
+- **F1.1** Exactly one account exists. The app must not serve any authenticated route
+  until that account exists. First run bootstraps it via a CLI subcommand taking the
+  password from stdin/env, never a command-line argument, never a GET screen with a
+  default password.
+- **F1.2** Passwords are hashed with Argon2id (`golang.org/x/crypto/argon2`), parameters
+  recorded in config with sane minimums, and rehash-on-login when parameters change.
+  Passwords are never logged, echoed, or returned.
+- **F1.3** Sessions are **server-side**: an opaque 256-bit random token
+  (`crypto/rand`) sent in a cookie; only its SHA-256 hash is stored in SQLite. A leaked
+  database cannot be replayed as a live session.
+- **F1.4** Cookie: `HttpOnly`, `Secure` (when the configured base URL is https),
+  `SameSite=Lax`, `Path=/`, and a `__Host-` prefix where the host allows it.
+- **F1.5** **The user must not be forced to log in on every visit.** Sessions have a
+  long absolute lifetime (default 30 days, configurable) *and* slide on use, so an
+  active user is never logged out. An absolute cap still forces a periodic
+  re-authentication; that is the intended trade-off.
+- **F1.6** Logout deletes the server-side session row. Logout is a POST with CSRF
+  (a GET logout is a session-fixation/CSRF foot-gun).
+- **F1.7** Every state-changing request requires a CSRF token bound to the session.
+  HTMX requests carry it via `hx-headers`, form posts via a hidden field.
+- **F1.8** Login is rate limited per client IP **and** per username, with exponential
+  backoff after repeated failures. Limits are enforced in-process; state may live in
+  SQLite so it survives a restart.
+- **F1.9** Bot mitigation on the login and bootstrap routes: a timing check (reject
+  responses that are inhumanly fast), a honeypot field, and optional Cloudflare
+  Turnstile when keys are configured. Turnstile must be **off by default** so the app
+  works self-hosted with no third-party dependency.
+- **F1.10** TOTP as an optional second factor (`crypto/hmac` + `base32`, RFC 6238).
+  Recommended on, self-hosted finance app, internet-facing. Enrollment is a settings
+  action with a single-use confirm code; recovery codes are hashes, shown once.
+  A documented `DISABLE_2FA` break-glass env var exists and logs a loud warning.
+- **F1.11** Changing the password or re-enrolling TOTP requires the current password.
+- **F1.12** All session/CSRF tokens come from `crypto/rand`. No `math/rand` anywhere.
+
+### F2 — Customers
+
+- **F2.1** Minimum viable customer is a **name**. Everything else optional, editable.
+- **F2.2** Fields: name, contact name, email(s), phone, ABN, address lines, suburb,
+  state, postcode, country (default AU), default payment terms in days (default 14),
+  notes, archived flag.
+- **F2.3** Email is validated syntactically at the boundary and stored lowercased for
+  comparison, with the original preserved for display.
+- **F2.4** Customers are archived, never hard-deleted, while referenced by an invoice.
+  Archive hides them from pickers but keeps history and PDF reissue intact.
+- **F2.5** Duplicate detection is advisory only: a warning on an exact name match, not
+  a hard block.
+
+### F3 — Vendors
+
+- **F3.1** Vendors are the expense-side counterparty. Fields: name, email, phone, ABN,
+  notes, archived.
+- **F3.2** Same archival and minimum-viable rules as customers. No invoices are issued
+  to vendors; vendors only appear on expenses.
+
+### F4 — Invoices
+
+- **F4.1** Fields: customer, invoice number, issue date, due date, line items, notes,
+  status, tax-invoice flag, currency (AUD), created/updated timestamps.
+- **F4.2** Line items: description, quantity, unit price, GST treatment
+  (`gst` / `gst-free` / `input-taxed`), and a computed line total. Quantity may be
+  fractional (hours).
+- **F4.3** Money is stored as **integer cents** in SQLite, never floats. All arithmetic
+  happens in `int64` cents or `shopspring`-style decimal-free code we own. Rounding is
+  half-up to the cent, applied at the documented point (per line, then summed) and
+  pinned by a table-driven test.
+- **F4.4** Totals: subtotal (ex GST), GST total, total (inc GST). Amount paid and amount
+  outstanding are derived from payments, never stored as independently editable columns.
+- **F4.5** Status is derived from state, not hand-set where derivable:
+  `draft` → `issued` → `part-paid` → `paid`; plus `void` and `overdue` (a function of
+  due date and outstanding amount, computed at read time). Persisting `overdue` is
+  forbidden — it goes stale.
+- **F4.6** A `draft` invoice has no number allocated. The number is allocated
+  atomically at the moment of issue (see F4.8).
+- **F4.7** Once issued, an invoice's amounts are immutable. Corrections are made by
+  voiding and reissuing, not by editing. Editing an issued invoice is a bug.
+- **F4.8** **Numbering.** Format is `<prefix><seq>` where prefix defaults to the
+  financial year of issue date (`2026-`) and seq is zero-padded (`0001`), giving
+  `2026-0001`. Allocation is a single transaction that increments a counter row and
+  returns the value; two concurrent issues can never receive the same number. Numbers
+  are never reused, and a gap is acceptable (voided invoices keep their number).
+- **F4.9** The prefix is configurable (`2026-`, `INV-2026-`, etc.). Changing the prefix
+  affects future allocations only and must never renumber history.
+- **F4.10** A tax invoice must render, at minimum: the words **"Tax invoice"**, the
+  seller's identity and ABN, the date of issue, a description of what was sold, and the
+  GST amount (or a statement that the total includes GST). For totals of $1,000 or more,
+  the buyer's identity and address. The document must also show the invoice number and
+  payment terms. A non-GST-registered mode exists that omits "Tax invoice", the ABN and
+  GST, and says "Invoice".
+
+### F5 — Payments
+
+- **F5.1** A payment records money received *against one invoice*: date, amount, method
+  (bank transfer / cash / card / other), reference, notes.
+- **F5.2** Partial payments are first class. An invoice may have many payments.
+- **F5.3** Overpayment is allowed but flagged, not silently absorbed.
+- **F5.4** Payments may exist **without** a bank transaction (the user records them
+  from memory or a remittance), which is the current workflow. Reconciliation later
+  attaches them to a statement line.
+- **F5.5** Deleting a payment is a soft delete with an audit row, because it changes
+  the invoice's outstanding balance.
+
+### F6 — Expenses
+
+- **F6.1** Fields: vendor (optional), date, amount (inc GST), GST amount, category,
+  description, reference, receipt attachment (optional), notes.
+- **F6.2** GST on an expense is stored as an amount in cents, defaulting to
+  `amount / 11` rounded half-up, and editable for GST-free purchases.
+- **F6.3** Expenses feed the profit-and-loss report. They do not need to be reconciled
+  to a bank line in v1, but carry an optional link to one (see F8).
+- **F6.4** Receipt attachments are stored as files on the data volume, referenced by
+  an opaque key, never by a user-supplied filename.
+
+### F7 — Bank statements and reconciliation
+
+- **F7.1** Statements are uploaded as PDF (see `research/bank-statement-parsing.md`).
+  A CSV import path exists as a fallback. Two institutions are in scope from the start:
+  Westpac (PDF or CSV) and Ubank (PDF or CSV).
+- **F7.2** The parser is per-institution, selected by a fingerprint of the document
+  layout, never by a hardcoded column offset. Adding an institution is a new parser
+  plus a committed fixture, not a config change.
+- **F7.3** **The parse must be proven complete before its rows are usable.** The
+  statement's own opening balance, movements and closing balance must reconcile, and
+  each row's running balance must agree with its amount. A document that fails any
+  check is quarantined: parse errors are shown to the user, and **nothing from it is
+  written to the ledger**. There is no "best effort" import.
+- **F7.4** Re-importing a statement is idempotent. Transactions are keyed on
+  `(institution, account, date, normalised description, signed amount)` plus an
+  occurrence counter for genuine same-day repeats.
+- **F7.5** Overlapping statements and re-issued statements merge without duplicates.
+  An overlap is expected, not an error.
+- **F7.6** Reconciliation is a link between a bank transaction and either a payment or
+  an expense, with a variance of zero required. A non-zero variance requires an
+  explicit adjustment record, not a fudge.
+- **F7.7** The reconciliation view lists unreconciled statement lines with a suggested
+  match, ranked by amount and date proximity. Note that **many payments have no usable
+  reference** — often just a payer name and an amount — so suggestions must never rely
+  on the reference alone, and the UI must make manual matching fast (keyboard-first).
+- **F7.8** Because payments are entered manually as they arrive (the current workflow),
+  **reconciliation is a matching exercise, not a discovery exercise.** The system must
+  not assume it is the only source of truth for what arrived.
+
+### F8 — Reports
+
+- **F8.1** **Profit and loss for an Australian financial year**, defaulting to the
+  current FY, with an explicit FY selector (`FY2025-26`, `FY2026-27`, …).
+- **F8.2** Income is reported from **issued invoices** (accrual-style, by issue date) on
+  the primary view, with unpaid and overdue amounts broken out. Payments received is a
+  separate subtotal so cash-basis figures are available without changing reports.
+  The basis is labelled on the report itself — a P&L that doesn't say accrual or cash
+  is a trap.
+- **F8.3** Expenses are grouped by category, with GST shown separately.
+- **F8.4** Net profit = income (ex GST) − expenses (ex GST). GST collected and GST
+  credited are shown as a separate, clearly non-income section.
+- **F8.5** Reports must be printable (a print stylesheet, no PDF dependency) and
+  exportable as CSV.
+- **F8.6** A simple income-by-customer and expenses-by-vendor breakdown for the same
+  period.
+
+### F9 — PDF invoices
+
+- **F9.1** Invoices are rendered to a PDF that is stored, not re-rendered on download.
+  The stored PDF is what was emailed; reissuing renders a new version and keeps the old.
+- **F9.2** Rendering is deterministic: the same invoice renders byte-identical output
+  for the same generator version (no timestamps inside the PDF beyond the invoice's own
+  dates, no random document IDs re-randomised per render).
+- **F9.3** The PDF filename is `2026-0001-<Customer>-INV.pdf` — descriptive and
+  customer-identifying. Never `invoice.pdf`.
+- **F9.4** The document embeds the business identity, ABN, bank details for payment,
+  and the tax-invoice fields from F4.10.
+- **F9.5** PDF generation must not require a browser or a Python runtime in the
+  container. See ADR-003.
+
+### F10 — Email
+
+- **F10.1** Send an invoice PDF to the customer's billing email: first send, re-send on
+  demand, and a reminder. Each send is recorded with its outcome, so "did they get it?"
+  is answerable.
+- **F10.2** Email transport is SMTP to a self-hosted Stalwart server. No ESP/API in v1;
+  the transport is behind a narrow interface so one can be added.
+- **F10.3** Message construction follows `research/email-deliverability.md` in full.
+  That document is normative for headers, subject, body, attachment naming and bounce
+  handling.
+- **F10.4** Every message carries: a proper `Message-ID` we generate and store, `Date`,
+  `MIME-Version`, `From` with the business display name, a monitored `Reply-To`, and a
+  correct envelope sender so bounces come back somewhere they are read.
+- **F10.5** Body is `multipart/alternative` (plain text + HTML) and **contains the
+  invoice substance itself** — number, amount, due date, payment details. An email
+  whose body is only "please see attached" is prohibited: it is both a deliverability
+  liability and rude.
+- **F10.6** One PDF attachment per message. Never a zip. Never password protected.
+  Attachment size kept well under 5 MB; a message over the configured ceiling fails
+  loudly rather than silently sending a truncated file.
+- **F10.7** Sending is queued and asynchronous with bounded retries and a persisted
+  state (`queued` → `sending` → `sent` / `failed`). A crash mid-send must not
+  double-send: once an SMTP acceptance is recorded, the row is never retried.
+- **F10.8** Delivery is verified by monitoring the bounce mailbox (DSN), not by
+  pretending SMTP acceptance equals inbox placement. Hard bounces mark the customer's
+  address as suspect and warn before the next send; soft bounces retry.
+- **F10.9** No open tracking, no read receipts, no tracking pixels on invoice mail.
+  It is a spam signal on transactional mail and it is creepy.
+- **F10.10** A suppression list honours explicit "stop emailing me" requests
+  immediately, and the UI refuses to send to a suppressed address until it is cleared.
+
+### F11 — Recurring invoices
+
+- **F11.1** A recurring template holds: customer, line items, notes, frequency
+  (`monthly` / `yearly`), an anchor day, next issue date, end condition (never, or
+  until a date), and an active flag.
+- **F11.2** On its due date a real invoice is created from the template, **preserving
+  the template's line items and prices at issue time** (later template edits do not
+  retroactively change issued invoices).
+- **F11.3** The generated invoice number is the next sequential number with **`R`
+  prepended** — e.g. next available is `2026-0042`, so the recurring invoice is
+  `R2026-0042`. The sequence advances normally, so the following manual invoice is
+  `2026-0043`.
+- **F11.4** Generation is idempotent per period. Running the scheduler twice for the
+  same period must never produce two invoices; the `(template_id, period_start)` pair
+  is unique.
+- **F11.5** A missed run (container down on the 1st) catches up exactly once on the
+  next start and never back-fills several periods silently. A long outage produces one
+  "catch-up" invoice and an explicit warning listing the periods skipped.
+- **F11.6** Yearly recurrence on 29 February issues on 28 February in non-leap years,
+  once, and this is tested.
+- **F11.7** Generated invoices start as `draft` by default so nothing is emailed
+  automatically, with an opt-in per template to issue-and-send automatically.
+
+### F12 — Operations
+
+- **F12.1** Config is environment variables only, no config file. All are validated at
+  startup with a fail-fast error naming the offending variable.
+- **F12.2** Structured logging (`log/slog`). Never log passwords, session tokens, TOTP
+  secrets, recovery codes, the database key, or full customer bank details.
+- **F12.3** `GET /healthz` performs a **decrypting read** against the database and
+  returns non-zero if the key is wrong or the file is damaged. This is what the
+  container healthcheck and Coolify's zero-downtime deploy rely on.
+- **F12.4** One binary, subcommands: `serve`, `worker`, `migrate`, `bootstrap-admin`,
+  `healthcheck`, `version`. `worker` runs the scheduler (recurring invoices, email
+  queue, backups if asked) and may run in the same container as `serve` under a small
+  supervisor, or as a second Coolify application using the same image and volume.
+- **F12.5** Backups run as a separate script, not in-process: `sqlite3 .backup` to a
+  staging directory, tar+gzip, upload to the StorJ S3 bucket with `aws s3 cp`, retain
+  N days, and ping a monitor. Follow `runbooks/backup-restore.md`; it is deliberately
+  the same shape as the existing projects.
+- **F12.6** Deployment: one container image to a private registry, run on Coolify, non-root,
+  read-only root filesystem where practical, state on a mounted volume at `/data`.
+- **F12.7** Graceful shutdown: stop accepting, let in-flight requests finish, flush the
+  email queue state, close the database cleanly.
+
+## 6. Security requirements (non-functional, mandatory)
+
+- **S1 Threat model.** The SQLite file and every backup **may be obtained by an
+  attacker**. The environment-held key may not. Confidentiality of all customer,
+  invoice and financial data rests entirely on S2. All other controls assume the
+  perimeter has already failed once.
+- **S2 Encryption at rest.** The database is encrypted as a whole. There is no
+  unencrypted mode and no fallback key. A wrong key **fails closed**: the app must
+  never create or open an empty database in place of an undecryptable one. See ADR-002
+  for the chosen mechanism and its alternatives.
+- **S3** No secret is ever logged: no password, session token, CSRF token, TOTP secret,
+  recovery code, database key, or full bank account number. A redaction helper exists
+  and is used.
+- **S4** Password hashing is Argon2id. TOTP, if enabled, is RFC 6238 SHA-1/6-digit/
+  30-second with ±1 step drift tolerance.
+- **S5** All tokens from `crypto/rand`.
+- **S6** All HTML is rendered through `html/template` auto-escaping. No string-built
+  HTML. No `template.HTML` on user data, ever.
+- **S7** Security headers: `Content-Security-Policy` with no `unsafe-inline` on scripts,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+  `X-Frame-Options: DENY` (or `frame-ancestors 'none'`), and HSTS when behind TLS.
+  All assets self-hosted; no CDN, no remote fonts, no analytics, no telemetry.
+- **S8** `X-Forwarded-*` is trusted only when `TRUST_PROXY=true`, because getting this
+  wrong silently defeats rate limiting by making every client look like one IP.
+- **S9** SQL is always parameterised. No string-built queries, not even for `ORDER BY`
+  (use an allow-list of column names).
+- **S10** Uploaded files (statement PDFs, receipts) are validated by content, stored
+  under an opaque key, served with `Content-Disposition: attachment` and
+  `X-Content-Type-Options: nosniff`, and never served from a path containing user input.
+- **S11** Statement PDFs and receipt files are as sensitive as the database. They live
+  on the same encrypted-at-rest volume story as the DB, or they are unencrypted on a
+  volume whose threat model is documented explicitly. **Pick one and write it down**;
+  do not leave a plaintext PDF next to an encrypted DB and call it done.
+- **S12** Dependencies are minimised and pinned to exact tags. Every added dependency
+  needs a one-line justification ("stdlib cannot do X"). `govulncheck` is run in CI and
+  clean.
+
+## 7. Quality requirements
+
+- **Q1** Works without JavaScript for reads and all form submissions. HTMX enhances;
+  it does not gate.
+- **Q2** The reconciliation screen is keyboard-operable end to end. Typing an amount
+  and pressing Enter matches and advances. This is the screen used most.
+- **Q3** Invoice PDF generation takes < 200 ms and is not on the HTTP request path for
+  sending.
+- **Q4** A statement PDF of 40 pages / 800 transactions parses in < 2 s.
+- **Q5** Every form returns inline errors and preserves entered values. No unhandled
+  500 on expected validation failure.
+- **Q6** `go build ./...`, `go vet ./...`, `gofmt -l .`, `go test ./...` clean, offline,
+  before anything is called done.
+- **Q7** Idle RSS comfortably under 100 MB.
+- **Q8** Usable at 375 px wide, since invoices get chased from a phone.
+
+## 8. Explicitly deferred, with the upgrade path recorded
+
+| Deferred | Why | Upgrade path |
+|---|---|---|
+| Bank APIs (CDR/open banking) | Accreditation cost and 12-month consent churn dwarf the value for one business. See ADR-004. | The `bank_transactions` schema is source-agnostic; an API feed becomes another importer. |
+| ESP / HTTP email API | Stalwart is in good standing; an API adds a vendor. | `Mailer` interface already allows it. |
+| Open/receipt tracking | Spam signal, creepy on invoices. | Never. |
+| Quotes/estimates | Not requested. | Share the invoice document core. |
+| Multi-currency | Not needed. | Store `currency` from day one (already in F2/F4). |
+| 2FA mandatory | Single trusted user; keeps bootstrap simple. | TOTP is implemented optionally; flip to mandatory. |
+
+## 9. Definition of done
+
+A milestone is done when: its acceptance criteria are met and demonstrated; `go build`,
+`go vet`, `gofmt`, `go test` are clean offline; the new behaviour is reflected in this
+document; `PLAN.md` checkboxes are ticked and `PROGRESS.md` appended; an adversarial
+review (`docs/reviews/`) has been run for anything touching money, auth, or the parser;
+and no secret, real customer detail, or database key appears in the repo.

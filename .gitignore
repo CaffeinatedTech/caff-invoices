@@ -1,0 +1,35 @@
+# Binaries and build output
+/caff-invoices
+/bin/
+*.test
+
+# Databases — never commit, and never commit a key
+*.db
+*.db-wal
+*.db-shm
+/data/
+/backups/
+
+# Real bank statements and receipts contain personal data
+prototype/fixtures/*.pdf
+prototype/*.pdf
+!docs/reviews/fixtures/
+*.pdf.tmp
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+!docs/**/*.md
+
+# Python prototype artefacts
+__pycache__/
+*.pyc
+.venv/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

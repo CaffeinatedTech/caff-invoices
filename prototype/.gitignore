@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+
+# Real bank statements contain personal data. Never commit them.
+fixtures/*.pdf
+estatement.pdf

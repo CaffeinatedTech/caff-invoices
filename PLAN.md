@@ -1,0 +1,682 @@
+# PLAN.md — caff-invoices
+
+Execution plan for an orchestrating agent. Read [`AGENTS.md`](AGENTS.md) first, then this
+file, then `docs/requirements.md` for the spec. Tick checkboxes as work lands; append to
+`PROGRESS.md` at the end of every session.
+
+Status legend: `[ ]` not started · `[~]` in progress · `[x]` done and verified ·
+`[!]` blocked (reason recorded in `PROGRESS.md`)
+
+---
+
+## 0. Ground rules
+
+- This is a **new project**. Nothing here imports from another repo; sibling projects
+  in `~/projects` are reference material for patterns only.
+- **One milestone at a time.** Do not start milestone N+1 while N's acceptance criteria
+  are unproven. Later milestones assume earlier ones exist.
+- **Vertical slices.** Store → service → handler → template → test. Never leave a route
+  unregistered or a store function unused.
+- Every milestone ends with: `go build ./...`, `go vet ./...`, `gofmt -l .`,
+  `go test ./...` all clean and offline; `PLAN.md` ticked; `PROGRESS.md` appended.
+- When a decision changes behaviour or trades something away, add an ADR in
+  `docs/decisions/`. Not a comment, an ADR.
+- **If reality diverges from this plan, edit this plan and say why in `PROGRESS.md`.**
+  Never silently reorder or drop a milestone.
+- Uncertainty is a deliverable in this plan. Where a milestone must choose something
+  (encryption mechanism, PDF library), it is a **spike with written evidence**, not a
+  guess taken on faith.
+
+### Definition of done (every milestone)
+
+1. Acceptance criteria **demonstrated** — a command run, a test passing, a file
+   inspected. "Implemented" is not evidence.
+2. `go build ./...` `go vet ./...` `gofmt -l .` `go test ./...` clean, offline.
+3. `docs/requirements.md` updated if behaviour is now defined more precisely than before.
+4. `PLAN.md` checkboxes ticked; `PROGRESS.md` entry with what happened, including
+   surprises, deferrals, and anything that needs a decision.
+5. **Adversarial review** run for M2, M3, M5, M7, M9, M13 (and any milestone that
+   touches money, auth, email or parsing). Report committed to `docs/reviews/`.
+   Findings fixed or explicitly accepted in writing, in the report.
+6. No secret, real customer detail, or key in the repo.
+
+### Milestone dependency graph
+
+```
+M0 scaffold
+ ├─> M1 encryption + store + backup      (blocks everything: no DB, no app)
+ │    ├─> M2 auth/session/ratelimit      (blocks all pages)
+ │    │    └─> M3 money + numbering      (pure logic; only needs Go)
+ │    │         └─> M4 customers/vendors
+ │    │              ├─> M5 invoices ──> M6 PDF ──> M7 email
+ │    │              │         └─> M8 payments ──> M9 statements/reconcile
+ │    │              └─> M10 expenses
+ │    │                        └─> M11 reports (needs M5 + M8 + M10)
+ │    │                                  └─> M12 recurring invoices
+ │    └─────────────────────────────────────> M13 hardening (last, cross-cutting)
+ └─> (M1 spike may fall back to SQLCipher: see ADR-002)
+```
+
+M3 can be built in parallel with M1/M2 (it is pure Go, no DB). M10 and M9 can run in
+parallel once M5/M8 land. M13 must be last.
+
+---
+
+## Milestone 0 — Scaffold, build, config, deploy skeleton
+
+**Goal:** a container that starts, reports unhealthy without a database, and has a
+reproducible build. No features.
+
+**Deliverables**
+- `go mod init github.com/CaffeinatedTech/caff-invoices`, Go toolchain pinned in `go.mod`.
+- `cmd/caff-invoices/main.go` with subcommands via stdlib `flag`: `serve`, `worker`,
+  `migrate`, `bootstrap-admin`, `healthcheck`, `version`.
+- `internal/config`: env loading with the table in `AGENTS.md`, validation at startup
+  that fails naming the offending variable. Tests for every required-missing case.
+- `internal/web`: `net/http` server, middleware chain (security headers, request ID,
+  recovery, logging), `GET /healthz` returning unhealthy until M1 wires the DB.
+- Templates: `html/template` layout + one page, `//go:embed`. HTMX vendored into
+  `web/static/`. Tailwind input + build target.
+- `Dockerfile`: multi-stage, distroless or minimal non-root runtime, `HEALTHCHECK`
+  calling the binary's `healthcheck` subcommand, `/data` volume.
+- `Makefile` with `build`, `test`, `vet`, `fmt`, `css`, `run`.
+- `.gitignore` before the first commit: `*.db`, `*.db-wal`, `*.db-shm`, `.env`,
+  `data/`, `*.pdf` in fixture dirs holding real statements, backups.
+- `README.md`: what it is, how to run, the env table, "losing `CAFF_DB_KEY` is
+  permanent data loss" stated plainly.
+
+**Acceptance criteria**
+- `make vet fmt test` clean; `go test ./...` offline.
+- `docker build` succeeds; image runs as non-root; `--healthcheck` exits non-zero
+  without a DB and zero once M1 lands.
+- `curl /healthz` on the running container returns JSON with an explicit status.
+- `CAFF_DB_KEY` missing → startup fails with a message naming it. No silent default.
+- Repo contains no secrets: `grep -ri` for a key/secret pattern finds nothing but
+  placeholders.
+
+**Review focus:** none required, but a reviewer checks the Dockerfile for a root user
+and an unpinned base image.
+
+---
+
+## Milestone 1 — Encryption, store, migrations, backup/restore
+
+**Goal:** the encrypted database exists, migrates, refuses the wrong key, and can be
+backed up and restored. This is the foundation everything else stands on.
+
+**Spike first (time-boxed, evidence or it did not happen) — ADR-002 decision.**
+- [ ] Write and read a row through the encrypted open path.
+- [ ] Wrong key → open fails closed, and **no empty database file is created**.
+- [ ] On-disk file is ciphertext: a known plaintext (e.g. a unique customer name)
+      is **not** found by `grep -c` / `strings` on the `.db`, `-wal`, `-shm` files.
+- [ ] `VACUUM INTO` backup produced from the live connection reopens with the same key
+      and yields the same rows.
+- [ ] Builds for `linux/amd64` and `linux/arm64` (`CGO_ENABLED=0` if pure-Go path).
+- [ ] Record the results in the ADR. If any check fails, switch to the SQLCipher recipe
+      from `caffeinated-clients` and record the fallback as the decision.
+
+**Deliverables**
+- `internal/store`: `Open(dir, key)`, per-connection initialiser applying the key
+  **first**, pragmas (`foreign_keys`, `WAL`, `busy_timeout`, `temp_store=memory`),
+  decrypting health ping, `Close`.
+- `internal/store/migrations`: embedded `NNNN_name.sql`, forward-only, applied in a
+  transaction, `PRAGMA user_version` in lockstep. Refuse to run if the DB version is
+  newer than the newest embedded migration.
+- Schema v1: `customers`, `vendors`, `invoices`, `invoice_lines`, `payments`,
+  `expenses`, `bank_accounts`, `bank_statements`, `bank_transactions`,
+  `reconciliations`, `email_log`, `email_bounces`, `suppressions`,
+  `invoice_sequences`, `recurring_invoices`, `sessions`, `login_attempts`, `settings`,
+  `audit_log`. Constraints carry the invariants from day one:
+  - `invoice_sequences` primary key on `(prefix)` with the counter as the value.
+  - `payments.invoice_id` FK with `ON DELETE RESTRICT`.
+  - `bank_transactions` unique on `(statement_id, seq)` **and** an index supporting the
+    dedupe key `(bank_account_id, date, description_norm, amount_cents, occurrence)`.
+  - `recurring_invoices` unique on `(template_id, period_start)` (F11.4).
+  - `invoices.number` unique where not null.
+- `--healthcheck` does a decrypting read; exit code drives Docker/Coolify.
+- `runbooks/backup-restore.md` + `scripts/backup.sh`: `sqlite3 .backup` to staging,
+  tar+gzip, `aws s3 cp` to StorJ, retention, monitor ping — same shape as the sibling
+  projects (`staticsend/backup.sh` is the reference).
+- **A restore drill executed and written down** — not a documented procedure, an
+  actual run: backup, destroy a scratch DB, restore, verify row counts and that the
+  key still opens it.
+
+**Acceptance criteria**
+- Migrations apply from empty to v1 in one transaction; re-running is a no-op.
+- `go test` covers: wrong key fails closed; a migration that fails mid-way rolls back;
+  the DB file and its WAL contain no plaintext marker.
+- The restore drill is recorded in `runbooks/backup-restore.md` with the commands and
+  the observed output, dated.
+- `VACUUM INTO` backup size is sane and the archive restores.
+
+**Review focus (adversarial):** wrong-key behaviour, whether any code path can open
+unencrypted, whether backups are restorable, whether the key can leak via a URI, log,
+or error string.
+
+---
+
+## Milestone 2 — Auth, sessions, CSRF, rate limiting, bot mitigation
+
+**Goal:** one account, long-lived sessions, everything else locked behind it.
+
+**Deliverables**
+- `internal/auth`: Argon2id hashing with parameters in config and rehash-on-login
+  when they change; constant-time verification.
+- `bootstrap-admin` subcommand: password from **stdin or env**, never argv; refuses if
+  an account exists; prints nothing sensitive.
+- Sessions per ADR-005: server-side rows, `crypto/rand` token in a `__Host-` cookie,
+  only SHA-256 hashes stored, absolute TTL + sliding on use, expired-row sweep at
+  startup, POST-only logout.
+- CSRF: per-session token, validated on every mutating request including HTMX
+  (`hx-headers` on the shell + hidden field in forms). Token rotation on login.
+- Rate limiting: token bucket keyed on client IP **and** username, exponential
+  backoff, persisted so it survives restart. Correct proxy handling via
+  `CAFF_TRUST_PROXY`.
+- Bot mitigation: minimum-response-time check, honeypot field, optional Turnstile
+  (disabled when unset).
+- TOTP (F1.10) with single-use enrollment confirm, hashed recovery codes shown once,
+  `CAFF_DISABLE_2FA` break-glass with a loud startup warning.
+- Auth middleware with an explicit, tiny allow-list: `/healthz`, `/login`,
+  `/static/*`, `/favicon.ico`. A route not on the list is authenticated by default
+  (deny-by-default wiring, not allow-by-default).
+- Login/logout pages, "signed in as" shell, session list with revoke.
+
+**Acceptance criteria**
+- Unauthenticated request to any route except the allow-list → redirect to `/login`,
+  never a 500 and never a rendered page.
+- A session survives a restart (it is a DB row) and an idle active user within the
+  sliding window is not logged out. Tested.
+- Replay of a CSRF-less POST → 403. Tested for both form and `HX-Request` paths.
+- 20 wrong passwords → lockout with backoff; a correct password during lockout is
+  refused. Tested.
+- Wrong key or missing account → the app serves only `/login`/bootstrap, never data.
+- `grep` proves no password, token, or secret in any log line at debug level.
+
+**Review focus (adversarial, mandatory):** session fixation, CSRF bypass via HTMX,
+rate-limit bypass via `X-Forwarded-For` when proxy is off, timing attack on password
+compare, TOTP replay within the drift window, and whether the allow-list can be
+bypassed by path traversal or a trailing slash.
+
+---
+
+## Milestone 3 — Money core and invoice numbering
+
+**Goal:** the two pieces of pure logic that the whole app's correctness rests on. No
+DB, no HTTP — this milestone is testable in isolation and should be built in parallel
+with M1/M2.
+
+**Deliverables**
+- `internal/money`: an `int64`-cents type with parse, format (AUD), add, subtract,
+  multiply-by-quantity with documented rounding, and GST at 1/11.
+  - `GSTInclusive(total) = round_half_up(total / 11)`
+  - `GSTExclusive(sub) = round_half_up(sub * 10 / 100 * 100/100)` — derive from the
+    inclusive amount, never by two independent roundings.
+  - Explicit, tested rule: line GST is computed per line and summed; the document GST
+    is that sum; `subtotal + gst == total` is asserted.
+- `internal/invoice`: totals computation from lines (mixed GST treatments:
+  `gst`, `gst-free`, `input-taxed`), status derivation (`draft`, `issued`,
+  `part-paid`, `paid`, `void`, and `overdue` as a *function* of due date + outstanding),
+  and the number allocator interface.
+- Number allocator against `invoice_sequences`: single transaction,
+  `UPDATE ... RETURNING` or a guarded `UPDATE`, prefix aware, `R` prefix support
+  (F11.3), never reuses.
+- Australian financial year helpers: `FYFor(t)`, `FYBounds("2026-27")`, label
+  formatting, and leap-day-safe boundaries.
+
+**Acceptance criteria**
+- Table-driven tests for: 1/11 rounding at every boundary cent ($0.01..$1.00, and the
+  classic cases where naive truncation differs), mixed GST lines, zero-quantity,
+  fractional quantity, and a 1000-line invoice.
+- **Concurrency test:** 50 goroutines issuing invoices simultaneously produce 50
+  distinct, gapless numbers. Run under `-race`.
+- Status derivation tests, including "issued, due yesterday, unpaid → overdue" and
+  "paid in full → paid even though the due date passed".
+- FY bounds tests: 30 June vs 1 July boundary at 00:00, and 29 February.
+- Property-ish test: for random totals, `subtotal + gst == total` always.
+
+**Review focus (adversarial, mandatory):** rounding direction, double-rounding,
+float contamination, allocator race, `R`-prefix collision with a manual number, and
+whether a voided number can be reissued.
+
+---
+
+## Milestone 4 — Customers and vendors
+
+**Goal:** the first real screens; establishes the CRUD + HTMX + template pattern every
+later milestone copies.
+
+**Deliverables**
+- Store: create, update, archive, list with search, get. Unique-ish advisory
+  duplicate warning (F2.5). Email normalisation (F2.3).
+- Handlers + templates: list (searchable, HTMX live filter), create/edit form with
+  inline validation, archive with confirmation, detail page showing related invoices
+  and payments (empty at this stage).
+- Shared template components extracted here: form field with error, flash toast via
+  `HX-Trigger`, confirm dialog, empty state, pagination. **These are reused by every
+  later screen — get them right once.**
+
+**Acceptance criteria**
+- Create with only a name works (F2.1). Everything else optional.
+- Validation errors return the same form partial with values preserved (Q5).
+- Works with JavaScript disabled: full-page submit, full-page redirect (Q1).
+- Archived customer disappears from pickers, and their existing invoices still render
+  and re-PDF correctly.
+- Attempting to archive a customer is allowed; attempting a hard delete while
+  referenced is refused with a clear message (F2.4).
+- Mobile check at 375 px documented in `PROGRESS.md`.
+
+**Review focus:** XSS through name/notes (template escaping), SQL injection in search,
+and whether archive can orphan or hide financial history.
+
+---
+
+## Milestone 5 — Invoices
+
+**Goal:** create, issue, and read invoices. The core legal document.
+
+**Deliverables**
+- Store: invoice CRUD in `draft` only, line item CRUD, issue (allocates number, makes
+  immutable), void with reason, list/filter by status and customer and FY.
+- Handlers + templates: draft editor with dynamic line items (HTMX add/remove row,
+  server-computed totals on each change so the total is never client-authoritative),
+  issue confirmation showing the number that **will** be allocated, invoice detail,
+  void with reason, list with filters.
+- Immutability enforcement **in the store layer**, not just the UI: any update to an
+  issued invoice's amounts is an error the tests assert.
+- Status + outstanding derived on read (F4.5).
+- Register the routes with auth + CSRF.
+
+**Acceptance criteria**
+- Draft has no number; issuing allocates exactly one, atomically.
+- Editing an issued invoice is impossible through any route; a store-level test proves
+  it (not just a missing UI button).
+- Totals computed server-side; client-submitted totals are ignored. Tested by posting
+  a forged total.
+- Void keeps the number and the record; the number is never reissued.
+- Invoice list filters by FY and by status with correct boundaries.
+- Attempting to issue a draft with no lines or a missing customer is refused inline.
+
+**Review focus (adversarial, mandatory):** client-supplied money fields being trusted,
+immutability bypass, number allocation under failure/retry, IDOR (fetching another
+customer's invoice by id — there is one user, but the pattern still matters for
+correctness), and void-then-reissue number handling.
+
+---
+
+## Milestone 6 — PDF invoices
+
+**Goal:** a deterministic, stored, correctly-named PDF that satisfies ATO tax-invoice
+requirements.
+
+**Deliverables**
+- ADR-003 spike: pick and pin the pure-Go library with a rendered sample of the real
+  invoice layout. Record what was evaluated and why.
+- `internal/pdf`: renderer producing the invoice document. Layout is code, with the
+  business identity and payment details from config.
+- Tax-invoice content per F4.10: "Tax invoice" wording, seller identity + ABN, issue
+  date, description of supply, GST amount, invoice number, due date. Buyer identity
+  and address when the total is $1,000 or more. A non-GST mode that omits the ABN/
+  "Tax invoice"/GST and says "Invoice".
+- Storage: render on issue, store the bytes, key it by invoice + generator version.
+  Re-render creates a new version; the emailed bytes are never silently replaced.
+- Determinism (F9.2): no wall-clock, no random document ID per render. Tested by
+  rendering twice and comparing bytes.
+- Filename: `2026-0001-Acme-Pty-Ltd-INV.pdf` (F9.3), sanitised, RFC 2231-safe.
+
+**Acceptance criteria**
+- Rendering the same invoice twice yields **byte-identical** output. Tested.
+- The PDF passes a validity check (`pdfinfo`/`qpdf --check`) and opens in a viewer.
+- A generated sample is committed under `docs/reviews/fixtures/` (synthetic data only)
+  and visually inspected; `PROGRESS.md` records what was looked at.
+- Amounts in the PDF match the store exactly, including the GST line.
+- The $1,000 threshold path is tested: buyer details present above, absent below.
+- Render time < 200 ms for a 20-line invoice (Q3). Measured and recorded.
+
+**Review focus:** is the document actually a valid tax invoice (check against
+`requirements.md` F4.10 line by line), and does any amount on the page come from
+somewhere other than the store.
+
+---
+
+## Milestone 7 — Email
+
+**Goal:** invoices arrive in customer inboxes. `docs/research/email-deliverability.md`
+is normative and this milestone implements it in full.
+
+**Deliverables**
+- `internal/mail`: message construction with `go-mail` — `Message-ID` generated and
+  **recorded**, `Date`, `From` with display name, `Reply-To`, envelope sender,
+  `multipart/alternative` with a real plain-text part, one PDF attachment with the
+  descriptive filename and explicit content type. `Auto-Submitted: auto-generated` on
+  reminders only.
+- Body templates per §5 of the deliverability doc: invoice number, amount, due date,
+  payment reference, bank details, human signature, no images, no tracking.
+  Three variants: initial, re-send, reminder. Each with a distinct subject.
+- Queue: persisted `email_log` rows, states `queued → sending → sent/failed`, bounded
+  retries, **no resend once SMTP accepted** (F10.7). Worker drains the queue.
+- Fake transport for tests that captures the built message; tests assert the headers
+  and the presence of a plain-text alternative (this is how a regression that drops
+  either gets caught).
+- Bounce handling: DSN parse into `email_bounces`, hard bounce marks the address
+  suspect and warns before the next send, soft bounce retries, suppression list
+  honoured absolutely (F10.8/F10.10).
+- A startup preflight that refuses to send when SMTP config is incomplete, and a
+  visible warning in the UI when it is unconfigured (rather than silent failure).
+
+**Acceptance criteria**
+- A captured test message contains: `Message-ID`, `Date`, `MIME-Version`,
+  `multipart/alternative` with both parts, one `application/pdf` part with the
+  expected filename, and **no** tracking pixel and no link.
+- Queue idempotency: processing a `sending` row after a simulated crash does not
+  double-send if the acceptance was recorded; it does resend if it was not. Both
+  branches tested.
+- A hard-bounce fixture marks the address and blocks the next send with an inline
+  message; overriding is possible but explicit.
+- Real send to Gmail + Outlook/365 test accounts, with the received
+  `Authentication-Results` headers pasted into `docs/runbooks/email-verification.md`,
+  dated, showing `spf=pass`, `dkim=pass`, `dmarc=pass`, and inbox (not spam)
+  placement. **This is the milestone's actual proof.**
+- Over-size attachment fails loudly rather than truncating.
+
+**Review focus (adversarial, mandatory):** header injection via customer name/subject,
+recipient spoofing, double-send after crash, whether a bounce can be forged into
+marking a real invoice undelivered (per `brygen-2`'s lesson: prefer polling our own
+logged state over trusting an inbound webhook), and whether the plain-text part can be
+silently dropped.
+
+---
+
+## Milestone 8 — Payments and manual reconciliation
+
+**Goal:** record payments against invoices; derive outstanding correctly.
+
+**Deliverables**
+- Store: payment CRUD (soft delete with audit), partial/over payment handling,
+  outstanding recomputation.
+- Handlers + templates: record payment against an invoice, payment list, invoice
+  detail showing payments and outstanding, overpayment flag.
+- Derived status wiring: recording a payment moves the invoice to `part-paid`/`paid`
+  without any status write (F4.5).
+- Audit rows for payment deletion (F5.5).
+
+**Acceptance criteria**
+- Two partial payments summing to the total → `paid`. One summing to less →
+  `part-paid` with the correct outstanding.
+- Overpayment is recorded, flagged, and does not silently change the invoice total.
+- Deleting a payment returns the invoice to the correct status and records an audit
+  row.
+- Outstanding is never stored as a column (schema assertion + a test that it is
+  computed).
+- Money math in cents end to end; a grep proves no float in the payment path.
+
+**Review focus (adversarial, mandatory):** can a payment be attached to a voided
+invoice, can the same bank line be matched twice, negative or zero payments,
+concurrent payment inserts, and whether deletion can corrupt the derived status.
+
+---
+
+## Milestone 9 — Statements, parsing and reconciliation
+
+**Goal:** upload a statement, prove it parsed completely, then match its lines to
+payments and expenses.
+
+**Deliverables**
+- `internal/banking`: a `Parser` interface and per-institution implementations.
+  Start with **Westpac AU PDF** (port the proven prototype in `prototype/`, which
+  already reconciles a real statement) and **CSV** for both institutions. Ubank PDF
+  next.
+- Parsing rules from `prototype/` and `research/bank-statement-parsing.md`: glyph
+  coordinates not character offsets; columns learned per page from the header; money
+  matched by right-aligned column edge; sign derived from the balance delta and then
+  cross-checked; summary parsed by label; dated `STATEMENT OPENING BALANCE`/
+  `CLOSING BALANCE` rows skipped; decoy amounts inside descriptions ignored (the code
+  column filter, not a heuristic).
+- **Three integrity checks** (F7.3): movements vs closing−opening, per-column totals
+  vs the printed summary, running balance on every row. A failure quarantines the
+  document: rows are shown with the failing rows highlighted and **nothing is
+  written**.
+- Idempotent import with the F7.4 dedupe key and an occurrence counter; overlapping
+  statements merge cleanly (F7.5), tested with the same month imported twice.
+- Reconciliation UI: unreconciled lines, suggested matches ranked by amount then date
+  proximity, **keyboard-first** (type amount, Enter matches, advances — Q2).
+  A variance must be zero or an explicit adjustment (F7.6).
+- Fixtures: the anonymised real Westpac statement (gitignored, and a redacted
+  committed variant if it can be produced) + synthetic fixtures covering multi-line
+  entries, page-break splits, decoy amounts, and negative closing balance.
+
+**Acceptance criteria**
+- The real Westpac statement lints clean: 3 checks pass, transaction count matches,
+  reconciliation of opening/movements/closing exact.
+- **Sabotage tests:** corrupt a fixture's amount, delete a row, flip a sign, and
+  duplicate a row — each is rejected by the checks. (Documented honestly: a verbatim
+  duplicate printed by the bank is not detectable and gets a review flag.)
+- Importing the same file twice produces zero new transactions. Tested.
+- Overlapping statements (month N and N+1 sharing days) merge with no duplicates.
+- A statement that fails the check writes **zero** `bank_transactions` rows. Tested.
+- Reconciliation of a statement line to a partial payment is refused unless variance
+  is zero or an adjustment is recorded.
+
+**Review focus (adversarial, mandatory):** whether a failed parse can partially
+commit, whether an uploaded PDF can be a path/memory hazard (zip bomb, huge page
+count), the dedupe key's behaviour on genuine same-day same-amount repeats, and
+whether the suggested match can silently pick the wrong invoice when a customer pays
+two invoices with one transfer (many-to-many must be explicit, not guessed).
+
+---
+
+## Milestone 10 — Expenses
+
+**Goal:** record expenses with GST and categories; feed the P&L.
+
+**Deliverables**
+- Store: expense CRUD, categories (a small fixed list plus free-text), GST default of
+  `amount/11` rounded half-up with an override, optional vendor, optional receipt
+  attachment (opaque key, F6.4).
+- Handlers + templates: expense list with filters (FY, category, vendor), create/edit,
+  attachment upload/download with `Content-Disposition: attachment` and nosniff (S10).
+- Receipt storage on the data volume, size-capped, magic-byte validated.
+
+**Acceptance criteria**
+- GST default and override both tested; a GST-free expense keeps GST at zero.
+- Uploading a non-PDF/non-image is refused by magic bytes, not by extension.
+- Receipts are not servable without auth and never inline-rendered.
+- Expenses filter correctly across the FY boundary.
+
+**Review focus:** upload handling, path traversal in the opaque key, and whether
+attachments are excluded from anything that might leak them.
+
+---
+
+## Milestone 11 — Reports (P&L by financial year)
+
+**Goal:** an Australian P&L per FY that says whether it is accrual or cash and is
+printable.
+
+**Deliverables**
+- `internal/reports`: FY-bounded aggregates — income from issued invoices by issue date
+  (accrual primary), payments received as a separate line, expenses by category,
+  GST collected vs credited shown separately and clearly **not** as income.
+  Income by customer, expenses by vendor (F8.6).
+- Handlers + templates: report page with FY selector, print stylesheet, CSV export.
+  The report states its basis on the page (F8.2).
+- A drill-through from a P&L line to the underlying invoices/expenses.
+
+**Acceptance criteria**
+- FY boundaries exact: an invoice issued 30 June 2026 is in FY2025-26 and one issued
+  1 July 2026 is in FY2026-27. Tested at the boundary.
+- Voided invoices are excluded from income; the test asserts it.
+- `sum(category totals) == total expenses` and `income − expenses == net` asserted in
+  tests over a seeded dataset.
+- Printable without JavaScript; CSV export matches the on-screen figures exactly
+  (same code path, tested).
+- Report explicitly labels accrual vs cash.
+
+**Review focus (adversarial, mandatory):** double counting between accrual income and
+payments received, GST accidentally included in income, voided/draft invoices leaking
+into totals, and timezone at the FY boundary.
+
+---
+
+## Milestone 12 — Recurring invoices
+
+**Goal:** templates that generate invoices on a schedule, with the `R` prefix and the
+next available number.
+
+**Deliverables**
+- Store: recurring template CRUD (customer, lines, notes, frequency, anchor day, end
+  condition, auto-issue flag), `(template_id, period_start)` uniqueness.
+- Scheduler in `worker`: a controllable clock, per-period idempotency, catch-up
+  behaviour (one catch-up plus an explicit skipped-periods warning — F11.5), and
+  `R`-prefixed numbering (F11.3).
+- Templates + handlers: manage templates, show next run and last generated invoice.
+- Optional auto-issue-and-send per template (F11.7), defaulting to draft.
+
+**Acceptance criteria**
+- Running the scheduler twice for the same period generates **one** invoice. Tested
+  with a fake clock.
+- A monthly template over 12 fake months produces 12 invoices numbered `R<seq>` with
+  the sequence advancing normally for manual invoices in between. Tested.
+- Yearly on 29 February issues once on 28 February in a non-leap year. Tested.
+- Container down across two periods → one catch-up invoice and a warning listing the
+  skipped period. Tested, and the behaviour matches F11.5 exactly.
+- Generated invoices snapshot the template's prices; editing the template afterwards
+  does not change them. Tested.
+
+**Review focus (adversarial):** double generation under a worker restart mid-run,
+timezone/DST at month boundaries, whether a disabled template can still fire, and
+whether catch-up can backfill a flood.
+
+---
+
+## Milestone 13 — Hardening, verification, and release
+
+**Goal:** prove the security and correctness claims, then ship.
+
+**Deliverables**
+- Full adversarial review pass across auth, money, email, and parsing (`docs/reviews/`).
+- `govulncheck` clean; dependency list audited with a one-line justification each.
+- At-rest verification procedure executed: inspect the DB, WAL and any stored blobs
+  for a known plaintext marker and show it is absent (this is the S1/S2 proof, not a
+  claim).
+- Restore drill repeated against the **real** backup path (StorJ), timed and recorded.
+- Log redaction test: run with debug logging through a login, an email send, and an
+  invoice issue, then grep the log for every secret type.
+- Accessibility and mobile pass at 375/768/1440 on the screens that matter
+  (reconcile, invoice detail, report).
+- `README.md` finalised: env table, backup/restore, "what losing the key means", the
+  deploy steps for Coolify.
+- Release checklist: image tagged on both architectures, Coolify app configured with
+  the volume and the key, healthcheck verified driving a zero-downtime deploy.
+
+**Acceptance criteria**
+- Both architectures build and run; the image is non-root and has no shell (or a
+  documented reason it does).
+- A rolling redeploy on Coolify happens with no dropped request (verified by log
+  continuity).
+- The at-rest proof and the restore drill are both written down with observed output.
+- Every finding from every adversarial review is either fixed or explicitly accepted
+  with a reason, in the report.
+- `go build/vet/gofmt/test` clean from a fresh clone, offline.
+
+---
+
+## UI design system
+
+- Tailwind, compiled at build time, one CSS file. No inline styles in templates.
+- HTMX for: live search, add/remove line rows, inline validation, confirm dialogs,
+  toast on success (`HX-Trigger`). Full-page fallback always works (Q1).
+- Templates live under `web/templates/`, partials named for what they render
+  (`invoice_line_row.html`), shared components in `web/templates/components/`.
+- Every form keeps a real `action`/`method`.
+- Money is right-aligned, tabular figures, AUD formatted from cents by one helper.
+- Dates render as `2 Dec 2026` in prose and ISO in tables; the FY label is always
+  `FY2026-27`.
+- Keyboard-first on the reconciliation screen (Q2), with a visible focus ring and
+  Enter-to-commit.
+
+---
+
+## Orchestration: how to run this with subagents
+
+This plan is written to be executed by an orchestrator that delegates to subagents.
+The orchestrator's job is **sequencing, verification and restraint** — not writing every
+line.
+
+### Roles
+
+| Role | Does | Does not |
+|---|---|---|
+| **Orchestrator** | Picks the milestone, slices it, dispatches, verifies acceptance evidence, updates `PLAN.md`/`PROGRESS.md` | Write feature code in parallel with builders; skip acceptance verification |
+| **Builder** | One milestone (or one slice of it), in its own worktree, tests included | Touch other milestones' files, reorder the plan, change an ADR unilaterally |
+| **Reviewer** | Adversarial read-only review of a finished milestone, writes `docs/reviews/M<n>-<topic>.md` | Fix anything, or soften a finding to be agreeable |
+| **Researcher** | Answers one specific question with sources, output is a doc | Write code |
+| **Spike** | A time-boxed evidence-gathering task that resolves an ADR (M1 encryption, M6 PDF) | Gold-plate; the output is a decision record, not a feature |
+
+### Sequencing rules
+
+1. **One writer per working tree.** Parallel builders must be in separate git
+   worktrees with disjoint file ownership. Never two builders on the same package.
+2. **Respect the dependency graph** in §0. Do not start M5 before M3's allocator is
+   proven; do not start M9 before M8's payment model is stable.
+3. **Genuinely parallel pairs** (different packages, no shared files): M3 ∥ M1/M2;
+   M10 ∥ M9 once M5/M8 exist; M6 ∥ M7's message construction (the PDF *bytes* can be a
+   fixture) — but M7's end-to-end proof needs M6 done.
+4. **Serial always:** M1 before M2 (needs the DB), M2 before any authenticated page,
+   M13 last.
+5. **Reviews block the next milestone** for M2, M3, M5, M7, M9. A reviewer finding of
+   "money can be forged" or "auth can be bypassed" stops the line.
+
+### Review protocol (adversarial, and it must actually be adversarial)
+
+The failure mode of agent review is agreeing with the builder. Guard against it:
+
+- The reviewer gets the **requirements section and the diff**, not the builder's
+  summary of what it did. It must derive intent from the spec.
+- The review prompt requires: a list of **specific failure scenarios** that were
+  attempted, with the command/URL and the observed result. "Looks correct" is not a
+  review.
+- Reviewers must state, for each high-severity area, **what they tried to break and
+  failed to** — an empty attack list is itself a finding ("no adversarial testing was
+  performed").
+- Findings are severity-tagged (blocker / should-fix / note) and each needs a
+  reproduction. A finding without a repro is a note.
+- The report goes in `docs/reviews/` and is committed. The orchestrator then either
+  fixes, or records an explicit acceptance with a reason in the report. Never delete
+  a finding; resolve it in writing.
+- Use a **fresh session** for review, with no memory of building it.
+
+### Verification discipline
+
+"Done" requires observed evidence, recorded in `PROGRESS.md`:
+
+- a command and its output (test name, curl response, `pdfinfo` result, header dump),
+- not a claim that the code was written.
+
+If a milestone's acceptance criterion cannot be demonstrated offline, it is either
+tested with a fake (SMTP, clock, statement fixture) or it is a **manual runbook step**
+recorded with a dated output — never an unticked box claimed as complete.
+
+### Context discipline
+
+- Each builder gets: `AGENTS.md`, the relevant `requirements.md` section, the relevant
+  ADR, and the milestone block from this plan. Not the whole repo.
+- Deep-dive research is a separate agent producing a doc that gets committed, so the
+  finding survives the session (`docs/research/`).
+- The orchestrator keeps `PLAN.md` as the single source of ordering. Divergence is an
+  edit to this file plus a `PROGRESS.md` note, never a silent reorder.
+
+### Deliberate open questions for the orchestrator to settle with the owner
+
+These are recorded so they are not silently decided by an agent:
+
+1. **Encryption mechanism** (ADR-002) — spike decides, but a fallback to SQLCipher is
+   an owner-visible trade-off (CGO + musl static build vs. pure-Go without per-page
+   tamper detection).
+2. **TOTP mandatory or optional** — implemented either way in M2; the default is an
+   owner decision.
+3. **Invoice prefix scheme** — default `2026-`, but `INV-2026-` etc. is config. Confirm
+   before M5, since it appears on every document and cannot be changed retroactively.
+4. **Recurring invoice auto-send** — default draft-only (F11.7). Confirm that automatic
+   issuing *and* emailing is never the default.
+5. **Payment details on the invoice PDF** — BSB/account number are printed (F9.4).
+   Confirm that is wanted on a document that travels by email.
