@@ -1,10 +1,24 @@
 package money
 
-import "strconv"
+import (
+	"math"
+	"strconv"
+)
 
 // FromDollars returns n whole dollars in cents. It exists so call sites can say
 // money.FromDollars(14) rather than counting zeros.
-func FromDollars(n int64) Cents { return Cents(n * 100) }
+//
+// It panics on a value whose ×100 would wrap. This is a constructor for
+// programmer-supplied figures and test fixtures, not a trust boundary — user
+// input goes through Parse — so a wrap here is a bug in the program, and silently
+// producing a small or negative amount from a large literal is the kind of bug
+// that surfaces as a wrong total on a real invoice.
+func FromDollars(n int64) Cents {
+	if n > math.MaxInt64/100 || n < math.MinInt64/100 {
+		panic("money: FromDollars argument out of range")
+	}
+	return Cents(n * 100)
+}
 
 // Format renders the amount the way an Australian invoice prints it:
 // "$1,234.56", and "-$1,234.56" for a credit. Cents are always shown, because

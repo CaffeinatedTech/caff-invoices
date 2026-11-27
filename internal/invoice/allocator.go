@@ -19,7 +19,13 @@ import (
 // The contract: each call returns a value strictly greater than every value it
 // has returned before, and once a value is returned it is never returned again.
 // A Sequencer that breaks this is a defect, not something the allocator can
-// repair — but the allocator does detect it (see Allocator.issued).
+// repair.
+//
+// The allocator detects the *duplicate* half of that contract (see
+// Allocator.record) and cannot detect the monotonicity half: under concurrency
+// the goroutine that drew a high number may record it first, so record order is
+// not draw order, and a check here would reject valid allocations. Monotonicity
+// is proven where it is created — the SQL `UPDATE ... RETURNING` in M5.
 type Sequencer interface {
 	NextSeq(ctx context.Context) (int64, error)
 }
@@ -108,9 +114,18 @@ func (a *Allocator) Allocate(ctx context.Context, issueDate time.Time, recurring
 	return Number{Seq: seq, Rendered: rendered, Recurring: recurring}, nil
 }
 
-// record claims a rendered number, failing if it was already issued. The map is
-// keyed by the rendered string, which is exactly what the UNIQUE constraint
-// covers.
+// record claims a rendered number, failing if it was already issued.
+//
+// The map is keyed by the rendered string, which is exactly what the UNIQUE
+// constraint covers.
+//
+// It deliberately does NOT check that seq increased. An earlier attempt to did
+// exactly that and was wrong: under concurrency the goroutine that draws seq 23
+// may reach record() before the one that drew 1, so record order is not draw
+// order and a monotonicity check here rejects a perfectly valid set of
+// allocations (it broke TestAllocatorConcurrentGapless). Monotonicity is a
+// property of the *Sequencer*, not of this function: the SQL implementation's
+// `UPDATE ... RETURNING` can only increase, and that is where M5 proves it.
 func (a *Allocator) record(rendered string, seq int64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()

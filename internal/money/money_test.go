@@ -147,3 +147,23 @@ func TestArithmetic(t *testing.T) {
 		t.Errorf("FromDollars(14) = %d, want 1400", got)
 	}
 }
+
+// TestFromDollarsPanicsOnOverflow pins that a large literal cannot silently wrap
+// into a small or negative amount. FromDollars is a programmer-facing
+// constructor, not a parser, so a wrap here is a bug in this program rather than
+// an attacker's input.
+func TestFromDollarsPanicsOnOverflow(t *testing.T) {
+	if got := FromDollars(14); got != 1400 {
+		t.Errorf("FromDollars(14) = %d, want 1400", got)
+	}
+	for _, n := range []int64{math.MaxInt64, math.MaxInt64/99 + 1, math.MinInt64} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("FromDollars(%d) did not panic; it wrapped instead", n)
+				}
+			}()
+			_ = FromDollars(n)
+		}()
+	}
+}

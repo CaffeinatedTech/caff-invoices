@@ -90,6 +90,13 @@ func (s State) Overdue(now time.Time) bool {
 	if s.IsVoid || s.IsDraft || s.Outstanding().Compare(0) <= 0 {
 		return false
 	}
+	// A zero DueDate means "not set", not "due in year 1". Without this guard an
+	// issued invoice with no due date reads as overdue the instant it exists,
+	// which is exactly the invented urgency AGENTS.md forbids — and it would be
+	// the first thing on the first screen.
+	if s.DueDate.IsZero() {
+		return false
+	}
 	return startOfDay(now).After(startOfDay(s.DueDate))
 }
 

@@ -181,3 +181,25 @@ func TestZeroTotalInvoiceIsPaid(t *testing.T) {
 		t.Error("a zero-total invoice is not overdue: nothing is owed")
 	}
 }
+
+// TestOverdueRequiresADueDate is the review's F5. A zero DueDate means "not set",
+// and a time.Time zero value is year 1, so without a guard every issued invoice
+// with no due date reads as overdue the moment it exists — invented urgency on
+// the first screen the owner sees.
+func TestOverdueRequiresADueDate(t *testing.T) {
+	now := sydneyTime(t, "2026-11-27 09:00")
+	issued := State{Total: 10000, IsDraft: false, DueDate: time.Time{}}
+
+	if issued.Overdue(now) {
+		t.Error("Overdue() = true for an invoice with no due date")
+	}
+	if got := issued.Status(now); got != StatusIssued {
+		t.Errorf("Status() = %q for an invoice with no due date, want %q", got, StatusIssued)
+	}
+
+	// And a real due date still works.
+	past := State{Total: 10000, DueDate: now.AddDate(0, 0, -1)}
+	if !past.Overdue(now) {
+		t.Error("Overdue() = false for an invoice due yesterday")
+	}
+}

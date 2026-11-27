@@ -37,14 +37,35 @@ func ComputeTotals(lines []Line, gstRegistered bool) (Totals, error) {
 		if err != nil {
 			return Totals{}, err
 		}
-		t.Subtotal = t.Subtotal.Add(line.Subtotal)
-		t.GST = t.GST.Add(line.GST)
-		t.Total = t.Total.Add(line.Total)
+		if t.Subtotal, err = addChecked(t.Subtotal, line.Subtotal); err != nil {
+			return Totals{}, fmt.Errorf("invoice: subtotal overflow at line %q: %w", l.Description, err)
+		}
+		if t.GST, err = addChecked(t.GST, line.GST); err != nil {
+			return Totals{}, fmt.Errorf("invoice: GST overflow at line %q: %w", l.Description, err)
+		}
+		if t.Total, err = addChecked(t.Total, line.Total); err != nil {
+			return Totals{}, fmt.Errorf("invoice: total overflow at line %q: %w", l.Description, err)
+		}
 	}
 	if err := t.Check(); err != nil {
 		return Totals{}, err
 	}
 	return t, nil
+}
+
+// addChecked adds two amounts and reports overflow instead of wrapping.
+//
+// It exists because Check cannot catch a wrapped document: all three fields wrap
+// by the same amount, so Subtotal + GST == Total still holds on the wrapped
+// values and an invoice totalling -2 cents would pass its own guard. A single
+// line can legally hold a very large total (MulQty bounds the product, not the
+// document), so two of them are enough to wrap.
+func addChecked(a, b money.Cents) (money.Cents, error) {
+	sum := a + b
+	if (b > 0 && sum < a) || (b < 0 && sum > a) {
+		return 0, fmt.Errorf("amount out of range")
+	}
+	return sum, nil
 }
 
 // Check asserts the document identity Subtotal + GST == Total and returns an

@@ -1,6 +1,7 @@
 package invoice
 
 import (
+	"math"
 	"testing"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/money"
@@ -354,4 +355,53 @@ func xorshift(seed uint64) uint64 {
 	x ^= x >> 7
 	x ^= x << 17
 	return x
+}
+
+// TestOverflowIsAnErrorNotAWrap is the review's F1. A single line may legally
+// hold a very large total (MulQty bounds the product, not the document), so two
+// such lines used to wrap to a negative total and still pass Check — because all
+// three fields wrapped by the same amount, so the identity held on the garbage.
+func TestOverflowIsAnErrorNotAWrap(t *testing.T) {
+	huge := Line{Description: "huge", UnitPrice: money.Cents(math.MaxInt64), Quantity: 1000, Treatment: TreatmentGST}
+
+	// One line is legal and must not error.
+	if _, err := ComputeTotals([]Line{huge}, true); err != nil {
+		t.Fatalf("a single legal line errored: %v", err)
+	}
+
+	// Two of them must report overflow, not return a negative total.
+	got, err := ComputeTotals([]Line{huge, huge}, true)
+	if err == nil {
+		t.Fatalf("ComputeTotals(two huge lines) = %+v, nil; want an overflow error", got)
+	}
+	if got != (Totals{}) {
+		t.Errorf("totals = %+v with an error, want the zero value", got)
+	}
+}
+
+// TestUnknownTreatmentIsRefusedOnTheReadPath is the review's F2. ParseTreatment
+// guards the write path; this asserts the arithmetic refuses a bad value that
+// came from storage, rather than silently treating it as GST-free and
+// under-declaring 1/11 of an invoice that still says "Tax invoice".
+func TestUnknownTreatmentIsRefusedOnTheReadPath(t *testing.T) {
+	for _, tr := range []Treatment{"gst free", "GST", "", "exempt"} {
+		t.Run(string(tr), func(t *testing.T) {
+			line := Line{Description: "x", UnitPrice: 11000, Quantity: 1000, Treatment: tr}
+			if _, err := line.Amounts(true); err == nil {
+				t.Fatalf("Amounts() accepted the unknown treatment %q", string(tr))
+			}
+			if _, err := ComputeTotals([]Line{line}, true); err == nil {
+				t.Fatalf("ComputeTotals() accepted the unknown treatment %q", string(tr))
+			}
+		})
+	}
+
+	// The three real treatments must all still work, in both GST modes.
+	for _, tr := range []Treatment{TreatmentGST, TreatmentGSTFree, TreatmentInputTaxed} {
+		for _, reg := range []bool{true, false} {
+			if _, err := (Line{UnitPrice: 11000, Quantity: 1000, Treatment: tr}).Amounts(reg); err != nil {
+				t.Errorf("legal treatment %q with gstRegistered=%v errored: %v", string(tr), reg, err)
+			}
+		}
+	}
 }

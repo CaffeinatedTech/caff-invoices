@@ -34,6 +34,22 @@ func ParseTreatment(s string) (Treatment, error) {
 	}
 }
 
+// Valid re-checks a treatment that came from storage rather than a form.
+//
+// It exists because ParseTreatment only guards the write path, and the read path
+// is where a bad value would otherwise be treated as GST-free by the amounts
+// switch below — silently under-declaring 1/11 of the invoice on a document that
+// still says "Tax invoice". Both paths must refuse, so the rule lives here and
+// is called from both.
+func (t Treatment) Valid() error {
+	switch t {
+	case TreatmentGST, TreatmentGSTFree, TreatmentInputTaxed:
+		return nil
+	default:
+		return fmt.Errorf("invoice: unknown GST treatment %q in stored line", string(t))
+	}
+}
+
 // Line is one invoice line item (F4.2). Quantity is thousandths of a unit
 // (money.QuantityMilli), so "1.5 hours" is 1500 and the line total is a pure
 // integer multiplication. The unit price is GST-inclusive for TreatmentGST,
@@ -71,6 +87,9 @@ func (l Line) Total() (money.Cents, error) {
 func (l Line) Amounts(gstRegistered bool) (Totals, error) {
 	total, err := l.Total()
 	if err != nil {
+		return Totals{}, err
+	}
+	if err := l.Treatment.Valid(); err != nil {
 		return Totals{}, err
 	}
 	if !gstRegistered || l.Treatment != TreatmentGST {
