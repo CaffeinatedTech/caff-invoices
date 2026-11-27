@@ -155,7 +155,8 @@ Recorded so they are not invented later:
     seeded once, at migration, from `INVOICE_START`; it is not re-read on every start.
     Seeding is refused if any invoice already exists.
   - Width: if the sequence outgrows the padding (`INV-2026-10000`), it simply widens;
-    it never truncates.
+    it never truncates. Sort order in lists is by issue date and sequence, not by the
+    rendered string, because string order breaks when the width changes.
 - **F4.9** The prefix template is configurable (`INV-{year}-{seq}`,
   `{year}-{seq}`, `INV-{seq}`), where `{year}` is the calendar year of issue and
   `{seq}` is the continuous sequence. Changing the template affects future allocations
@@ -163,12 +164,16 @@ Recorded so they are not invented later:
   segment and differ only in `{seq}`, which is why uniqueness is enforced on the
   sequence, not on the rendered string — but the rendered string is also unique-constrained
   so a duplicate is impossible even if the template changes mid-year.
-- **F4.10** A tax invoice must render, at minimum: the words **"Tax invoice"**, the
-  seller's identity and ABN, the date of issue, a description of what was sold, and the
-  GST amount (or a statement that the total includes GST). For totals of $1,000 or more,
-  the buyer's identity and address. The document must also show the invoice number and
-  payment terms. A non-GST-registered mode exists that omits "Tax invoice", the ABN and
-  GST, and says "Invoice".
+- **F4.10** Document content differs by GST registration status (F5a), and **both modes
+  are implemented and tested**:
+  - **`GST_REGISTERED=true`** — a tax invoice must show the words **"Tax invoice"**, the
+    seller's identity and ABN, the date of issue, a description of what was sold, and the
+    GST amount. For totals of **$1,000 or more**, the buyer's identity and address.
+  - **`GST_REGISTERED=false`** (the actual current state) — the heading reads
+    **"Invoice"**, the ABN is still printed as supplier identification, and a GST line
+    shows **`$0.00`** with the note **"GST not collected"**. It does not claim GST, does
+    not say "Tax invoice", and does not compute 1/11.
+  - Both modes must show the invoice number, issue date, due date and payment terms.
 
 ### F5 — Payments
 
