@@ -266,15 +266,19 @@ with M1/M2.
   formatting, and leap-day-safe boundaries.
 
 **Acceptance criteria**
-- Table-driven tests for: 1/11 rounding at every boundary cent ($0.01..$1.00, and the
-  classic cases where naive truncation differs), mixed GST lines, zero-quantity,
+- [x] Table-driven tests for: 1/11 rounding at every boundary cent ($0.01..$1.00, and
+  the classic cases where naive truncation differs), mixed GST lines, zero-quantity,
   fractional quantity, and a 1000-line invoice.
-- **Concurrency test:** 50 goroutines issuing invoices simultaneously produce 50
+- [x] **Concurrency test:** 50 goroutines issuing invoices simultaneously produce 50
   distinct, gapless numbers. Run under `-race`.
-- Status derivation tests, including "issued, due yesterday, unpaid → overdue" and
+- [x] Status derivation tests, including "issued, due yesterday, unpaid → overdue" and
   "paid in full → paid even though the due date passed".
-- FY bounds tests: 30 June vs 1 July boundary at 00:00, and 29 February.
-- Property-ish test: for random totals, `subtotal + gst == total` always.
+- [x] FY bounds tests: 30 June vs 1 July boundary at 00:00, and 29 February.
+- [x] Property-ish test: for random totals, `subtotal + gst == total` always.
+- [x] Adversarial review: `docs/reviews/M3-money-and-numbering.md`. Two real money
+  defects found and fixed (silent sum overflow; unknown GST treatment treated as
+  GST-free), plus three smaller ones. M5 must refuse a negative unit price or quantity
+  at the boundary — see that report's F4.
 
 **Review focus (adversarial, mandatory):** rounding direction, double-rounding,
 float contamination, allocator race, `R`-prefix collision with a manual number, and
