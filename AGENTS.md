@@ -43,8 +43,7 @@ a bug — say which.
     details, tokens, or keys in code, fixtures, docs, tests, or commit messages. Use
     synthetic data (`Acme Welding`, `customer@example.com`).
 11. **Any new dependency needs a one-line justification** ("stdlib cannot do X") and an
-    exact pinned tag.
-12. **`X-Forwarded-*` is trusted only when `TRUST_PROXY=true`.** Getting this wrong
+    exact pinned tag.12. **`X-Forwarded-*` is trusted only when `TRUST_PROXY=true`.** Getting this wrong
     silently disables per-IP rate limiting.
 13. **Statement files are deleted after import** (F12.8). Never add a feature that keeps
     them around "for convenience". Expense receipts are the opposite: retained for five
@@ -240,6 +239,12 @@ naming the variable. Never a config file.
 
 ## Things that will bite you (learned from sibling projects)
 
+- **Never read the real bank fixtures.** `prototype/fixtures/westpac_au_real_sample.pdf`
+  and `prototype/fixtures/ubank-statement.csv` contain a real name, address, BSB, account
+  number and spending. They are gitignored on purpose. Do not open them, do not paste
+  their contents into a doc, a test, a commit message, or an image layer. Use synthetic
+  data only: `Acme Welding`, `customer@example.com`, BSB `000-000`, account `000000`.
+  Never "fix" the ignore rules by adding a fixture to git.
 - **There is no CGO in this project** (ADR-002, confirmed). `CGO_ENABLED=0` must be set
   in the Dockerfile and every cross-build. If you find yourself needing `build-base`,
   gcc, or a static musl link, something has pulled in a C dependency — that is a defect

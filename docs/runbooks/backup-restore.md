@@ -31,6 +31,19 @@ existing SQLite projects (`staticsend/backup.sh`), so operational habits carry o
 
 ## Script outline (`scripts/backup.sh`)
 
+**Correction (2026-11-27, pre-M1):** the stock `sqlite3` CLI **cannot read this
+ database** — it is Adiantum-encrypted at the VFS layer (ADR-002), so
+`sqlite3 .backup` fails the same way any other unkeyed reader does. The consistent copy
+is therefore produced by the binary itself over the live, keyed connection:
+
+```
+caff-invoices backup -out "$STAGE/app.db"    # VACUUM INTO over the encrypted conn
+```
+
+The shell script drives that and then uploads. This is the same instruction ADR-002
+already gives ("copy with `.backup`/`VACUUM INTO` on the *live* connection"), just
+executed by `caff-invoices` rather than by `sqlite3`.
+
 Same skeleton as `staticsend/backup.sh`, adapted:
 
 ```bash
@@ -39,7 +52,7 @@ set -euo pipefail
 
 # 1. Validate env: S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY, DATABASE_PATH
 # 2. Monitor ping "start" (Cronivore or equivalent), with a failure trap
-# 3. sqlite3 "$DATABASE_PATH" ".backup '$STAGE/app.db'"      # consistent copy
+# 3. caff-invoices backup -out "$STAGE/app.db"        # VACUUM INTO, keyed connection
 # 4. Copy /data/blobs into the staging dir
 # 5. tar -czf archive.tar.gz -C "$STAGE" .                   # code + blobs together
 # 6. aws s3 cp archive "s3://$BUCKET/caff-invoices-backup-$(date +%F-%H%M%S).tar.gz"
@@ -71,15 +84,13 @@ aws s3 cp "s3://$BUCKET/<archive>" /tmp/ --endpoint-url "$S3_ENDPOINT"
 mkdir -p /tmp/restore && tar -xzf /tmp/<archive> -C /tmp/restore
 
 # 3. Prove the key opens it and the data is intact
-CAFF_DB_KEY=... ./caff-invoices --db /tmp/restore/app.db healthcheck   # must exit 0
-sqlite3 -readonly /tmp/restore/app.db \
-  "select 'customers', count(*) from customers
-   union all select 'invoices', count(*) from invoices
-   union all select 'payments', count(*) from payments
-   union all select 'bank_transactions', count(*) from bank_transactions;"
+CAFF_DB_KEY=... ./caff-invoices healthcheck -data-dir /tmp/restore -v   # exits 0, prints counts
+#   -v prints per-table row counts, so the counts can be compared with the pre-restore
+#   numbers written down before the drill. There is deliberately no `sqlite3` step here:
+#   the restored file is ciphertext to anything without the key.
 
 # 4. Prove a WRONG key fails closed (does not silently create an empty DB)
-CAFF_DB_KEY=0000... ./caff-invoices --db /tmp/restore/app.db healthcheck
+CAFF_DB_KEY=0000... ./caff-invoices healthcheck -data-dir /tmp/restore
 #   must exit non-zero, and /tmp/restore/app.db must still be the same size
 
 # 5. Prove the restored DB is usable, not just readable

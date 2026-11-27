@@ -208,3 +208,107 @@ Milestone: pre-M0. Status: planning revised to match decisions; ready for M0.
 **Handover state:** planning is complete and internally consistent. No application code
 exists. The next action is a fresh session pasting `docs/kickoff-prompt.md`, starting at
 M0 then M1's encryption spike.
+
+---
+
+## 2026-11-27 — pre-flight (orchestrator, no code)
+
+Milestone: pre-M0. Status: contradictions found, slice plan written, pre-flight evidence
+collected. Nothing built yet.
+
+**Contradictions / planning bugs found before building (all fixed or flagged below)**
+
+1. **`docs/runbooks/backup-restore.md` cannot work as written (blocker for M1).** Its
+   script outline does `sqlite3 "$DATABASE_PATH" ".backup '$STAGE/app.db'"` — but the
+   database is Adiantum-encrypted (ADR-002), so the stock `sqlite3` CLI cannot read it.
+   ADR-002 already says the copy must come from the *live connection* (which sees
+   plaintext). Resolution: the backup is produced by a `caff-invoices backup` subcommand
+   (`VACUUM INTO` over the encrypted connection), and the shell script drives that binary
+   and then uploads. Runbook corrected in this session.
+2. **M7's stated "actual proof" is not obtainable here.** PLAN M7 says the real Gmail /
+   Outlook / M365 send with pasted `Authentication-Results` is "the milestone's actual
+   proof". That needs live SMTP and network, which is outside this session's boundary.
+   M7 will be built to the normative doc with a fake transport and header assertions; the
+   placement proof becomes `PENDING OWNER` (deployment runbook §H), and M7 will be
+   recorded as *built and offline-verified, deliverability unproven* — never "done".
+3. **`INVOICE_START` "seeded in the migration that creates the table"** (F4.8/ADR-007)
+   cannot literally be done: migrations are static embedded `.sql` and the start value is
+   env-supplied. Resolution: the migration creates the counter row; Go seeds it once at
+   startup inside the migration transaction, records `invoice_start` in `settings`, and
+   refuses to seed if any invoice exists or if `settings.invoice_start` is already set.
+   Documented as the implementation of the requirement, not a deviation from it.
+4. **ADR-003 says the PDF library is "chosen in M1 by a short spike"; PLAN says the spike
+   is M6.** PLAN is authoritative (M1 is the encryption spike). ADR-003 wording corrected.
+5. **PLAN's dependency diagram nests M3 under M2**, contradicting the text ("M3 ∥
+   M1/M2, pure Go"). The text is authoritative; diagram is cosmetic. Noted, not edited.
+6. **`reconciliations` (PLAN M1 schema list) vs `bank_match` (ADR-010).** Schema v1 uses
+   `bank_matches` and records the ADR-010 decision; the NAME in PLAN M1 is the stale one.
+7. **`go test -race` requires CGO.** Verified: `CGO_ENABLED=0 go test -race` fails with
+   "-race requires cgo". So: `go build ./...` and the cross-builds are proven with
+   `CGO_ENABLED=0` (the ADR-002 claim), while `go test -race ./...` runs with the local
+   toolchain's cgo. Both are recorded honestly; the *shipped binary* is cgo-free.
+
+**Pre-flight evidence for M1 (local scratch program, not committed app code)**
+
+The riskiest assumption in the plan is that the pure-Go encrypted VFS fails closed. Run
+against `ncruces/go-sqlite3` v0.38.1 + `vfs/adiantum`:
+
+| Check | Observed |
+|---|---|
+| Write/read a row through the encrypted path | ok |
+| Plaintext marker absent from `.db`, `-wal`, `-shm` | `contains marker=false` for all three |
+| `VACUUM INTO` then reopen with same key | ok, 1 row, and the backup file is also ciphertext |
+| Wrong key on existing file | `sqlite3: file is not a database`, file bytes unchanged |
+| Corrupted page with right key | `sqlite3: database disk image is malformed` |
+| `CGO_ENABLED=0 GOOS=linux GOARCH=amd64/arm64` | both `statically linked` |
+
+**Trap found (must not be lost):** on a *missing* path, `adiantum` treats a missing file
+as empty so that `PRAGMA hexkey` can follow, and SQLite then creates a **0-byte file**
+even with a wrong key. With `mode=rw` it refuses and creates nothing. Therefore
+`store.Open` must: open an existing DB with `mode=rw` (never create), and only take the
+create path when the file is absent *and* the caller is the explicit first-run/migrate
+path. Also: the `database/sql` driver is lazy, so a decrypting ping (`db.Ping()` plus a
+`sqlite_master` read) is required for the wrong key to fail at `Open` rather than at the
+first query — otherwise "open fails closed" is a claim about timing, not behaviour.
+
+**Slice plan**
+
+M0 (one worktree, serial — the slices share `cmd/`):
+- M0-S1 module, `cmd/caff-invoices` 6 subcommands, `internal/config` + table-driven tests
+- M0-S2 `internal/web` middleware chain + `/healthz` (unhealthy until M1), templates,
+  HTMX vendored, Tailwind input, `Makefile`
+- M0-S3 `Dockerfile`, `.dockerignore`, `README` env table — deliverable, inspection only
+
+M1 (serial within `internal/store`; backup after store lands):
+- M1-S1 spike: evidence program + ADR-002 numbers (above, to be re-run as a real test)
+- M1-S2 `internal/store`: `Open`, key-first init, pragmas, decrypting ping, `Close`
+- M1-S3 migrations + schema v1 with the day-one constraints + `PRAGMA user_version`
+- M1-S4 `backup` subcommand (`VACUUM INTO`), `scripts/backup.sh`, restore drill executed
+  and recorded in `runbooks/backup-restore.md`
+
+M3 (parallel worktree, pure Go — no DB): money, invoice totals/status, FY helpers, and
+the numbering *format* + allocator logic behind a one-method seam
+(`NextSeq(ctx) (int64, error)`) so the 50-goroutine gapless test runs against a fake; the
+SQL-backed seam and its own concurrency test land in M5 where the store exists.
+
+## 2026-11-27 — M0 (scaffold) — SLICE PLAN, written before dispatch
+
+Milestone: 0 (scaffold, config, health, cross-build). Status: slices defined, not started.
+
+One worktree, serial. The slices touch overlapping directories (`cmd/`, `internal/`), so
+splitting them across agents would violate the one-writer rule for no gain.
+
+- **M0-S1** `go mod init`, toolchain pin, `cmd/caff-invoices` with the six subcommands
+  (`serve`, `worker`, `migrate`, `bootstrap-admin`, `healthcheck`, `version`), and
+  `internal/config`: env loading for the whole AGENTS.md table, fail-fast validation
+  naming the offending variable, tests for every required-missing case.
+- **M0-S2** `internal/web`: middleware chain (security headers, request ID, recovery,
+  structured logging), `GET /healthz` returning an explicit status (unhealthy until M1
+  wires a database), `html/template` layout + one page with `//go:embed`, HTMX vendored
+  into `web/static/`, Tailwind input CSS, `Makefile` (`build test vet fmt css run`).
+- **M0-S3** `Dockerfile` + `.dockerignore` + `README.md` env table. **Deliverable,
+  verified by inspection only** — no daemon available, and none will be run.
+
+Acceptance evidence required at close: `make vet fmt test`, cross-builds for amd64/arm64
+with `CGO_ENABLED=0`, `healthcheck` exit codes both ways, `curl /healthz` output, a
+startup failure naming `CAFF_DB_KEY`, and a repo-secret grep.

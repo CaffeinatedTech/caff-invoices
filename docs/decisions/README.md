@@ -96,8 +96,9 @@
   - Headless Chrome/`chromedp` — a large dependency and a moving target.
   - `jung-kurt/gofpdf` is **archived** (2021). `go-pdf/fpdf` is also read-only.
     Do not start here.
-- Decision: a **pure-Go PDF library**, pinned to a real tag, chosen in M1 by a short
-  spike. Candidates verified present on the module proxy at the time of writing:
+- Decision: a **pure-Go PDF library**, pinned to a real tag, chosen in a short spike in
+  **M6** (PLAN.md is authoritative; M1's spike is reserved for encryption mechanics).
+  Candidates verified present on the module proxy at the time of writing:
   | Module | Latest | Notes |
   |---|---|---|
   | `github.com/signintech/gopdf` | v0.38.6 (2026-11-21) | Actively released, low-level, easy to control exactly |
