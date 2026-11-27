@@ -30,7 +30,9 @@
 
 # ADR-002 — Encryption at rest: pure-Go page-level VFS, not SQLCipher
 
-- Status: accepted (2026-11-27), **review before M1** — see "Reversibility".
+- Status: **accepted and confirmed by owner** (2026-11-27). No CGO, no SQLCipher.
+  The M1 spike validates the mechanics (see "Reversibility"); the SQLCipher recipe is
+  retained as a documented escape hatch only, not as plan B.
 - Context: S2 requires the whole database encrypted at rest, assuming the file and
   backups leak. Two working patterns exist in `~/projects`:
   - `caffeinated-clients`: **SQLCipher** via `github.com/sjzar/go-sqlcipher` (CGO),
@@ -70,13 +72,15 @@
   - If tamper-evidence is later wanted, `gosqlite.org/vfs/vault` (pure Go,
     per-page integrity with a signed root, multi-recipient keys) is the documented
     upgrade path. Verified to exist on the proxy at v0.14.0.
-- Reversibility: **decide in M1 with a spike, not on faith.** The spike must (a)
+- Reversibility: the pure-Go path is the decided implementation. The M1 spike exists to
+  prove the mechanics, not to re-litigate the choice. It must (a)
   write and read a row, (b) fail closed on a wrong key, (c) prove the file on disk is
   ciphertext (`strings`/`grep` for a known plaintext must find nothing), (d) confirm
   `VACUUM INTO` produces a backup that reopens with the same key, and (e) confirm the
   build works for both `linux/amd64` and `linux/arm64`. If the pure-Go path fails
-  any of these, fall back to the `caffeinated-clients` SQLCipher recipe, which is
-  known-good in this environment.
+  any of these, stop and escalate to the owner before swapping mechanisms: the
+  `caffeinated-clients` SQLCipher recipe is known-good here, but adopting it means
+  accepting CGO and a musl static link, which the owner has declined.
 - **Backup consequence (important):** because encryption is at the VFS/file layer and
   the key is not in the file, a backup restored without the key is permanent loss.
   The backup script must copy with `.backup`/`VACUUM INTO` on the *live* connection
@@ -180,3 +184,109 @@
   Cross-checks (`subtotal + gst == total`) are asserted, not assumed.
 - Rejected: `shopspring/decimal` (a dependency to do what `int64` already does when
   the scale is fixed at 2), and float64 (wrong).
+
+# ADR-007 — Invoice numbering: continuous sequence, cosmetic year segment
+
+- Status: accepted (2026-11-27)
+- Context: owner decision. Format `INV-2026-0001`, year = **calendar** year of issue,
+  sequence **continuous forever** (no annual reset), and a **configurable starting
+  number** because the business is migrating from another system that has already used
+  numbers.
+- Decision:
+  - One counter, `invoice_sequences`, keyed on a constant row. It never resets. The
+    `{year}` in the rendered number is decoration; uniqueness comes from `{seq}`.
+  - `INVOICE_START` seeds the counter **once**, in the migration that creates the
+    table, and refuses to seed if any invoice already exists. It is not re-read at
+    startup, so changing the env var later cannot rewind or jump the counter.
+  - Issued numbers are also `UNIQUE`-constrained as rendered strings. Belt and braces:
+    even if a template change mid-year produced a collision, the database refuses it
+    rather than issuing a duplicate invoice.
+  - Padding is a minimum width, not a cap: `INV-2026-10000` is valid.
+- Why continuous rather than per-year reset:
+  - Per-year reset requires "what is the next number for *this* year", which is a
+    different question every January and a classic source of duplicate numbers when a
+    clock, a timezone, or a backdated invoice crosses the boundary.
+  - A continuous sequence makes the number itself a monotonic audit trail: a lower
+    number is always an older invoice. That is genuinely useful when reconciling.
+  - The owner's requirement is explicit and it removes a whole class of bug.
+- Why the year is still printed: it is most of what a customer or an accountant uses to
+  locate the invoice, and it costs nothing. Its repetition (`INV-2026-0001` and
+  `INV-2026-0154` … `INV-2026-0320` all existing in 2026) is harmless because the
+  sequence disambiguates.
+- Consequence for migration: the starting number must be **greater than the highest
+  number issued by the old system**, or history becomes ambiguous. The bootstrap step
+  documents this and the app shows the configured start on the settings page so it can
+  be sanity-checked before the first issue.
+- Consequence for recurring invoices (F11.3): a recurring invoice consumes a sequence
+  number like any other, and renders with `R` prepended: `RINV-2026-0042`. Because `R`
+  is prepended to the whole rendered number, and the sequence advanced normally, the
+  next manual invoice is `INV-2026-0043` with no ambiguity.
+
+# ADR-008 — Ubank via CSV, and the integrity guarantee it costs
+
+- Status: accepted (2026-11-27)
+- Context: ADR-004 chose statement parsing over bank APIs specifically because a
+  statement **proves its own completeness** (`opening + movements = closing`, printed on
+  the document). The owner supplied a Ubank **CSV** export, not a PDF. Verified against
+  the real file (`prototype/fixtures/ubank-statement.csv`, 32 rows, Oct 2026):
+  - Format: `"Date","Description","Debit","Credit","Balance"`, quoted, `$`/`+`/`,` in
+    money, dates as `01 Oct 2026`, unsigned Debit/Credit columns — same sign convention
+    as the Westpac PDF, so the same sign-from-balance-delta rule applies.
+  - **Every row carries a running balance.** Summing deltas reproduces the final balance
+    exactly (opening derived as `balance − amount` of row 1 = $272.13; closing $804.44;
+    `opening + credits − debits = 804.44`; **0 drift rows**).
+  - **But there is no opening/closing summary block and no statement header.** The CSV
+    is a row range, not a statement.
+- Decision: parse Ubank **CSV**, and state the reduced guarantee honestly rather than
+  pretending it equals the PDF path.
+  - **Detectable:** any missing, duplicated or misread **interior** row — the running
+    balance stops reconciling at that point, and the app names the row.
+  - **Undetectable on a single import:** a missing **first** or **last** row, because
+    there is no printed opening/closing to anchor against. A truncated export looks
+    perfectly consistent.
+  - **Mitigation, and it is not optional:** the importer requires the user to confirm the
+    opening and closing balances shown by the bank's own UI for the period (two fields,
+    defaults derived from the file). If the confirmed closing does not match the last
+    row's balance, the import is refused. This converts an undetectable truncation into
+    a detected one, at the cost of two numbers typed per statement.
+  - Overlap between consecutive exports is expected (date ranges usually overlap) and
+    merges idempotently per F7.4/F7.5 — the balance-delta check runs per *file*, so
+    overlap does not confuse it.
+- Consequences:
+  - `bank_statements` records the source (`pdf` / `csv`), the parsed opening and closing,
+    and whether those were **printed** (PDF) or **user-confirmed** (CSV). The
+    reconciliation screen shows which. A future audit can then tell how strong the
+    assurance was for any given period.
+  - The CSV parser must still run all three checks that apply: running-balance on every
+    row, and the confirmed-opening/closing reconciliation.
+  - If Ubank later supplies a PDF, the PDF parser wins and this ADR's gap disappears.
+- Rejected: treating the CSV as equally trustworthy because it is machine-generated.
+  A truncated or filtered export is a mundane accident, and the user's own requirements
+  say a silently wrong reconcile is worse than no reconcile.
+
+# ADR-009 — Backups are never pruned by the script
+
+- Status: accepted (2026-11-27)
+- Context: owner decision — "keep indefinitely, I will manually clean up as needed." The
+  sibling projects (`staticsend/backup.sh`) prune at 30 days.
+- Decision: `scripts/backup.sh` **uploads and never deletes**. There is no
+  `RETENTION_DAYS`, no pruning loop, no `aws s3 rm` call in the script at all. Cleanup is
+  a manual operation, by the owner, using StorJ's console or a documented `aws s3 rm`.
+- Why this is the right default here despite being "unbounded":
+  - The two failure modes of an automated pruner are (a) deleting more than intended
+    during a bad date calculation, and (b) deleting the only surviving copy of a period
+    after a run of failed backups. Both are silent and unrecoverable.
+  - ATO record-keeping is five years. A 30-day prune contradicts it unless a second
+    monthly tier exists, and two retention mechanisms is more machinery than this needs.
+  - Backups here are small (single-user SQLite, tens of MB with receipts). Keeping every
+    daily backup for years is a few dollars of StorJ, which is cheaper than the thinking
+    time required to get a prune rule right.
+- Consequences:
+  - The script's job is narrow and safe: make one consistent encrypted copy, upload it,
+    report. It is much harder to get that wrong.
+  - The bucket grows monotonically. `docs/runbooks/backup-restore.md` documents a manual
+    cleanup procedure, including "verify you are deleting a copy you also have elsewhere
+    before deleting it", and warns that pruning is the only operation in this system
+    that can destroy the last copy of a financial record.
+  - Monitoring flips from "did the prune run" to "did the upload run", which is the
+    question that actually matters.

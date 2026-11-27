@@ -41,8 +41,9 @@ set -euo pipefail
 # 4. Copy /data/blobs into the staging dir
 # 5. tar -czf archive.tar.gz -C "$STAGE" .                   # code + blobs together
 # 6. aws s3 cp archive "s3://$BUCKET/caff-invoices-backup-$(date +%F-%H%M%S).tar.gz"
-# 7. Prune backups older than RETENTION_DAYS
-# 8. Monitor ping "success"
+# 7. Monitor ping "success"
+
+# THERE IS NO PRUNE STEP. Do not add one. See ADR-009.
 ```
 
 Notes carried over from the sibling script because they were learned the hard way:
@@ -96,11 +97,38 @@ Record the observed output and date in `PROGRESS.md` under M1, and again under M
 5. Verify row counts against the pre-restore numbers you wrote down.
 6. Only then delete the old `/data` directory.
 
-## Retention
+## Retention — indefinite, cleaned up by hand (ADR-009)
 
-Default 30 days of daily backups. Financial records have a **five-year** ATO
-record-keeping requirement, so the bucket needs a monthly-longer-term tier: keep
-monthly backups for seven years (e.g. S3 lifecycle rule to colder storage, or a
-separate monthly prefix that the prune script never touches).
+**The script never deletes anything.** There is no `RETENTION_DAYS`, no pruning loop,
+and no `aws s3 rm` anywhere in `scripts/backup.sh`. Backups accumulate until the owner
+removes them deliberately.
 
-**Do not let a 30-day retention policy delete the only copy of a financial year.**
+Why: the two ways an automated pruner fails are (a) deleting more than intended because
+of a date-calculation bug, and (b) deleting the last good copy after a run of silent
+backup failures. Both are silent and unrecoverable. Backups here are small, and StorJ
+storage costs a few dollars a year, which is cheaper than getting a prune rule right.
+It also sidesteps the five-year ATO record-keeping requirement entirely.
+
+### Manual cleanup, when you want to reclaim space
+
+You do not have to do this. If you do, the rule is: **never remove a copy that is the
+only copy of a period you might need.**
+
+```bash
+# See what is there, oldest first
+aws s3 ls "s3://$BUCKET/" --endpoint-url "$S3_ENDPOINT" | sort
+
+# Before deleting anything, verify the newest backup restores (run the drill below).
+# Then delete a specific object — never a date-prefix wildcard.
+aws s3 rm "s3://$BUCKET/caff-invoices-backup-2026-01-05-030000.tar.gz"   --endpoint-url "$S3_ENDPOINT"
+```
+
+Guidance that keeps this safe:
+
+- Keep at least one backup per month for the last seven years (ATO: five years, plus
+  margin). Dailies older than a few months are the safe ones to drop.
+- **Deleting is the only operation in this system that can destroy the last copy of a
+  financial record.** Treat it as the dangerous operation it is: restore-verify, then
+  delete one specific object.
+- Consider enabling object lock / versioning on the bucket so an accidental `rm` is
+  recoverable. That is cheaper than discipline.

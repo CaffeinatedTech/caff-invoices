@@ -174,8 +174,10 @@ or error string.
   `CAFF_TRUST_PROXY`.
 - Bot mitigation: minimum-response-time check, honeypot field, optional Turnstile
   (disabled when unset).
-- TOTP (F1.10) with single-use enrollment confirm, hashed recovery codes shown once,
-  `CAFF_DISABLE_2FA` break-glass with a loud startup warning.
+- TOTP (F1.10) — **off by default, enabled from inside the app** at Settings, not via
+  env/CLI/bootstrap. Single-use enrollment confirm, hashed recovery codes shown once,
+  password-gated disable, `DISABLE_2FA` break-glass with a loud startup warning. The
+  login page renders the TOTP field only when the account has it enabled.
 - Auth middleware with an explicit, tiny allow-list: `/healthz`, `/login`,
   `/static/*`, `/favicon.ico`. A route not on the list is authenticated by default
   (deny-by-default wiring, not allow-by-default).
@@ -217,9 +219,11 @@ with M1/M2.
   `gst`, `gst-free`, `input-taxed`), status derivation (`draft`, `issued`,
   `part-paid`, `paid`, `void`, and `overdue` as a *function* of due date + outstanding),
   and the number allocator interface.
-- Number allocator against `invoice_sequences`: single transaction,
-  `UPDATE ... RETURNING` or a guarded `UPDATE`, prefix aware, `R` prefix support
-  (F11.3), never reuses.
+- Number allocator against `invoice_sequences` (ADR-007): single transaction,
+  `UPDATE ... RETURNING` or a guarded `UPDATE`; format `INV-{year}-{seq}` with
+  `{year}` = calendar year of issue; **sequence continuous forever**, seeded once from
+  `INVOICE_START` and refused if invoices already exist; minimum-width padding;
+  `R` prefix support (F11.3); rendered string also `UNIQUE`; never reuses.
 - Australian financial year helpers: `FYFor(t)`, `FYBounds("2026-27")`, label
   formatting, and leap-day-safe boundaries.
 
@@ -313,10 +317,12 @@ requirements.
   invoice layout. Record what was evaluated and why.
 - `internal/pdf`: renderer producing the invoice document. Layout is code, with the
   business identity and payment details from config.
-- Tax-invoice content per F4.10: "Tax invoice" wording, seller identity + ABN, issue
-  date, description of supply, GST amount, invoice number, due date. Buyer identity
-  and address when the total is $1,000 or more. A non-GST mode that omits the ABN/
-  "Tax invoice"/GST and says "Invoice".
+- Document content: heading **"Invoice"** with `GST_REGISTERED=false` (the actual
+  state) showing a **`$0.00` GST line with "GST not collected"** (F5a), seller identity
+  + ABN, issue date, description of supply, invoice number, due date, and payment
+  details (BSB, account number, account name, **PayID**). With `GST_REGISTERED=true`
+  the heading becomes "Tax invoice", GST is 1/11, and the $1,000 buyer-detail rule
+  applies. **Both modes tested.**
 - Storage: render on issue, store the bytes, key it by invoice + generator version.
   Re-render creates a new version; the emailed bytes are never silently replaced.
 - Determinism (F9.2): no wall-clock, no random document ID per render. Tested by
@@ -495,7 +501,8 @@ printable.
 **Deliverables**
 - `internal/reports`: FY-bounded aggregates — income from issued invoices by issue date
   (accrual primary), payments received as a separate line, expenses by category,
-  GST collected vs credited shown separately and clearly **not** as income.
+  GST collected vs credited shown separately and clearly **not** as income, printed as
+  a zero line with **"GST not collected"** while `GST_REGISTERED=false` (F5a.5).
   Income by customer, expenses by vendor (F8.6).
 - Handlers + templates: report page with FY selector, print stylesheet, CSV export.
   The report states its basis on the page (F8.2).
@@ -529,7 +536,9 @@ next available number.
   behaviour (one catch-up plus an explicit skipped-periods warning — F11.5), and
   `R`-prefixed numbering (F11.3).
 - Templates + handlers: manage templates, show next run and last generated invoice.
-- Optional auto-issue-and-send per template (F11.7), defaulting to draft.
+- **Auto-issue and auto-email, ON by default** per F11.7, in the same transaction that
+  records generation. Held as `unsent` with a loud flag when it cannot be sent
+  (suppressed, hard-bounced, no address). Draft-only is a per-template opt-out.
 
 **Acceptance criteria**
 - Running the scheduler twice for the same period generates **one** invoice. Tested
@@ -665,18 +674,28 @@ recorded with a dated output — never an unticked box claimed as complete.
 - The orchestrator keeps `PLAN.md` as the single source of ordering. Divergence is an
   edit to this file plus a `PROGRESS.md` note, never a silent reorder.
 
-### Deliberate open questions for the orchestrator to settle with the owner
+### Decisions settled by the owner (2026-11-27)
 
-These are recorded so they are not silently decided by an agent:
+All previously open questions are answered. Do not re-litigate them; they are in
+`requirements.md` and the ADRs.
 
-1. **Encryption mechanism** (ADR-002) — spike decides, but a fallback to SQLCipher is
-   an owner-visible trade-off (CGO + musl static build vs. pure-Go without per-page
-   tamper detection).
-2. **TOTP mandatory or optional** — implemented either way in M2; the default is an
-   owner decision.
-3. **Invoice prefix scheme** — default `2026-`, but `INV-2026-` etc. is config. Confirm
-   before M5, since it appears on every document and cannot be changed retroactively.
-4. **Recurring invoice auto-send** — default draft-only (F11.7). Confirm that automatic
-   issuing *and* emailing is never the default.
-5. **Payment details on the invoice PDF** — BSB/account number are printed (F9.4).
-   Confirm that is wanted on a document that travels by email.
+| # | Question | Decision | Where recorded |
+|---|---|---|---|
+| 1 | Encryption mechanism | **Pure Go** (`ncruces/go-sqlite3` + Adiantum VFS). No CGO, no SQLCipher. | ADR-002 (confirmed) |
+| 2 | Invoice numbering | `INV-<calendar-year>-<seq>`, **continuous sequence forever**, configurable start for migration | F4.8, ADR-007 |
+| 3 | TOTP | **Off by default**, enabled from inside the app | F1.10 |
+| 4 | Recurring invoices | **Auto-issue AND auto-email**, on by default; failed sends held as `unsent` with a flag | F11.7 |
+| 5 | Payment details on PDF/email | **Yes**: BSB, account number, account name, **and PayID**, on both | F9.4, F10.5 |
+| 6 | GST | **Not registered.** Print `$0.00` GST with "GST not collected", heading "Invoice", ABN still shown, no "Tax invoice" | F5a |
+| 7 | Ubank | **CSV** (PDF not supplied). Parser cannot prove completeness on a CSV — see `research/bank-statement-parsing.md` §7 | F7.3, ADR-008 |
+| 8 | Backup retention | **Keep indefinitely**; manual cleanup by the owner. The script must never prune. | F12.5, ADR-009 |
+
+Two of these changed the plan in ways worth noting for the orchestrator:
+
+- **Auto-send (4) is the highest-risk default in this plan.** An invoice that issues and
+  emails itself while nobody is watching must never fail silently, which is why F11.7
+  requires the `unsent` hold state and the error badge. Do not simplify that away — it
+  is the compensating control for the automation.
+- **Ubank CSV (7) weakens the completeness guarantee** that is the whole justification
+  for statement parsing (ADR-004). That is an accepted, documented reduction in
+  assurance, mitigated by the fact that every CSV row carries a balance. See ADR-008.

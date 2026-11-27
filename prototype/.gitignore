@@ -4,3 +4,11 @@ __pycache__/
 # Real bank statements contain personal data. Never commit them.
 fixtures/*.pdf
 estatement.pdf
+
+# Any statement export, not just PDFs. Real personal data lives in these.
+fixtures/*.csv
+fixtures/*.ofx
+fixtures/*.qif
+fixtures/*.xlsx
+*.csv
+!../docs/reviews/fixtures/*.csv

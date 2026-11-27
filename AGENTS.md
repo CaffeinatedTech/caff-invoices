@@ -208,8 +208,11 @@ naming the variable. Never a config file.
 | `CAFF_BOUNCE_IMAP_*` | no | mailbox polled for DSNs (F10.8) |
 | `CAFF_BUSINESS_NAME` / `_ABN` | yes | rendered on invoices |
 | `CAFF_BUSINESS_ADDRESS` / `_EMAIL` / `_PHONE` | yes | rendered on invoices |
-| `CAFF_BSB` / `CAFF_ACCOUNT_NO` / `CAFF_ACCOUNT_NAME` | no | payment details printed on invoices |
-| `CAFF_INVOICE_PREFIX` | no | default derived from FY, e.g. `2026-` |
+| `CAFF_BSB` / `CAFF_ACCOUNT_NO` / `CAFF_ACCOUNT_NAME` | yes | payment details printed on invoices and in email bodies |
+| `CAFF_PAYID` | no | alternative payment method, printed alongside the bank details |
+| `CAFF_INVOICE_TEMPLATE` | no | default `INV-{year}-{seq}`; `{year}` = calendar year (ADR-007) |
+| `CAFF_INVOICE_START` | no | seed for the continuous sequence, default `1`. **Must exceed the highest number issued by the previous system.** Seeded once; ignored after that. |
+| `CAFF_GST_REGISTERED` | no | default `false`. False prints `$0.00` GST + "GST not collected" and the heading "Invoice" (F5a) |
 | `CAFF_TURNSTILE_SITE_KEY` / `_SECRET` | no | bot mitigation; off when unset |
 | `CAFF_DISABLE_2FA` | no | break-glass; logs a loud warning |
 | `CAFF_BACKUP_*` | no | consumed by the backup script, not the app |

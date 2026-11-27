@@ -302,3 +302,67 @@ vs the printed summary, and running-balance agreement on **every** row.
 - Westpac NZ / Akahu partnership: westpac.co.nz (media release), westpac.co.nz business open banking page
 - NZ API Centre standards: apicentre.paymentsnz.co.nz
 - BankSync pricing: banksync.io/pricing
+
+---
+
+## 7. Ubank CSV (verified against the real export)
+
+Supplied sample: `prototype/fixtures/ubank-statement.csv`, 32 rows, Oct 2026.
+*(Gitignored — contains real names, a BSB and spending. It is the only copy in the
+repo; do not commit it.)*
+
+### Format
+
+```
+"Date","Description","Debit","Credit","Balance"
+"01 Oct 2026","Railway Railway.com Us","$7.90","","+$264.23"
+"03 Oct 2026","Payment from PARKER ADAM MATHEW","","$395.00","+$630.23"
+```
+
+- Quoted CSV, header row present.
+- Date `01 Oct 2026` (day-first, abbreviated month, 4-digit year) — **not** `DD/MM/YY`
+  like the Westpac PDF. Two date formats to support.
+- Money carries `$` and `,` and the balance carries a leading `+`. Strip, then parse.
+- Debit/Credit are **separate unsigned columns**, same convention as the Westpac PDF:
+  the same "derive the sign from the balance delta, then cross-check" rule applies and
+  needs no second implementation.
+- `Transfer` appears as a description with no counterparty, both directions. These are
+  internal moves; the reconciliation UI must let them be classified as transfers so they
+  are not chased as payments.
+
+### Integrity — measured, not assumed
+
+| Check | Result |
+|---|---|
+| Every row carries a running balance | Yes |
+| Row deltas reproduce the next balance | **0 drift across all 32 rows** |
+| Opening derivable | `balance − amount` of row 1 = **$272.13** |
+| Closing | last row's balance = **$804.44** |
+| `opening + credits − debits` | 272.13 + 3865.00 − 3332.69 = **$804.44** ✓ |
+| Printed opening/closing summary block | **Absent** |
+| Statement header / period | **Absent** |
+
+### The consequence, stated plainly
+
+The CSV is a **row range, not a statement**. It has no header, no period and no summary,
+so:
+
+- a **missing interior row** is caught (the balance stops reconciling, at a named row),
+- a **missing first or last row is invisible** — a truncated export is internally
+  consistent and passes every check available in the file.
+
+That directly weakens the property that justified choosing parsing over an API in
+ADR-004. Resolution in **ADR-008**: the importer requires the user to confirm the
+opening and closing balances the bank shows for that period, and refuses the import if
+the file's last balance disagrees. Two typed numbers per statement converts an
+undetectable truncation into a detected one.
+
+### Parser notes for M9
+
+- Empty strings in the debit/credit columns mean "no amount", not zero — distinguish
+  them so a zero-value transaction is not silently dropped.
+- Overlapping date ranges between consecutive exports are normal and must merge
+  idempotently; the running-balance check runs **per file**, so overlap does not
+  confuse it.
+- Reconcile against the confirmed closing, not against the last row, or a truncation
+  passes.

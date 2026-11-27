@@ -86,3 +86,71 @@ Milestone: pre-M0. Status: planning complete, awaiting approval.
 - Owner approves `requirements.md` and answers the five open decisions.
 - M0: scaffold, then M1's encryption spike. No feature code until the spike's evidence
   is recorded.
+
+---
+
+## 2026-11-27 — owner decisions recorded (no code)
+
+Milestone: pre-M0. Status: planning revised to match decisions; ready for M0.
+
+**What happened**
+
+- Owner confirmed **pure Go encryption** (no SQLCipher, no CGO). ADR-002 re-worded:
+  the M1 spike now *validates mechanics* rather than re-opening the choice, and the
+  SQLCipher recipe is an escape hatch requiring escalation rather than "plan B".
+- Recorded eight owner decisions into `requirements.md`, `PLAN.md` and the ADRs:
+  1. Numbering `INV-<calendar-year>-<seq>`, **continuous sequence forever**, with a
+     configurable **starting number** for cutover from the previous system → F4.8,
+     ADR-007.
+  2. TOTP **off by default**, enabled from **inside the app** (not env/CLI/bootstrap)
+     → F1.10.
+  3. Recurring invoices **auto-issue and auto-email, on by default** → F11.7. This is
+     now the highest-risk default in the plan, so F11.7 gained the compensating
+     controls: same-transaction issue+queue, an explicit `unsent` hold state when a send
+     cannot happen, and a visible error badge. An invoice that exists but was not
+     delivered must never look delivered.
+  4. Bank details **and PayID** on both PDF and email → F9.4, F10.5.
+  5. **Not GST-registered**, but documents still show a `$0.00` GST line with
+     "GST not collected", heading "Invoice", ABN still printed → new section F5a.
+     Both GST modes stay implemented and tested (`GST_REGISTERED` flag).
+  6. Ubank: **CSV only** (no PDF supplied) → ADR-008.
+  7. Backups: **never pruned**, kept indefinitely, manual cleanup → ADR-009.
+- Examined the supplied Ubank CSV and measured it rather than trusting it: 32 rows,
+  0 balance drift, opening derivable at $272.13, closing $804.44, totals reconcile.
+  **But it has no header and no summary block**, so a missing first or last row is
+  undetectable from the file. That weakens the completeness guarantee that justified
+  ADR-004, so ADR-008 adds a mandatory user confirmation of opening/closing balances on
+  CSV import, and F7.1a requires statements to record whether their balances were
+  *printed* or *user-confirmed*.
+- **Security finding, fixed:** `prototype/fixtures/ubank-statement.csv` contained real
+  names, a BSB and account numbers, and was **not** gitignored (only `*.pdf` was). The
+  top-level ignore now covers statement exports broadly, and
+  `prototype/fixtures/.gitignore` denies everything except `README.md`. Nothing was
+  committed.
+
+**Evidence**
+
+- Measured Ubank CSV: `32 rows`, `drift rows: 0`, `opening 272.13`,
+  `closing 804.44`, `opening + credits - debits = 804.44`, `debits 3332.69`,
+  `credits 3865.00`.
+- `git check-ignore prototype/fixtures/ubank-statement.csv` → now matched by
+  `prototype/fixtures/.gitignore:5`.
+- `grep` for PII across all text files → none.
+
+**Deferred / open**
+
+- Owner must supply (or confirm they do not have) a Ubank **PDF**, if they ever want the
+  stronger guarantee for that account. CSV remains the documented path.
+- S11 now states explicitly that statement files and receipts are **plaintext on the
+  volume outside the encrypted DB**. That is an accepted gap with a recorded upgrade
+  path (per-file AES-GCM from `DB_KEY`, or BLOB-in-DB). **Owner should confirm this is
+  acceptable**, now that it is written down rather than glossed.
+- `prototype/fixtures/westpac_au_real_sample.pdf` and the Ubank CSV still contain real
+  personal data locally. Gitignored, but replace with redacted/synthetic fixtures before
+  any move to a shared or public remote.
+- First invoice number for cutover not yet known. Needed before M5 can be *used*, not
+  before it can be built (it is config).
+
+**Next**
+
+- M0 scaffold, then M1 encryption spike with the pure-Go path.

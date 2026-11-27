@@ -86,10 +86,17 @@ Recorded so they are not invented later:
   responses that are inhumanly fast), a honeypot field, and optional Cloudflare
   Turnstile when keys are configured. Turnstile must be **off by default** so the app
   works self-hosted with no third-party dependency.
-- **F1.10** TOTP as an optional second factor (`crypto/hmac` + `base32`, RFC 6238).
-  Recommended on, self-hosted finance app, internet-facing. Enrollment is a settings
-  action with a single-use confirm code; recovery codes are hashes, shown once.
-  A documented `DISABLE_2FA` break-glass env var exists and logs a loud warning.
+- **F1.10** TOTP as an **optional, opt-in** second factor (`crypto/hmac` + `base32`,
+  RFC 6238), **off by default** (owner decision). It is enabled from **inside the
+  authenticated app**: Settings → Enable two-factor → scan/enter the secret → confirm
+  with one code. No env var, no CLI, no bootstrap-time enrollment.
+  - Recovery codes are generated at enrollment, shown exactly once, stored as hashes,
+    and accepted in place of a code.
+  - Disabling TOTP requires the current password (and a current code once enabled).
+  - The login page shows the TOTP field only when the account has TOTP enabled, so a
+    user who never turns it on never sees it.
+  - A `DISABLE_2FA` break-glass env var exists for a lost authenticator and logs a loud
+    warning at startup.
 - **F1.11** Changing the password or re-enrolling TOTP requires the current password.
 - **F1.12** All session/CSRF tokens come from `crypto/rand`. No `math/rand` anywhere.
 
@@ -134,13 +141,28 @@ Recorded so they are not invented later:
   atomically at the moment of issue (see F4.8).
 - **F4.7** Once issued, an invoice's amounts are immutable. Corrections are made by
   voiding and reissuing, not by editing. Editing an issued invoice is a bug.
-- **F4.8** **Numbering.** Format is `<prefix><seq>` where prefix defaults to the
-  financial year of issue date (`2026-`) and seq is zero-padded (`0001`), giving
-  `2026-0001`. Allocation is a single transaction that increments a counter row and
-  returns the value; two concurrent issues can never receive the same number. Numbers
-  are never reused, and a gap is acceptable (voided invoices keep their number).
-- **F4.9** The prefix is configurable (`2026-`, `INV-2026-`, etc.). Changing the prefix
-  affects future allocations only and must never renumber history.
+- **F4.8** **Numbering.** Format is `INV-<calendar-year>-<seq>`, e.g. `INV-2026-0001`.
+  The year is the **calendar year of the issue date**, not the financial year. `seq` is
+  zero-padded to at least 4 digits.
+  - **The sequence is continuous and never resets** — not annually, not on prefix
+    change, never. The year segment is cosmetic and may repeat a value; the sequence
+    alone guarantees uniqueness.
+  - Allocation is a single transaction that increments the counter and returns the
+    value. Two concurrent issues can never receive the same number.
+  - Numbers are never reused. A gap is acceptable: voided invoices keep their number.
+  - **A starting number is configured** (`INVOICE_START`, default 1) so a business can
+    cut over from another system without reusing historical numbers. The counter is
+    seeded once, at migration, from `INVOICE_START`; it is not re-read on every start.
+    Seeding is refused if any invoice already exists.
+  - Width: if the sequence outgrows the padding (`INV-2026-10000`), it simply widens;
+    it never truncates.
+- **F4.9** The prefix template is configurable (`INV-{year}-{seq}`,
+  `{year}-{seq}`, `INV-{seq}`), where `{year}` is the calendar year of issue and
+  `{seq}` is the continuous sequence. Changing the template affects future allocations
+  only and must never renumber history. Two invoices may therefore share a `{year}`
+  segment and differ only in `{seq}`, which is why uniqueness is enforced on the
+  sequence, not on the rendered string — but the rendered string is also unique-constrained
+  so a duplicate is impossible even if the template changes mid-year.
 - **F4.10** A tax invoice must render, at minimum: the words **"Tax invoice"**, the
   seller's identity and ABN, the date of issue, a description of what was sold, and the
   GST amount (or a statement that the total includes GST). For totals of $1,000 or more,
@@ -160,12 +182,31 @@ Recorded so they are not invented later:
 - **F5.5** Deleting a payment is a soft delete with an audit row, because it changes
   the invoice's outstanding balance.
 
+### F5a — GST registration status
+
+- **F5a.1** The business **is not registered for GST** (owner decision). This is a
+  configuration flag `GST_REGISTERED`, default `false`, not a hardcoded assumption, so
+  it can be switched on later without a code change.
+- **F5a.2** While unregistered, every issued document still prints a **GST line showing
+  `$0.00`** with the note **"GST not collected"**. It does not print an ABN as a GST
+  registration, does not say "Tax invoice", and does not claim GST of 1/11.
+- **F5a.3** The document heading reads **"Invoice"**, not "Tax invoice" (F4.10). The
+  business ABN **is** still printed on the document, because it identifies the supplier
+  and customers expect it — it is simply not presented as a tax-invoice ABN.
+- **F5a.4** `GST_REGISTERED=true` flips the document to "Tax invoice", computes GST at
+  1/11, and enables the $1,000 buyer-detail rule (F4.10). Both modes are tested.
+- **F5a.5** The P&L (F8) prints the same note: a zero GST collected line is shown with
+  "GST not collected", never omitted — an absent line reads as an omission, a zero line
+  reads as a statement.
+
 ### F6 — Expenses
 
 - **F6.1** Fields: vendor (optional), date, amount (inc GST), GST amount, category,
   description, reference, receipt attachment (optional), notes.
-- **F6.2** GST on an expense is stored as an amount in cents, defaulting to
-  `amount / 11` rounded half-up, and editable for GST-free purchases.
+- **F6.2** GST on an expense is stored as an amount in cents, defaulting to `amount / 11`
+  rounded half-up **when `GST_REGISTERED` is true**, and to `0` when it is false (an
+  unregistered business cannot claim GST credits, so recording them would be
+  misleading). Always editable per expense.
 - **F6.3** Expenses feed the profit-and-loss report. They do not need to be reconciled
   to a bank line in v1, but carry an optional link to one (see F8).
 - **F6.4** Receipt attachments are stored as files on the data volume, referenced by
@@ -173,9 +214,13 @@ Recorded so they are not invented later:
 
 ### F7 — Bank statements and reconciliation
 
-- **F7.1** Statements are uploaded as PDF (see `research/bank-statement-parsing.md`).
-  A CSV import path exists as a fallback. Two institutions are in scope from the start:
-  Westpac (PDF or CSV) and Ubank (PDF or CSV).
+- **F7.1** Statements are uploaded as PDF or CSV (see
+  `research/bank-statement-parsing.md`). Two institutions are in scope: **Westpac (PDF,
+  the primary path)** and **Ubank (CSV — no PDF supplied)**.
+- **F7.1a** Each stored statement records its source format and whether its opening and
+  closing balances were **printed on the document** (PDF) or **confirmed by the user**
+  (CSV). See F7.3a. The reconciliation screen shows which, so the strength of the
+  assurance behind any reconciled period is visible rather than assumed.
 - **F7.2** The parser is per-institution, selected by a fingerprint of the document
   layout, never by a hardcoded column offset. Adding an institution is a new parser
   plus a committed fixture, not a config change.
@@ -184,6 +229,12 @@ Recorded so they are not invented later:
   each row's running balance must agree with its amount. A document that fails any
   check is quarantined: parse errors are shown to the user, and **nothing from it is
   written to the ledger**. There is no "best effort" import.
+- **F7.3a** **CSV imports have a weaker guarantee and must say so.** A CSV export has no
+  printed opening/closing block, so a truncated first or last row is undetectable from
+  the file alone. The importer therefore **requires the user to confirm the opening and
+  closing balances** for the period and refuses the import if the file's last balance
+  does not match the confirmed closing. Interior rows remain fully checked by the
+  running-balance test. See ADR-008.
 - **F7.4** Re-importing a statement is idempotent. Transactions are keyed on
   `(institution, account, date, normalised description, signed amount)` plus an
   occurrence counter for genuine same-day repeats.
@@ -226,8 +277,10 @@ Recorded so they are not invented later:
   dates, no random document IDs re-randomised per render).
 - **F9.3** The PDF filename is `2026-0001-<Customer>-INV.pdf` — descriptive and
   customer-identifying. Never `invoice.pdf`.
-- **F9.4** The document embeds the business identity, ABN, bank details for payment,
-  and the tax-invoice fields from F4.10.
+- **F9.4** The document embeds the business identity, ABN, and payment details: **BSB and
+  account number, account name, and PayID** (owner decision). The GST block follows F5a.
+  Both a bank transfer and a PayID are shown, because customers pay by whichever they
+  already use.
 - **F9.5** PDF generation must not require a browser or a Python runtime in the
   container. See ADR-003.
 
@@ -236,6 +289,9 @@ Recorded so they are not invented later:
 - **F10.1** Send an invoice PDF to the customer's billing email: first send, re-send on
   demand, and a reminder. Each send is recorded with its outcome, so "did they get it?"
   is answerable.
+- **F10.1a** Sending may be triggered automatically by a recurring template (F11.7).
+  Automatic sends are subject to every rule in this section; there is no "quiet mode"
+  that skips headers, the body content, or bounce handling.
 - **F10.2** Email transport is SMTP to a self-hosted Stalwart server. No ESP/API in v1;
   the transport is behind a narrow interface so one can be added.
 - **F10.3** Message construction follows `research/email-deliverability.md` in full.
@@ -245,9 +301,9 @@ Recorded so they are not invented later:
   `MIME-Version`, `From` with the business display name, a monitored `Reply-To`, and a
   correct envelope sender so bounces come back somewhere they are read.
 - **F10.5** Body is `multipart/alternative` (plain text + HTML) and **contains the
-  invoice substance itself** — number, amount, due date, payment details. An email
-  whose body is only "please see attached" is prohibited: it is both a deliverability
-  liability and rude.
+  invoice substance itself** — number, amount, due date, and payment details: BSB,
+  account number, account name, and **PayID** (F9.4). An email whose body is only
+  "please see attached" is prohibited: it is both a deliverability liability and rude.
 - **F10.6** One PDF attachment per message. Never a zip. Never password protected.
   Attachment size kept well under 5 MB; a message over the configured ceiling fails
   loudly rather than silently sending a truncated file.
@@ -270,10 +326,10 @@ Recorded so they are not invented later:
 - **F11.2** On its due date a real invoice is created from the template, **preserving
   the template's line items and prices at issue time** (later template edits do not
   retroactively change issued invoices).
-- **F11.3** The generated invoice number is the next sequential number with **`R`
-  prepended** — e.g. next available is `2026-0042`, so the recurring invoice is
-  `R2026-0042`. The sequence advances normally, so the following manual invoice is
-  `2026-0043`.
+- **F11.3** The generated invoice number is the next sequential number rendered normally
+  but with **`R` prepended to the whole number** — e.g. next available is
+  `INV-2026-0042`, so the recurring invoice is `RINV-2026-0042`. The sequence advances
+  normally, so the following manual invoice is `INV-2026-0043`.
 - **F11.4** Generation is idempotent per period. Running the scheduler twice for the
   same period must never produce two invoices; the `(template_id, period_start)` pair
   is unique.
@@ -282,8 +338,20 @@ Recorded so they are not invented later:
   "catch-up" invoice and an explicit warning listing the periods skipped.
 - **F11.6** Yearly recurrence on 29 February issues on 28 February in non-leap years,
   once, and this is tested.
-- **F11.7** Generated invoices start as `draft` by default so nothing is emailed
-  automatically, with an opt-in per template to issue-and-send automatically.
+- **F11.7** Recurring templates **auto-issue and auto-email** (owner decision). Rules:
+  - A template carries `auto_send` (default **on**) and `send_after` (an optional delay,
+    default immediate).
+  - A generated invoice is issued (allocating its number) and queued for email in the
+    same transaction that records the generation, so a crash cannot leave an issued
+    invoice that was never sent or a send with no invoice.
+  - **A failed send never silently disappears**: it surfaces as an error badge on the
+    invoice and in a dashboard list, and is retried per F10.7.
+  - **A generation that cannot be sent — suppressed address, hard bounce on record,
+    no customer email — issues the invoice and holds it as `unsent` with a loud flag**
+    rather than skipping it or sending to a bad address. An invoice that exists but was
+    not delivered must never look delivered.
+  - A template can be set to draft-only (auto_send off) for cases where review is
+    wanted; this is the exception, not the default.
 
 ### F12 — Operations
 
@@ -299,9 +367,10 @@ Recorded so they are not invented later:
   queue, backups if asked) and may run in the same container as `serve` under a small
   supervisor, or as a second Coolify application using the same image and volume.
 - **F12.5** Backups run as a separate script, not in-process: `sqlite3 .backup` to a
-  staging directory, tar+gzip, upload to the StorJ S3 bucket with `aws s3 cp`, retain
-  N days, and ping a monitor. Follow `runbooks/backup-restore.md`; it is deliberately
-  the same shape as the existing projects.
+  staging directory, tar+gzip, upload to the StorJ S3 bucket with `aws s3 cp`, and ping
+  a monitor. **The script never prunes** — backups are retained indefinitely and cleaned
+  up manually (ADR-009). There is no `RETENTION_DAYS` and no `aws s3 rm` in the script.
+  Follow `runbooks/backup-restore.md`.
 - **F12.6** Deployment: one container image to a private registry, run on Coolify, non-root,
   read-only root filesystem where practical, state on a mounted volume at `/data`.
 - **F12.7** Graceful shutdown: stop accepting, let in-flight requests finish, flush the
@@ -336,10 +405,18 @@ Recorded so they are not invented later:
 - **S10** Uploaded files (statement PDFs, receipts) are validated by content, stored
   under an opaque key, served with `Content-Disposition: attachment` and
   `X-Content-Type-Options: nosniff`, and never served from a path containing user input.
-- **S11** Statement PDFs and receipt files are as sensitive as the database. They live
-  on the same encrypted-at-rest volume story as the DB, or they are unencrypted on a
-  volume whose threat model is documented explicitly. **Pick one and write it down**;
-  do not leave a plaintext PDF next to an encrypted DB and call it done.
+- **S11** Statement PDFs/CSVs and receipt files are as sensitive as the database: they
+  contain names, BSBs, account numbers and spending. They are stored in `/data/blobs/`
+  **outside** the encrypted database, so they are **plaintext at rest on the volume**.
+  This is a deliberate, documented gap, not an oversight:
+  - It is recorded here and in `runbooks/backup-restore.md` so no one claims the backup
+    is encrypted when half of it is not.
+  - Blobs are never served without auth, never served inline, and never included in an
+    export by default.
+  - Upgrade path if it becomes unacceptable: encrypt blobs per-file with AES-GCM using a
+    key derived from `DB_KEY` (a small, contained change to the blob store only), or move
+    them into the encrypted DB as a BLOB column for small files. Decide before go-live,
+    and if deferred, say so in `PROGRESS.md`.
 - **S12** Dependencies are minimised and pinned to exact tags. Every added dependency
   needs a one-line justification ("stdlib cannot do X"). `govulncheck` is run in CI and
   clean.
