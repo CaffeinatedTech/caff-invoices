@@ -1435,10 +1435,22 @@ was never touched)
 
 **Deferred / open**
 
-- **M5's adversarial review has not landed.** It is mandatory before M6 (PLAN §0 rule 5)
-  and is dispatched in this session with the M3-inherited findings and the M4 pattern
-  rules named in its brief. PLAN's M5 boxes stay `[~]` until the findings are resolved or
-  accepted in writing.
+- **The first M5 review attempt produced nothing, and the reason is worth recording.**
+  It was dispatched to the bundled `reviewer` agent, whose tool list is
+  `read, grep, find, ls` — no shell. The brief told it to run `go test`, the concurrency
+  test and a mutation audit. It therefore spent 30 minutes reading (141 reads, 99 greps,
+  45 `ls`) and timed out without writing a report. The tree was untouched, so nothing was
+  lost but the time.
+  - This is a **brief defect, not a builder defect**: an agent that cannot run a command
+    must never be asked to produce evidence, because the only available output is an
+    opinion. The same mistake as recording a Docker criterion as passed without a daemon.
+  - Fixed by adding `reviewer-shell` (`~/.pi/agent/agents/reviewer-shell.md`): the review
+    prompt, plus `bash`, with "you may write exactly one file" and "mutate a `/tmp` copy,
+    never the repo" written into the agent itself rather than left to the brief. The
+    brief also gained an explicit time budget and "write a partial report rather than
+    read everything".
+  - The review is re-dispatched and **PLAN's M5 review box stays `[~]`** until a report
+    with evidence exists and its findings are resolved or accepted in writing.
 - **The M3 review's `TestAllocatorConcurrentGapless` criticism is only half closed.** The
   real-SQL version exists and runs under `-race`, but it cannot detect a non-atomic
   increment because `BEGIN IMMEDIATE` serialises writers. A test that decoupled the draw
