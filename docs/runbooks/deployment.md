@@ -105,6 +105,34 @@ invoices arrive. See `docs/runbooks/email-verification.md`.
 - [ ] `PENDING OWNER` — P&L for the current financial year reviewed against the previous
       system's numbers for the same period.
 
+## J. PENDING OWNER — the 375 px / 1440 px visual check
+
+`requirements.md` Q8 and the definition of done both require every user-facing screen to
+be checked at 375 px and 1440 px. An agent can assert the responsive *structure* (viewport
+meta, `overflow-x-auto` tables, `min-w-0 flex-1` search fields, stacked-then-`sm:` grids,
+a wrapping nav) and does — but it cannot see the result, so it must not tick a check it
+did not perform.
+
+Screens that need the check as they land:
+
+- [ ] M2 — `/login`, `/settings`, `/settings/sessions`, the enrolment and recovery-code
+      pages.
+- [ ] M4 — `/customers`, `/customers/new`, `/customers/{id}`, `/customers/{id}/edit`,
+      `/vendors`, `/vendors/new`.
+- [ ] M5 onward — invoice editor, detail, list; then payments, matching, expenses,
+      reports, recurring.
+
+How to check, rather than "look at it":
+
+1. A 375 px viewport in the browser's device toolbar, on a real device if available.
+2. No horizontal scroll on the page body (a wide table scrolls inside its own
+   `overflow-x-auto` container, which is intended and different).
+3. Every tap target at least 44×44 px.
+4. Every form field usable one-thumbed, and the submit button reachable without
+   scrolling past a footer.
+5. At 1440 px the content stays readable rather than stretching to full width (the shell
+   caps at `max-w-3xl` for exactly this).
+
 ## What the build agent's handover must contain
 
 In `PROGRESS.md`, at the end of M13:
