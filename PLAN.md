@@ -127,14 +127,16 @@ backed up and restored. This is the foundation everything else stands on.
 **Spike first (time-boxed, evidence or it did not happen) — ADR-002 validation.**
 The mechanism is already decided (pure Go, `ncruces/go-sqlite3` + Adiantum VFS). This
 spike proves the mechanics work; it does not re-open the choice.
-- [ ] Write and read a row through the encrypted open path.
-- [ ] Wrong key → open fails closed, and **no empty database file is created**.
-- [ ] On-disk file is ciphertext: a known plaintext (e.g. a unique customer name)
+- [x] Write and read a row through the encrypted open path.
+- [x] Wrong key → open fails closed, and **no empty database file is created**.
+- [x] On-disk file is ciphertext: a known plaintext (e.g. a unique customer name)
       is **not** found by `grep -c` / `strings` on the `.db`, `-wal`, `-shm` files.
-- [ ] `VACUUM INTO` backup produced from the live connection reopens with the same key
+- [x] `VACUUM INTO` backup produced from the live connection reopens with the same key
       and yields the same rows.
-- [ ] Cross-builds for `linux/amd64` and `linux/arm64` with `CGO_ENABLED=0`.
-- [ ] Record the observed output in ADR-002. **If any check fails, STOP and escalate to
+- [x] Cross-builds for `linux/amd64` and `linux/arm64` with `CGO_ENABLED=0`.
+      Evidence: `docs/decisions/README.md` § "ADR-002 validation record". The spike is
+      `internal/store/encryption_test.go`, not a throwaway program.
+- [x] Record the observed output in ADR-002. **If any check fails, STOP and escalate to
       the owner** — do not switch to SQLCipher/CGO on your own authority; the owner has
       declined CGO (ADR-002).
 
@@ -176,12 +178,14 @@ spike proves the mechanics work; it does not re-open the choice.
   key still opens it.
 
 **Acceptance criteria**
-- Migrations apply from empty to v1 in one transaction; re-running is a no-op.
-- `go test` covers: wrong key fails closed; a migration that fails mid-way rolls back;
+- [x] Migrations apply from empty to v1 in one transaction; re-running is a no-op.
+- [x] `go test` covers: wrong key fails closed; a migration that fails mid-way rolls back;
   the DB file and its WAL contain no plaintext marker.
-- The restore drill is recorded in `runbooks/backup-restore.md` with the commands and
+- [x] The restore drill is recorded in `runbooks/backup-restore.md` with the commands and
   the observed output, dated.
-- `VACUUM INTO` backup size is sane and the archive restores.
+- [x] `VACUUM INTO` backup size is sane and the archive restores.
+- [!] The live-StorJ half of the drill is `PENDING OWNER` (deployment § G). The local
+  drill is done; the bucket is not, and is not claimed.
 
 **Review focus (adversarial):** wrong-key behaviour, whether any code path can open
 unencrypted, whether backups are restorable, whether the key can leak via a URI, log,
