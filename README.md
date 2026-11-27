@@ -18,6 +18,8 @@ bank-statement parser extracted from the research phase.
 | [`docs/research/`](docs/research/) | Evidence: bank statement parsing, email deliverability. |
 | [`docs/runbooks/`](docs/runbooks/) | Backup/restore and email verification procedures. |
 | [`docs/reviews/`](docs/reviews/) | Adversarial review protocol and reports. |
+| [`docs/runbooks/deployment.md`](docs/runbooks/deployment.md) | Owner-executed deploy steps, and the `PENDING OWNER` checklist |
+| [`docs/kickoff-prompt.md`](docs/kickoff-prompt.md) | The prompt that starts autonomous building |
 
 ## What it does
 

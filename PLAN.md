@@ -60,6 +60,11 @@ M0 scaffold
 M3 can be built in parallel with M1/M2 (it is pure Go, no DB). M10 and M9 can run in
 parallel once M5/M8 land. M13 must be last.
 
+**The plan stops at M13's handover.** Nothing in this plan runs Docker, pushes an image,
+or touches Coolify or StorJ. Deployment is a separate, owner-executed step documented in
+`docs/runbooks/deployment.md`. An agent that cannot run a command must mark the criterion
+pending, never pass it by proxy.
+
 ---
 
 ## Milestone 0 — Scaffold, build, config, deploy skeleton
@@ -87,15 +92,27 @@ reproducible build. No features.
 
 **Acceptance criteria**
 - `make vet fmt test` clean; `go test ./...` offline.
-- `docker build` succeeds; image runs as non-root; `--healthcheck` exits non-zero
-  without a DB and zero once M1 lands.
-- `curl /healthz` on the running container returns JSON with an explicit status.
+- The binary builds for `linux/amd64` and `linux/arm64` with
+  `CGO_ENABLED=0 GOOS=linux go build` — this is the local proof that the pure-Go
+  stack (ADR-002) has no C toolchain dependency.
+- `go build ./... && ./caff-invoices healthcheck` exits non-zero without a DB and zero
+  once M1 lands (run against a temp data dir, not a container).
+- Start the server locally, `curl /healthz` returns JSON with an explicit status.
 - `CAFF_DB_KEY` missing → startup fails with a message naming it. No silent default.
 - Repo contains no secrets: `grep -ri` for a key/secret pattern finds nothing but
   placeholders.
 
-**Review focus:** none required, but a reviewer checks the Dockerfile for a root user
-and an unpinned base image.
+**Docker is written but NOT executed in this plan.** No Docker daemon is available to
+the build agent. The `Dockerfile` and `.dockerignore` are deliverables and are
+**reviewed by inspection** against checklist D in `docs/runbooks/deployment.md`. M13
+records them as "unverified in this environment" rather than pretending they were
+tested. This is a deliberate, documented gap — do not mark a Docker-dependent criterion
+as passed.
+
+**Review focus:** a reviewer checks the Dockerfile by inspection for: non-root `USER`;
+pinned base image digests; no secrets or build args carrying secrets; correct static
+build flags; `HEALTHCHECK` invoking the binary's own subcommand; and that the build
+needs no CGO now that ADR-002 is pure Go.
 
 ---
 
@@ -104,16 +121,19 @@ and an unpinned base image.
 **Goal:** the encrypted database exists, migrates, refuses the wrong key, and can be
 backed up and restored. This is the foundation everything else stands on.
 
-**Spike first (time-boxed, evidence or it did not happen) — ADR-002 decision.**
+**Spike first (time-boxed, evidence or it did not happen) — ADR-002 validation.**
+The mechanism is already decided (pure Go, `ncruces/go-sqlite3` + Adiantum VFS). This
+spike proves the mechanics work; it does not re-open the choice.
 - [ ] Write and read a row through the encrypted open path.
 - [ ] Wrong key → open fails closed, and **no empty database file is created**.
 - [ ] On-disk file is ciphertext: a known plaintext (e.g. a unique customer name)
       is **not** found by `grep -c` / `strings` on the `.db`, `-wal`, `-shm` files.
 - [ ] `VACUUM INTO` backup produced from the live connection reopens with the same key
       and yields the same rows.
-- [ ] Builds for `linux/amd64` and `linux/arm64` (`CGO_ENABLED=0` if pure-Go path).
-- [ ] Record the results in the ADR. If any check fails, switch to the SQLCipher recipe
-      from `caffeinated-clients` and record the fallback as the decision.
+- [ ] Cross-builds for `linux/amd64` and `linux/arm64` with `CGO_ENABLED=0`.
+- [ ] Record the observed output in ADR-002. **If any check fails, STOP and escalate to
+      the owner** — do not switch to SQLCipher/CGO on your own authority; the owner has
+      declined CGO (ADR-002).
 
 **Deliverables**
 - `internal/store`: `Open(dir, key)`, per-connection initialiser applying the key
@@ -575,9 +595,14 @@ whether catch-up can backfill a flood.
 
 ---
 
-## Milestone 13 — Hardening, verification, and release
+## Milestone 13 — Hardening, local verification, and handover for deployment
 
-**Goal:** prove the security and correctness claims, then ship.
+**Goal:** prove the security and correctness claims that can be proven locally, and hand
+over an explicit, checkable list of what remains to be done on the deploy host.
+
+**Boundary: this milestone stops before anything requiring Docker, a registry, Coolify,
+or a network path to StorJ.** Those are executed by the owner later using
+`docs/runbooks/deployment.md`. Do not simulate them, and do not claim them as done.
 
 **Deliverables**
 - Full adversarial review pass across auth, money, email, and parsing (`docs/reviews/`).
@@ -586,25 +611,38 @@ whether catch-up can backfill a flood.
   no plaintext marker (S2 proof); **and** the runbook/report records that expense
   receipts in `/data/blobs/` are plaintext by decision (S11), and that no statement files
   remain after import (F12.8). The proof must not imply more than it shows.
-- Restore drill repeated against the **real** backup path (StorJ), timed and recorded.
+- Restore drill executed **locally** (temp dir + a scratch "bucket" directory standing
+  in for S3, or `aws s3` against a local endpoint if one is available without
+  credentials), timed and recorded. The live StorJ path is a handover item.
+- Deployment readiness review: `docs/runbooks/deployment.md` completed and every
+  Docker/host criterion marked as **pending owner execution**, not as passed.
 - Log redaction test: run with debug logging through a login, an email send, and an
   invoice issue, then grep the log for every secret type.
 - Accessibility and mobile pass at 375/768/1440 on the screens that matter
   (reconcile, invoice detail, report).
-- `README.md` finalised: env table, backup/restore, "what losing the key means", the
-  deploy steps for Coolify.
-- Release checklist: image tagged on both architectures, Coolify app configured with
-  the volume and the key, healthcheck verified driving a zero-downtime deploy.
+- `README.md` finalised: env table, backup/restore, "what losing the key means", and a
+  link to the deployment runbook.
+- **Handover checklist** in `PROGRESS.md`: every remaining deploy step, as a concrete
+  command or click, with the value it needs (e.g. "set `CAFF_DB_KEY` to the 32-byte hex
+  in your password manager and in Coolify").
 
-**Acceptance criteria**
-- Both architectures build and run; the image is non-root and has no shell (or a
-  documented reason it does).
-- A rolling redeploy on Coolify happens with no dropped request (verified by log
-  continuity).
-- The at-rest proof and the restore drill are both written down with observed output.
+**Acceptance criteria (all provable without Docker)**
+- Cross-builds succeed for `linux/amd64` and `linux/arm64` with `CGO_ENABLED=0`.
+- The at-rest proof and the local restore drill are both written down with observed
+  output.
+- Log redaction test passed: debug-level run through login, email send and invoice issue,
+  then grep the log for every secret type.
 - Every finding from every adversarial review is either fixed or explicitly accepted
   with a reason, in the report.
 - `go build/vet/gofmt/test` clean from a fresh clone, offline.
+- `docs/runbooks/deployment.md` exists and lists, unambiguously, the steps that need
+  Docker/registry/Coolify/StorJ, each marked `PENDING OWNER`.
+
+**Explicitly NOT verified here (recorded as pending, never as done)**
+- `docker build`, image size, non-root and no-shell assertions at runtime.
+- Registry push, multi-arch image manifest.
+- Coolify configuration, volume mount, zero-downtime redeploy.
+- Live StorJ upload and restore of a real backup.
 
 ---
 

@@ -175,3 +175,36 @@ Milestone: pre-M0. Status: planning revised to match decisions; ready for M0.
   lines in 30 rather than completeness.
 - Recorded the two-date-format trap (Westpac `01/10/26`, Ubank `01 Oct 2026`) in
   AGENTS.md so M9 does not write one parser assumption for both.
+
+**Kick-off preparation (same session):**
+
+- Wrote `docs/kickoff-prompt.md`: a self-contained orchestrator prompt that builds M0-M13
+  autonomously using subagents for implementation, testing and review, and stops before
+  anything needing Docker.
+- **Adjusted the plan for the no-Docker constraint**, because the original M0 and M13
+  acceptance criteria were unachievable by an agent without a daemon — which would have
+  produced either a blocked session or, worse, a false claim:
+  - M0: `docker build` criteria replaced with local equivalents — `CGO_ENABLED=0`
+    cross-builds for amd64/arm64, `--healthcheck` run against a temp data dir, `/healthz`
+    on a locally-run server. Dockerfile is a deliverable, **reviewed by inspection only**
+    (checklist D in the new deployment runbook).
+  - M13: retitled "Hardening, local verification, and handover for deployment". Live
+    StorJ restore becomes a local drill plus an owner step. Image, registry, Coolify,
+    redeploy, real-bucket restore and the email deliverability proof are all explicitly
+    `PENDING OWNER`.
+- Wrote `docs/runbooks/deployment.md` with sections D-I so the unverified surface is
+  enumerated rather than vague. Section D is the Dockerfile inspection checklist;
+  E-I are owner-executed and every item is marked `PENDING OWNER`.
+- **Consistency audit before handover**, since the kick-off prompt tells the agent to stop
+  and report contradictions:
+  - fixed PLAN.md M1 and AGENTS.md, both of which still said to "switch to the SQLCipher
+    recipe if a check fails" — contradicting the owner's confirmed pure-Go decision. Now:
+    stop and escalate; CGO is out.
+  - removed the stale "CGO + static musl" trap note; replaced with "there is no CGO in
+    this project; needing gcc is a defect, not a build problem".
+  - verified all 10 referenced ADRs exist, all 99 requirement IDs resolve, and no F-ref in
+    PLAN/AGENTS/prompt is dangling.
+
+**Handover state:** planning is complete and internally consistent. No application code
+exists. The next action is a fresh session pasting `docs/kickoff-prompt.md`, starting at
+M0 then M1's encryption spike.

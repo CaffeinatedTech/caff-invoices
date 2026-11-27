@@ -240,10 +240,11 @@ naming the variable. Never a config file.
 
 ## Things that will bite you (learned from sibling projects)
 
-- **CGO + static musl + distroless**: if ADR-002 lands on SQLCipher instead of the
-  pure-Go VFS, the build stage needs `build-base` and the runtime needs a static link.
-  `caffeinated-clients` has the working recipe. Verify the binary has no dynamic
-  dependencies before shipping.
+- **There is no CGO in this project** (ADR-002, confirmed). `CGO_ENABLED=0` must be set
+  in the Dockerfile and every cross-build. If you find yourself needing `build-base`,
+  gcc, or a static musl link, something has pulled in a C dependency — that is a defect
+  to investigate, not a build problem to work around. `ldd` on the binary should say
+  "not a dynamic executable".
 - **`tailwindcss` on Alpine** is musl; fetch the `-musl` release binary or it fails to
   exec with exit 127 (`caffeinated-clients` Dockerfile).
 - **`pdftotext` column grouping lies.** Do not trust `<line>`/`<block>` from
