@@ -158,8 +158,15 @@ func TestCustomerSearchIsParameterisedAndEscaped(t *testing.T) {
 
 	minimalCustomer(t, db, "Acme Welding")
 	minimalCustomer(t, db, "Beta Pty Ltd")
+	// The fixture is chosen so an UNESCAPED wildcard would produce a false match:
+	// if % in the search is not escaped, "100%" becomes LIKE '%100%%', which matches
+	// "100 items Ltd" too. A single row named "100% Discount Co" would pass either
+	// way and prove nothing (found by mutation-testing this very test).
 	minimalCustomer(t, db, "100% Discount Co")
+	minimalCustomer(t, db, "100 items Ltd")
+	// Likewise for _: unescaped, "under_" matches "underXscore" as well.
 	minimalCustomer(t, db, "under_score Ltd")
+	minimalCustomer(t, db, "underXscore Ltd")
 
 	t.Run("literal percent is not a wildcard", func(t *testing.T) {
 		got, err := ListCustomers(ctx, db, ListCustomersOptions{Search: "100%"})
@@ -177,7 +184,7 @@ func TestCustomerSearchIsParameterisedAndEscaped(t *testing.T) {
 			t.Fatalf("ListCustomers() error = %v", err)
 		}
 		if len(got) != 1 || got[0].Name != "under_score Ltd" {
-			t.Errorf("search for under_ returned %v", names(got))
+			t.Errorf("search for under_ returned %v, want only the literal match (an unescaped _ also matches underXscore)", names(got))
 		}
 	})
 
