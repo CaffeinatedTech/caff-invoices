@@ -118,6 +118,64 @@ CAFF_DATA_DIR=/tmp/restore CAFF_DB_KEY=0000... ./caff-invoices healthcheck; echo
 
 Record the observed output and date in `PROGRESS.md` under M1, and again under M13.
 
+## Restore drill — EXECUTED 2026-11-27 (local, no bucket)
+
+This was run, not read. It is the M1 acceptance evidence. It stands in for the live
+StorJ drill, which is `PENDING OWNER` in `deployment.md` § G — the difference is the
+storage backend, not the procedure.
+
+Environment: `CAFF_INVOICE_START=1000`, schema v1, seeded with 3 customers and 1 vendor so
+the row counts mean something. `/tmp/drill/bucket/` stood in for the S3 bucket.
+
+```
+STEP 1  $ caff-invoices backup -out /tmp/drill/bucket/app.db
+        backup: /tmp/drill/bucket/app.db (233472 bytes, mode 0600)
+
+STEP 2  $ tar -czf /tmp/drill/bucket/backup.tar.gz -C /tmp/drill/bucket app.db
+        $ ls -la /tmp/drill/bucket/
+        -rw-r--r-- 1 adam adam 233715 backup.tar.gz
+
+STEP 3  $ rm -rf /tmp/drill/data && mkdir -p /tmp/drill/data     # destroy the "volume"
+        (empty)
+
+STEP 4  $ tar -xzf /tmp/drill/bucket/backup.tar.gz -C /tmp/drill/restore
+        -rw------- 1 adam adam 233472 app.db
+
+STEP 5  $ CAFF_DATA_DIR=/tmp/drill/restore caff-invoices healthcheck
+        ok
+        exit=0
+
+STEP 6  row counts, and the schema version, through the keyed connection:
+        customers = 3
+        vendors = 1
+        invoices = 0
+        settings = 1
+        schema_version = 1
+        first customer name = "Acme Welding"
+
+STEP 7  $ CAFF_DATA_DIR=/tmp/drill/restore CAFF_DB_KEY=<wrong> caff-invoices healthcheck
+        unhealthy: sqlite3: file is not a database
+        exit=1
+        size before/after: 233472/233472     # the wrong key changed nothing
+```
+
+What this proves, and what it does not:
+
+- Proves the copy is consistent, restores into a clean directory, reopens with the same
+  key, and that row counts and `user_version` survive the round trip.
+- Proves a wrong key is refused **without modifying the restored file**, which is the S2
+  claim and the failure mode that would otherwise destroy the only surviving copy.
+- Proves the backup is `0600`. `VACUUM INTO` writes `0644`, so this is the subcommand's
+  own doing and worth keeping: a world-readable copy of the whole financial history is a
+  quiet disaster on a shared host.
+- Does **not** prove anything about StorJ, credentials, the monitor ping, or the
+  scheduled run. Those are § G and remain untouched.
+
+Note the shape of step 6: there is deliberately **no `sqlite3` call anywhere in this
+drill**. The restored file is ciphertext to anything without the key, so a plain
+`sqlite3 app.db ".tables"` would fail confusingly — or, worse, create an empty database
+next to the real one.
+
 ## Restore into production
 
 1. Stop the `serve` and `worker` processes (Coolify: stop the app, so nothing writes).

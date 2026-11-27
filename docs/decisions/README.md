@@ -361,3 +361,37 @@
     file. That is a genuine cost: the parsed rows are the durable record, so
     `bank_transactions` must keep everything needed for a human to re-derive the
     matching decision (description, amount, date, balance) — which it does.
+
+## ADR-002 validation record — M1 (2026-11-27)
+
+The spike is `internal/store/encryption_test.go` rather than a throwaway program, so every
+later change re-proves it. Observed output, all run in this session:
+
+| Check the ADR asked for | Observed |
+|---|---|
+| Write and read a row through the encrypted path | ok, both directions |
+| Wrong key → open fails closed, **no empty database created** | `sqlite3: file is not a database`, exit 1, file size unchanged (233472 → 233472) |
+| A known plaintext is not findable on disk | byte scan of `.db`/`-wal`/`-shm` for `Acme Welding`: absent. `CREATE TABLE` and the table names are also absent, i.e. the schema itself is encrypted |
+| `VACUUM INTO` backup reopens with the same key and the same rows | ok; row counts and `user_version` survived the round trip |
+| Cross-builds for `linux/amd64` and `linux/arm64`, `CGO_ENABLED=0` | both `statically linked`; `ldd` says `not a dynamic executable` |
+
+Three things the ADR did not anticipate, now recorded because they constrain the code:
+
+1. **The key must go in `VACUUM INTO`'s destination URI.** Adiantum reads a new database's
+   key from a URI parameter or a per-schema `PRAGMA`, and there is no keyless-URI
+   alternative for a main database: a VFS wrapper cannot substitute the key, because the
+   upstream `hbshFile` only consults its HBSH factory when a key was supplied. Attempted
+   and failed — a keyless open leaves every write failing `unable to open database file`.
+2. **SQLite echoes that URI, key included, in its error text** — even when the destination
+   is bound as a parameter. So `store.Backup` scrubs the key (hex, upper-hex, base64,
+   query-escaped base64) out of every error it returns and never logs the statement. This
+   is S3 compliance, not tidiness.
+3. **`VACUUM INTO` creates the destination `0644`.** The backup is written to a temp name,
+   chmodded `0600`, then renamed, so a partial or world-readable copy can never be mistaken
+   for a good backup.
+
+One consequence worth restating for the operator: a **wrong key on an existing database
+must not create one**. Adiantum treats a missing path as empty so `PRAGMA key` can follow,
+and SQLite then leaves a **0-byte file even with a wrong key**. `store.Open` therefore
+opens an existing file with `mode=rw` and never creates; only `migrate` has a create path,
+and it is a different function whose name says so.

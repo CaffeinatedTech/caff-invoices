@@ -724,3 +724,41 @@ itself forced, and both are now recorded in PLAN and `requirements.md`: F11.4's 
 lives on the generated invoice (a template has no period), and template line items needed
 their own table. Quantity is `quantity_milli` on both line tables, so the fractional-hours
 requirement cannot introduce a float into a money multiplication.
+
+### M1 — complete. Backup subcommand, script, and the restore drill, executed
+
+`caff-invoices backup -out <path>` does `VACUUM INTO` over the keyed connection, writes
+`0600` via a temp file, and scrubs the key from every error it returns (measured earlier:
+the destination URI must carry `hexkey=` and SQLite echoes that URI in its error text).
+`scripts/backup.sh` drives it, archives with the receipts, uploads with `aws s3 cp`, pings
+the monitor on start and on failure, and **contains no delete** — `grep` for
+`aws s3 rm|RETENTION|prune` finds only the comments saying not to add one. `bash -n` and
+`shellcheck` are clean.
+
+**The restore drill was executed, not documented.** Full output is in
+`docs/runbooks/backup-restore.md` § "Restore drill — EXECUTED". In summary:
+
+```
+backup   → 233472 bytes, mode 0600
+destroy  → rm -rf the data dir
+restore  → untar into a clean directory
+healthcheck with the right key → ok, exit 0
+row counts → customers 3, vendors 1, invoices 0, settings 1, user_version 1
+               first customer name = "Acme Welding"
+healthcheck with a wrong key  → file is not a database, exit 1
+               size before/after: 233472/233472   (nothing written)
+```
+
+M1's acceptance criteria, each demonstrated:
+
+| Criterion | Evidence |
+|---|---|
+| Migrations apply empty→v1 in one transaction | `schema v0 -> v1: applied 1 migration(s)` |
+| Re-running is a no-op | `schema v1: up to date, nothing applied` |
+| A failing migration rolls back | `TestFailedMigrationRollsBackEverything`; mutation-tested (seeding moved outside the tx fails 5 tests) |
+| Wrong key fails closed | `exit=1`, file bytes unchanged |
+| No plaintext in the DB or WAL | byte scan: no marker, no `CREATE TABLE`, no table names |
+| `healthcheck` exit 0 with the right key, non-zero with the wrong one | both observed above |
+| Restore drill recorded, dated, with output | `docs/runbooks/backup-restore.md` |
+
+M1-S5 (update ADR-002 with these numbers) is done in the same commit.

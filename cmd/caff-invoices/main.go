@@ -57,6 +57,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"serve":           cmdServe,
 		"worker":          cmdWorker,
 		"migrate":         cmdMigrate,
+		"backup":          cmdBackup,
 		"bootstrap-admin": cmdBootstrapAdmin,
 		"healthcheck":     cmdHealthcheck,
 		"version":         cmdVersion,
@@ -93,6 +94,7 @@ func usageText() string {
 		"  serve            run the HTTP server\n" +
 		"  worker           run the scheduler (recurring invoices, email queue)\n" +
 		"  migrate          apply database migrations and exit\n" +
+		"  backup           write a consistent encrypted copy of the database (-out)\n" +
 		"  bootstrap-admin  create the single account, then exit\n" +
 		"  healthcheck      decrypting database read; exit 0 healthy, 1 unhealthy\n" +
 		"  version          print the build version and exit\n"

@@ -321,3 +321,37 @@ func TestRunMigrateFailsWithTheWrongKey(t *testing.T) {
 		t.Errorf("stderr = %q, want the key redacted", stderr.String())
 	}
 }
+
+// TestBackupRequiresADestination pins the one thing that would otherwise fail
+// silently: a backup with no -out must be a usage error, not a copy written
+// somewhere the operator cannot find it.
+func TestBackupRequiresADestination(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if got := run([]string{"backup"}, &stdout, &stderr); got != 2 {
+		t.Fatalf("exit = %d, want 2 (usage) for a missing -out", got)
+	}
+	if !strings.Contains(stderr.String(), "-out") {
+		t.Errorf("stderr = %q, want it to name -out", stderr.String())
+	}
+}
+
+// TestBackupRefusesAMissingDatabase is the S2 rule applied to backups: a backup
+// of a database that does not exist must fail, never create an empty one that a
+// later restore would treat as a real (empty) ledger.
+func TestBackupRefusesAMissingDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(t.TempDir(), "copy.db")
+
+	requiredEnv(t)
+	t.Setenv("CAFF_DATA_DIR", dir)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"backup", "-out", dest}, &stdout, &stderr)
+
+	if code == 0 {
+		t.Fatalf("exit = 0 for a backup of a nonexistent database (stderr %q)", stderr.String())
+	}
+	if _, err := os.Stat(dest); err == nil {
+		t.Error("a failed backup still wrote a destination file")
+	}
+}
