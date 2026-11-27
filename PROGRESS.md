@@ -454,3 +454,36 @@ transaction and re-running is a no-op; a failing migration rolls back; wrong key
 refused with no empty database created; no plaintext marker in the database or its WAL;
 `healthcheck` exit 0 with the right key and non-zero with the wrong one; the restore
 drill's commands and output, dated.
+
+### M1 pre-flight: what the backup mechanism actually requires (orchestrator, measured)
+
+Three measurements that change how M1 must be written. All run against
+`ncruces/go-sqlite3` v0.38.1 + `vfs/adiantum` in a scratch module.
+
+1. **The key cannot be kept out of the `VACUUM INTO` destination.** `adiantum` takes the
+   key for a *new* database from a URI parameter or a `PRAGMA <schema>.key`, and
+   `VACUUM INTO` creates a new file, so the destination URI must carry
+   `hexkey=`. I tried the structural workaround — registering a VFS whose `HBSHCreator`
+   supplies the process key itself, so no URI needs it — and **it does not work for a
+   main database**: `hbshFile` only calls `HBSH` when a key is supplied by URI or
+   PRAGMA, so a keyless open leaves the file key-less and every write fails
+   `unable to open database file`. A keyless URI is therefore not achievable; the URI is
+   the mechanism.
+2. **Which makes error strings a key-leak path.** A failed `VACUUM INTO` returns
+   `unable to open database file: ... file:/path/x.db?vfs=adiantum&hexkey=0001...:
+   lstat ...: no such file or directory` — the key, verbatim, inside the error. Binding
+   the destination as a parameter (`VACUUM INTO ?`) does **not** help: SQLite echoes the
+   resolved URI regardless. So `store.Backup` must **scrub the key from every error it
+   returns** (replace both the hex and the base64 forms with `[redacted]`) and never log
+   the statement. This is a mandatory M1 acceptance criterion with its own test, not a
+   nicety — S3 explicitly forbids the key in a log or an error string.
+3. **`VACUUM INTO` writes the destination `0644`.** For a file containing the entire
+   financial history that is wrong on a shared host; the backup must be created `0600`
+   (write to a temp name, `chmod`, then rename) so a partial or mis-permissioned file can
+   never be mistaken for a good backup.
+
+Also confirmed, so M1-S2 can rely on it: `PRAGMA user_version` is transactional (a
+failed migration rolls the DDL *and* the version back to the previous value);
+`UPDATE ... RETURNING` allocates correctly under an immediate transaction;
+`ON DELETE RESTRICT` is enforced. Verified: rollback left `user_version` at 1 and the
+half-created table absent.

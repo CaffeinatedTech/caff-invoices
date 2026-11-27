@@ -44,6 +44,17 @@ The shell script drives that and then uploads. This is the same instruction ADR-
 already gives ("copy with `.backup`/`VACUUM INTO` on the *live* connection"), just
 executed by `caff-invoices` rather than by `sqlite3`.
 
+**Two traps that constrain the subcommand (measured, see PROGRESS.md M1 pre-flight):**
+1. The destination URI of `VACUUM INTO` **must** carry `hexkey=`, because Adiantum reads
+   a new database's key from a URI parameter or a per-schema `PRAGMA`. There is no
+   keyless-URI alternative for a main database: a VFS wrapper cannot substitute the key
+   because the upstream code only consults its HBSH factory when a key was supplied.
+2. SQLite then **echoes that URI in its error text** ("unable to open database file:
+   ... ?vfs=adiantum&hexkey=0001..."), and binding the destination as a placeholder
+   does not help. So `backup` must scrub both the hex and base64 forms of the key out of
+   every error it returns, and must write the copy `0600` (`VACUUM INTO` creates `0644`)
+   via a temp name and rename.
+
 Same skeleton as `staticsend/backup.sh`, adapted:
 
 ```bash
@@ -53,6 +64,9 @@ set -euo pipefail
 # 1. Validate env: S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY, DATABASE_PATH
 # 2. Monitor ping "start" (Cronivore or equivalent), with a failure trap
 # 3. caff-invoices backup -out "$STAGE/app.db"        # VACUUM INTO, keyed connection
+#    The subcommand writes the copy 0600 and scrubs the key from any error it
+#    returns; see the "Two traps" note above. Do not re-implement this with the
+#    sqlite3 CLI — it cannot read the database at all.
 # 4. Copy /data/blobs into the staging dir
 # 5. tar -czf archive.tar.gz -C "$STAGE" .                   # code + blobs together
 # 6. aws s3 cp archive "s3://$BUCKET/caff-invoices-backup-$(date +%F-%H%M%S).tar.gz"
@@ -62,7 +76,6 @@ set -euo pipefail
 ```
 
 Notes carried over from the sibling script because they were learned the hard way:
-
 - Set `AWS_CONFIG_FILE` with
   `request_checksum_calculation = when_required` /
   `response_checksum_validation = when_required`. Newer AWS CLI versions otherwise
@@ -84,14 +97,20 @@ aws s3 cp "s3://$BUCKET/<archive>" /tmp/ --endpoint-url "$S3_ENDPOINT"
 mkdir -p /tmp/restore && tar -xzf /tmp/<archive> -C /tmp/restore
 
 # 3. Prove the key opens it and the data is intact
-CAFF_DB_KEY=... ./caff-invoices healthcheck -data-dir /tmp/restore -v   # exits 0, prints counts
-#   -v prints per-table row counts, so the counts can be compared with the pre-restore
-#   numbers written down before the drill. There is deliberately no `sqlite3` step here:
-#   the restored file is ciphertext to anything without the key.
+#    `healthcheck` takes the data directory from the environment only (F12.1: no
+#    config file, no flags that duplicate env), so point it at the scratch dir:
+CAFF_DATA_DIR=/tmp/restore CAFF_DB_KEY=... ./caff-invoices healthcheck; echo $?   # want 0
+#    Then compare row counts. There is deliberately no `sqlite3` step anywhere in
+#    this drill: the file is ciphertext to anything without the key, so a plain
+#    sqlite3 invocation would fail confusingly (or worse, create an empty file).
+CAFF_DATA_DIR=/tmp/restore CAFF_DB_KEY=... ./caff-invoices healthcheck -v
+#    -v additionally prints per-table row counts so they can be compared with the
+#    numbers written down before the drill.
 
 # 4. Prove a WRONG key fails closed (does not silently create an empty DB)
-CAFF_DB_KEY=0000... ./caff-invoices healthcheck -data-dir /tmp/restore
-#   must exit non-zero, and /tmp/restore/app.db must still be the same size
+CAFF_DATA_DIR=/tmp/restore CAFF_DB_KEY=0000... ./caff-invoices healthcheck; echo $?  # want non-zero
+#   and /tmp/restore/app.db must still be the same size —
+#   `stat -c%s /tmp/restore/app.db` before and after must match.
 
 # 5. Prove the restored DB is usable, not just readable
 #    Point a scratch instance at it, log in, open an invoice, render a PDF.
