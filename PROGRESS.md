@@ -762,3 +762,27 @@ M1's acceptance criteria, each demonstrated:
 | Restore drill recorded, dated, with output | `docs/runbooks/backup-restore.md` |
 
 M1-S5 (update ADR-002 with these numbers) is done in the same commit.
+
+### M1 — the tamper question Adiantum cannot answer, tested anyway
+
+ADR-002 is honest that Adiantum is length-preserving with **no per-page MAC**, so it
+cannot detect tampering the way SQLCipher does. That is a real difference for a financial
+system, so I tested what actually happens rather than leaving the caveat as prose.
+
+| Attack | Observed |
+|---|---|
+| Wrong key, one hex digit different (last) | `sqlite3: file is not a database` |
+| Wrong key, one hex digit different (first) | `sqlite3: file is not a database` |
+| Wrong key, one bit flipped mid-key | `sqlite3: file is not a database` |
+| Wrong key, entirely different | `sqlite3: file is not a database` |
+| **Right key, body page corrupted** (page 1/header intact, tested explicitly so the header check cannot mask it) | `sqlite3: database disk image is malformed` |
+
+So in practice the app never serves silently-garbage data from a modified file: a wrong key
+fails at the header, and a modified body page is caught by SQLite's own page-format checks.
+The residual tamper risk is narrower than "any modification goes unnoticed" — it is
+specifically a modification that is *internally consistent with the page format*, which an
+attacker would have to construct deliberately with knowledge of the plaintext. That is a
+strictly harder attack than "write to the volume", and it is the one S1 does not assume.
+
+This does **not** upgrade Adiantum to tamper-evident, and the ADR still records the
+`gosqlite.org/vfs/vault` upgrade path. It narrows what the gap means, with evidence.
