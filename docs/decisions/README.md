@@ -395,3 +395,64 @@ must not create one**. Adiantum treats a missing path as empty so `PRAGMA key` c
 and SQLite then leaves a **0-byte file even with a wrong key**. `store.Open` therefore
 opens an existing file with `mode=rw` and never creates; only `migrate` has a create path,
 and it is a different function whose name says so.
+
+# ADR-012 — Authentication gate: deny-by-default, one allow-list, CSRF in middleware
+
+- Status: accepted (2026-11-27)
+- Context: M2 adds the first authenticated pages. The common Go pattern is to wrap
+  the handlers that need auth in a middleware and leave the rest bare. That fails
+  silently in one specific way: a handler written later is public by default, and
+  nothing about the code says so. For an app holding customer bank details, "the new
+  page was public for three weeks" is the failure worth designing out.
+- Decision:
+  - **One allow-list, in one place.** `publicRoutes` in `internal/web/authmw.go` names
+    every public method+path and the reason it is safe. `authMiddleware` wraps the whole
+    mux, so a route that is not on the list requires a session. Adding a public route is
+    a deliberate edit to a list with a comment on each entry.
+  - **CSRF is checked in the middleware, not per handler.** For any non-safe method on
+    a route with a session, the token is validated before the handler runs. There is no
+    per-route opt-out, so a new mutating handler cannot forget it. The token is stored
+    only as a SHA-256 hash on the session row; the presented value is hashed and
+    compared in constant time.
+  - **The login form is authorised by origin, not by CSRF.** There is no session yet to
+    bind a token to, so the login POST requires a same-origin `Origin` (or, failing
+    that, `Referer`). A request with neither is refused. `form-action 'self'` in the CSP
+    is the second layer.
+  - **The session cookie is HttpOnly and so is the CSRF cookie.** The usual double-submit
+    pattern lets JavaScript read the CSRF cookie; here it does not, because the token is
+    rendered into the page by the server and read back from the form/header. Keeping it
+    HttpOnly costs nothing (no script needs it) and denies an XSS payload the ability to
+    read and exfiltrate it.
+  - **Two expiries on the session row**, and both are in the WHERE clause of the query
+    that resolves a session. Sliding idle expiry (`CAFF_SESSION_TTL`) plus an absolute
+    cap at twice it. Putting the conditions in SQL rather than in Go means a new caller
+    cannot check one and forget the other.
+  - **`X-Forwarded-For` is read only when `TRUST_PROXY=true`, and then only the
+    rightmost entry.** The proxy appends the real peer; entries to the left are
+    client-supplied text and are ignored rather than searched.
+  - **Recovery codes and the TOTP replay guard are single-write.** Both are consumed by
+    an `UPDATE ... WHERE <still-unused>` whose `RowsAffected` is the authorisation, not
+    by a read-then-write. Two simultaneous submissions cannot both win.
+- Why: the failure modes this removes are all silent. A public route, a missing CSRF
+  check, a session that never expires, or a replayed TOTP code all look fine in review
+  and fail in production. Making each one a structural property (a list, a middleware
+  step, a SQL predicate, a guarded UPDATE) turns them into things a test can assert.
+- Consequences:
+  - Every new page costs one line in `routes` and nothing in `publicRoutes`, which is the
+    right ratio: the common case is authenticated.
+  - The login path is a special case with its own control (origin), which is worth one
+    clearly-commented exception rather than a token that pretends to mean something
+    before a session exists.
+  - The pending TOTP secret between "show me the secret" and "here is my code" lives in
+    memory, not in the account row. The row's CHECK constraint prohibits a half-enrolled
+    state, and a pending secret is exactly that; a restart mid-enrolment just starts
+    over. Ceiling: one process. Upgrade path: a `pending_totp` table with the same
+    15-minute expiry.
+- Alternatives rejected:
+  - **Per-route auth middleware** (`mux.Handle("GET /settings", requireAuth(h))`): public
+    by default, and the omission is invisible.
+  - **A CSRF token in a non-HttpOnly cookie** (classic double-submit): readable by
+    script, so a single XSS becomes a CSRF bypass as well.
+  - **Session-fixation defence by regenerating the token on login** is done by simply
+    minting a new session row at login and never trusting a pre-login token; there is no
+    pre-login session to fix, because `/login` is stateless until the POST succeeds.

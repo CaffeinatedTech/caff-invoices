@@ -222,15 +222,30 @@ or error string.
 - Login/logout pages, "signed in as" shell, session list with revoke.
 
 **Acceptance criteria**
-- Unauthenticated request to any route except the allow-list → redirect to `/login`,
-  never a 500 and never a rendered page.
-- A session survives a restart (it is a DB row) and an idle active user within the
-  sliding window is not logged out. Tested.
-- Replay of a CSRF-less POST → 403. Tested for both form and `HX-Request` paths.
-- 20 wrong passwords → lockout with backoff; a correct password during lockout is
-  refused. Tested.
-- Wrong key or missing account → the app serves only `/login`/bootstrap, never data.
-- `grep` proves no password, token, or secret in any log line at debug level.
+- [x] Unauthenticated request to any route except the allow-list → redirect to
+  `/login`, never a 500 and never a rendered page. (`TestUnauthenticatedGetsNoPage`,
+  `TestUnauthenticatedHTMXGets401`, `TestAllowListCannotBeBypassedByPathShapes`.)
+- [x] A session survives a restart (it is a DB row) and an idle active user within the
+  sliding window is not logged out. Tested. (`TestSessionSurvivesRestart`,
+  `TestSlidingExpiryDoesNotLogOutAnActiveUser`.)
+- [x] Replay of a CSRF-less POST → 403. Tested for both form and `HX-Request` paths,
+  and for logout. (`TestCSRFlessPostIs403`.)
+- [x] 20 wrong passwords → lockout with backoff; a correct password during lockout is
+  refused. Tested at the service and HTTP layers.
+  (`TestLockoutAfterRepeatedFailures`, `TestLockoutThroughTheForm`.)
+- [x] Wrong key or missing account → the app serves only `/login`/bootstrap, never
+  data. (`TestNoSessionForNoAccount`; the key half is M1's `store.Open` refusal, which
+  `serve` treats as a startup error.)
+- [x] `grep` proves no password, token, or secret in any log line at debug level.
+  (`TestNoSecretsInLogs` runs a wrong password, a login, a page view and a logout
+  against a capturing debug logger and asserts none appear.)
+- [x] Bot mitigation is on the login path and off by default:
+  honeypot and timing tests, and Turnstile only when both keys are configured.
+- [x] TOTP: enrolment, single-use confirm, hashed single-use recovery codes, and
+  password-gated disable, all through the UI. (`TestTOTPEnrolmentThroughTheUI`,
+  recovery-code tests in `internal/auth`.)
+- [x] The allow-list is a closed list in one place (`publicRoutes`, `authmw.go`), and
+  the gate is deny-by-default: a route not listed is authenticated.
 
 **Review focus (adversarial, mandatory):** session fixation, CSRF bypass via HTMX,
 rate-limit bypass via `X-Forwarded-For` when proxy is off, timing attack on password

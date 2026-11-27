@@ -73,21 +73,30 @@ Recorded so they are not invented later:
   database cannot be replayed as a live session.
 - **F1.4** Cookie: `HttpOnly`, `Secure` (when the configured base URL is https),
   `SameSite=Lax`, `Path=/`, and a `__Host-` prefix where the host allows it.
-- **F1.5** **The user must not be forced to log in on every visit.** Sessions have a
-  long absolute lifetime (default 30 days, configurable) *and* slide on use, so an
-  active user is never logged out. An absolute cap still forces a periodic
-  re-authentication; that is the intended trade-off.
+- **F1.5** **The user must not be forced to log in on every visit.** Sessions slide on
+  use with a long idle lifetime (`CAFF_SESSION_TTL`, default 30 days) and are capped
+  absolutely at twice that, so an active user is never logged out and an abandoned or
+  stolen session still dies within a bounded period. Both expiries are checked in the
+  SQL that resolves a session, so neither can be forgotten by a caller.
 - **F1.6** Logout deletes the server-side session row. Logout is a POST with CSRF
   (a GET logout is a session-fixation/CSRF foot-gun).
 - **F1.7** Every state-changing request requires a CSRF token bound to the session.
-  HTMX requests carry it via `hx-headers`, form posts via a hidden field.
+  HTMX requests carry it via `hx-headers`, form posts via a hidden field. The check
+  lives in the auth middleware for every non-safe method, so it cannot be omitted per
+  route. The login form is the one exception (there is no session to bind a token to);
+  it is protected instead by an `Origin`/`Referer` same-origin check, which refuses a
+  request with neither header. There is no route-method allow-list to drift: the only
+  CSRF-exempt methods are GET/HEAD/OPTIONS, and no GET route in this app changes state.
 - **F1.8** Login is rate limited per client IP **and** per username, with exponential
   backoff after repeated failures. Limits are enforced in-process; state may live in
   SQLite so it survives a restart.
-- **F1.9** Bot mitigation on the login and bootstrap routes: a timing check (reject
-  responses that are inhumanly fast), a honeypot field, and optional Cloudflare
-  Turnstile when keys are configured. Turnstile must be **off by default** so the app
-  works self-hosted with no third-party dependency.
+- **F1.9** Bot mitigation on the login route: a timing check (reject a submission that
+  arrives less than a second after the form was rendered, or carries no usable render
+  timestamp), a honeypot field (`website`), and optional Cloudflare Turnstile when both
+  keys are configured. Turnstile must be **off by default** so the app works
+  self-hosted with no third-party dependency; when it is on, a failed or errored
+  verification refuses the login (fail closed). Bootstrap has no web route — it is a CLI
+  subcommand — so there is no bootstrap form to protect.
 - **F1.10** TOTP as an **optional, opt-in** second factor (`crypto/hmac` + `base32`,
   RFC 6238), **off by default** (owner decision). It is enabled from **inside the
   authenticated app**: Settings → Enable two-factor → scan/enter the secret → confirm
@@ -99,6 +108,9 @@ Recorded so they are not invented later:
     user who never turns it on never sees it.
   - A `DISABLE_2FA` break-glass env var exists for a lost authenticator and logs a loud
     warning at startup.
+  - A code is accepted once. The account row records the 30-second step of the last
+    accepted code and the write only moves the guard forward, so two simultaneous
+    submissions of the same code cannot both succeed.
 - **F1.11** Changing the password or re-enrolling TOTP requires the current password.
 - **F1.12** All session/CSRF tokens come from `crypto/rand`. No `math/rand` anywhere.
 
@@ -473,7 +485,10 @@ Explicitly out of scope, and the UI must not ask for them:
   `X-Frame-Options: DENY` (or `frame-ancestors 'none'`), and HSTS when behind TLS.
   All assets self-hosted; no CDN, no remote fonts, no analytics, no telemetry.
 - **S8** `X-Forwarded-*` is trusted only when `TRUST_PROXY=true`, because getting this
-  wrong silently defeats rate limiting by making every client look like one IP.
+  wrong silently defeats rate limiting by making every client look like one IP. When it
+  is trusted, only the rightmost `X-Forwarded-For` entry (the one the proxy appended) is
+  used; client-supplied entries to its left are ignored, not searched for a plausible
+  address.
 - **S9** SQL is always parameterised. No string-built queries, not even for `ORDER BY`
   (use an allow-list of column names).
 - **S10** Uploaded files (statement PDFs, receipts) are validated by content, stored

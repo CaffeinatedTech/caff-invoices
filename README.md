@@ -4,10 +4,11 @@ Single-user invoicing, expense tracking and bank income/expense matching for one
 Australian business. Go + HTMX + Tailwind + SQLite, one binary, one container, encrypted
 at rest.
 
-**Status: M0 — scaffold only.** The process starts, validates its configuration, serves
-`/healthz` and refuses to start without its database key. There is no database, no
-authentication and no invoice feature yet; those arrive in M1–M2. `prototype/` contains
-a working bank-statement parser from the research phase.
+**Status: M2 — authentication.** Encrypted database, migrations and backup/restore
+(M1); money core and invoice numbering (M3); and now one account, server-side sessions,
+CSRF on every mutating request, login rate limiting, optional TOTP. There is no
+customer, invoice or payment screen yet; those arrive in M4 on. `prototype/` contains a
+working bank-statement parser from the research phase.
 
 ## Losing `CAFF_DB_KEY` is permanent, total data loss
 

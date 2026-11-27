@@ -856,3 +856,147 @@ relative `CAFF_DATA_DIR` in any other context.
 - `make check` clean (fmt-check, vet, CGO-free build, all tests).
 - `.dev/` contains `app.db` (237568 bytes) + key, mode 0600, and `git status` shows the
   tree clean of it.
+
+---
+
+## 2026-11-27 — M2: auth, sessions, CSRF, rate limiting, TOTP
+
+Milestone: 2 (auth, sessions, CSRF, rate limiting, bot mitigation)   Status: in progress (review dispatched; findings to resolve)
+
+**What happened**
+
+- **Schema v2** (`0002_account_v2.sql`): one `account` row, enforced by `CHECK (id = 1)`
+  rather than by the app — a second account is a schema violation, not a convention.
+  `recovery_codes` stores only SHA-256 hashes and marks consumption with `used_at`
+  rather than deleting. TOTP is nullable with a CHECK tying secret, enable-time and
+  replay-step together, so a half-enrolled account (a secret the login page asks for and
+  nobody can produce) cannot exist.
+- **`internal/auth`** is the non-HTTP, non-SQL half of the security surface: Argon2id
+  hashing with the PHC string carrying its own parameters (so rehash-on-login compares
+  against config without a second table), token minting and hashing, RFC 6238 TOTP,
+  recovery codes, and the backoff policy as a pure function.
+- **`auth.Service`** is the single place a login is decided. Order is load-bearing:
+  backoff → password (with a dummy hash on an unknown user) → TOTP/recovery → replay
+  guard → session. Every credential failure returns one error so the response is not a
+  username oracle.
+- **The gate** (`internal/web/authmw.go`): `publicRoutes` is the complete allow-list and
+  `authMiddleware` wraps the whole mux, so an unlisted route is authenticated by
+  default. **CSRF is checked in the middleware for every non-safe method**, not per
+  handler, so a new mutating handler cannot forget it.
+- **The login form** has no session to bind a CSRF token to, so it is authorised by a
+  same-origin `Origin`/`Referer` check that refuses a request with neither.
+- **Cookies**: `__Host-` + Secure only under an https base URL (a `__Host-` cookie is
+  dropped by the browser over http, so the plain name is the local-dev branch). The CSRF
+  cookie is HttpOnly too, which is a deliberate departure from double-submit.
+- **Bot mitigation**: honeypot, render-timestamp timing check, optional Turnstile
+  (fail-closed, off unless both keys are set).
+- **`bootstrap-admin`** reads the password from `CAFF_BOOTSTRAP_PASSWORD`, a TTY with echo
+  off, or a stdin pipe — never argv (there is no `-password` flag; `-password=x` exits 2).
+  Refuses to run twice, so it cannot silently replace the owner's password.
+- Config gained `CAFF_ARGON2_MEMORY_KIB` / `_TIME` / `_PARALLELISM` with RFC 9106 floors:
+  a weaker value is a startup error, not a quiet downgrade.
+- New dependency: `golang.org/x/term` — **stdlib cannot read a password without echoing
+  it**; `bufio` on a TTY prints the password to the screen. Pinned at v0.48.0.
+
+**Evidence**
+
+Acceptance criteria, each demonstrated (tests then run against a live server):
+
+```
+go test ./... -race                          → all packages ok
+go build ./... && go vet ./... && gofmt -l .  → clean
+```
+
+| Criterion | Evidence |
+|---|---|
+| Unauth → /login, never a page | `TestUnauthenticatedGetsNoPage` (303 + Location for every private route; allow-list still served), `TestUnauthenticatedHTMXGets401` |
+| Allow-list cannot be bypassed | `TestAllowListCannotBeBypassedByPathShapes` — `/login/`, `/login/../settings`, `/static/../settings`, `/static/%2e%2e/settings`, `//settings`, `/./settings`, backslash, `/LOGIN`, `/healthz/../settings` all refused |
+| Session survives restart | `TestSessionSurvivesRestart` (a second Server over the same store keeps the cookie valid) |
+| Sliding expiry, fixed cap | `TestSlidingExpiryDoesNotLogOutAnActiveUser` (expires_at moves, absolute_expires_at does not) |
+| CSRF-less POST → 403 (form + HTMX + logout) | `TestCSRFlessPostIs403` (5 sub-tests, including that the refused attempt changed nothing) |
+| 20 wrong passwords → lockout, right password refused | `TestLockoutAfterRepeatedFailures`, `TestLockoutThroughTheForm` |
+| No account → only bootstrap instructions | `TestNoSessionForNoAccount` |
+| No secret in any log line | `TestNoSecretsInLogs` (wrong password marker, real password, session token, cookie names) |
+| TOTP enrolment + single-use confirm + recovery codes | `TestTOTPEnrolmentThroughTheUI` |
+| TOTP replay refused | `TestVerifyTOTPRejectsReplay`, `TestTOTPIsRequiredOnceEnabled` |
+| Interface usability checks | `cmd/caff-invoices migrate` → `schema v0 -> v2: applied 2 migration(s)`; `bootstrap-admin` via stdin (weak password refused, exit 1), via env (created), twice (refused) |
+
+The TOTP implementation is checked against **RFC 6238's own Appendix B vectors**
+(`TestTOTPMatchesRFC6238Vectors`: t=59→287082, 1234567890→005924, 20000000000→353130,
+…). Using the RFC's seed rather than a generated one is the point: if the implementation
+ever drifts from the standard, every authenticator app stops agreeing and the owner is
+locked out.
+
+Live HTTP drill against a built binary (`/tmp/caff serve`):
+
+```
+GET  /          unauth → 303 → /login
+GET  /settings  unauth → 303 → /login
+GET  /login            → 200
+POST /login  Origin: https://evil.example.com → 403
+POST /login  same origin, 5s-old render       → 303 → /
+GET  /          with cookies            → 200, "Signed in", CSRF token in the shell
+POST /settings/password  no CSRF token  → 403
+```
+
+Cookie attributes, observed on the wire, both branches:
+
+```
+http  (CAFF_BASE_URL=http://localhost:8099):
+  Set-Cookie: caff_session=…; Path=/; Max-Age=5184000; HttpOnly; SameSite=Lax
+  Set-Cookie: caff_csrf=…;    Path=/; Max-Age=5184000; HttpOnly; SameSite=Lax
+https (CAFF_BASE_URL=https://invoices.example.com):
+  Set-Cookie: __Host-caff_session=…; Path=/; Max-Age=5184000; HttpOnly; Secure; SameSite=Lax
+  Set-Cookie: __Host-caff_csrf=…;    Path=/; Max-Age=5184000; HttpOnly; Secure; SameSite=Lax
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+```
+
+**Mutation audit** — each mutation reverted, each caught:
+
+| Mutation | Caught by |
+|---|---|
+| `authMiddleware` lets an unauthenticated request straight through | `TestUnauthenticatedGetsNoPage` (4 sub-tests) + `TestUnauthenticatedHTMXGets401` |
+| CSRF check short-circuited to false | `TestCSRFlessPostIs403` (form + HTMX) |
+| Login origin check removed | `TestCrossOriginLoginIsRefused` (evil origin + no origin) |
+| TOTP replay guard removed | `TestVerifyTOTPRejectsReplay` |
+| Dummy hash on unknown user removed | `TestUnknownUsernameTakesComparableTime` — **the timing oracle test is real**: without the dummy verification the known/unknown ratio blows past the bound |
+| Backoff policy returns 0 | `TestBackoffFor` + `TestLockout` + the three lockout tests |
+
+**Surprises worth keeping**
+
+- The first version of two tests was wrong in a way that mattered. `TestLockout` expected
+  a rounded-down retry and the code rounds *up* — the code is right, because the page
+  renders the number and a rounded-down "0 seconds" invites a retry that is still
+  refused. `TestTOTPStepIsThirtySeconds` used an instant that was not step-aligned. Both
+  fixed in the test, not the code, and worth noting because "the test is wrong" is the
+  answer people reach for too fast.
+- One test *did* find a real defect: the password strength check counted bytes, so a
+  password of twelve repeated multibyte characters (`é` × 12) passed the "not all one
+  character" rule. Now rune-based (`allSameRune`).
+- `TestNoAccountIsADistinctError` was the wrong design and was rewritten rather than
+  satisfied. Login must *not* distinguish "no account" from "wrong password" — that would
+  make an unauthenticated request a probe for whether this instance is set up. The
+  bootstrap decision is a separate question the login *page* asks with
+  `store.AccountExists`; the login *response* stays uniform. Recorded as a comment so it
+  is not "fixed" later.
+- Two migration tests assumed exactly one migration and one applier. Both broke when v2
+  landed, and both were counting the wrong thing: `TestConcurrentMigrateAppliesOnce` now
+  counts *racers that applied anything*, and the "reaches v1" test reads the newest
+  embedded version rather than hardcoding 1. The second is a better test than it was.
+
+**Deferred / open**
+
+- The adversarial review is dispatched (`docs/reviews/M2-auth-and-sessions.md`); findings
+  are resolved before M4 starts. PLAN's sequencing rule makes M2's review blocking.
+- TOTP is verified but **not yet exercised against a real authenticator app**, because
+  that needs a screen. The RFC vectors are the offline proof; the manual step is recorded
+  in the runbook for the owner.
+- `turnstileClient` is exercised with a fake only. The real verifier posts to Cloudflare
+  and is untested offline by design; a live check is an owner step once keys exist.
+- Argon2id defaults are 64 MiB / 3 passes. That is fine for one login on the target host,
+  and the parameter is configurable if it is not.
+
+**Next**
+
+- Resolve the M2 review, tick PLAN, then **M4 (customers and vendors)** — the first
+  feature screens, which is when the gate finally protects something worth protecting.
