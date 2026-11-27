@@ -875,3 +875,88 @@ func TestAbsoluteSessionCapIsEnforced(t *testing.T) {
 		t.Errorf("a capped session served a second request: status %d", rec.Code)
 	}
 }
+
+// TestLoginWorksWithABrowsersActualHeaders is the test that would have caught the
+// bug that made login impossible in a real browser, and it exists because the rest of
+// this file could not.
+//
+// The bug: `Referrer-Policy: no-referrer` made Chrome send `Origin: null` with no
+// Referer for a same-origin form POST (measured: curl sends the right Origin, a real
+// browser does not). An Origin-only check therefore 403'd every real login while every
+// httptest here passed, because the test client sets Origin explicitly and never
+// consults a referrer policy. A header-level test cannot see a browser's behaviour —
+// so this test pins the *combination* a browser actually produces.
+func TestLoginWorksWithABrowsersActualHeaders(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+
+	form := url.Values{
+		"username":    {"owner"},
+		"password":    {testPassword},
+		"rendered_at": {time.Now().Add(-2 * time.Second).Format(time.RFC3339Nano)},
+	}
+
+	// The three shapes Chrome realistically produces for a same-origin form POST.
+	browserish := []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{
+			name: "ordinary same-origin",
+			headers: map[string]string{
+				"Origin":         testBaseURL,
+				"Referer":        testBaseURL + "/login",
+				"Sec-Fetch-Site": "same-origin",
+			},
+			want: http.StatusSeeOther,
+		},
+		{
+			// The regression: a page whose referrer policy suppresses the Referer makes
+			// Chrome report a null Origin too.
+			name: "null origin, referrer suppressed, but browser says same-origin",
+			headers: map[string]string{
+				"Origin":         "null",
+				"Sec-Fetch-Site": "same-origin",
+			},
+			want: http.StatusSeeOther,
+		},
+		{
+			name: "cross-site is still refused",
+			headers: map[string]string{
+				"Origin":         "https://evil.example.com",
+				"Sec-Fetch-Site": "cross-site",
+			},
+			want: http.StatusForbidden,
+		},
+	}
+
+	for _, tc := range browserish {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newLoginRequest(t, env, form)
+			req.Header.Del("Origin")
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := doRaw(t, env, req)
+			if rec.Code != tc.want {
+				t.Errorf("status = %d, want %d (body %q)", rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestReferrerPolicyAllowsSameOriginOrigins pins the header that caused the bug. The
+// S7 intent is that nothing leaks cross-origin; `same-origin` satisfies it. A future
+// move back to `no-referrer` must fail here and send the author to this comment.
+func TestReferrerPolicyAllowsSameOriginOrigins(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+
+	rec := env.do(http.MethodGet, "/login", nil, nil)
+	got := rec.Header().Get("Referrer-Policy")
+	if got != "same-origin" {
+		t.Errorf("Referrer-Policy = %q, want same-origin: 'no-referrer' makes Chrome send Origin: null for a "+
+			"same-origin form POST, which broke login in a real browser (see sameOrigin in csrf.go)", got)
+	}
+}

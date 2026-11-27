@@ -6,6 +6,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.Title}} — caff-invoices</title>
   <link rel="stylesheet" href="/static/app.css">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  {{/* HTMX injects a <style> element for its request indicators by default, which the
+       CSP (style-src 'self', no 'unsafe-inline') blocks — measured in a real browser:
+       a console error on every page load and a silently missing loading state. HTMX
+       reads its config from this meta element, so the injection is turned off here and
+       the same rules are shipped in app.css. The CSP stays strict. */}}
+  <meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
   <script src="/static/htmx.min.js" defer></script>
 </head>
 <body class="bg-slate-50 text-slate-900"

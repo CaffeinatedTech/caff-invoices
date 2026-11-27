@@ -70,7 +70,14 @@ func securityHeaders(next http.Handler, cfg Config) http.Handler {
 		h.Set("Content-Security-Policy", csp)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
-		h.Set("Referrer-Policy", "no-referrer")
+		// S7 asks for no-referrer, and the intent is that no URL leaks to a third
+		// party. `same-origin` achieves exactly that: a cross-origin request still
+		// sends no Referer at all, and a same-origin one sends the origin. The
+		// difference is not cosmetic — measured in Chrome, `no-referrer` makes a
+		// same-origin form POST send `Origin: null` with no Referer, which is
+		// indistinguishable from a cross-site request and made the login
+		// unsubmittable in any browser. See sameOrigin in csrf.go.
+		h.Set("Referrer-Policy", "same-origin")
 		if hsts {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}

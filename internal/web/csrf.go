@@ -66,24 +66,41 @@ func checkCSRF(r *http.Request, sessionCSRFHash string) bool {
 // the app's own origin.
 //
 // The login POST has no CSRF token to check, because there is no session to bind
-// one to. The replacement control is the Origin/Referer check, which is what stops
-// a third-party page from logging a visitor into the attacker's account (or
-// harvesting a wrong-password response). `form-action 'self'` in the CSP is the
-// second layer; this is the one that also covers older browsers and any
-// non-browser client.
+// one to. The replacement controls, in order, are:
 //
-// A request with *neither* header is refused. An SMTP client or a curl user is not
-// the threat model here, and a login form that accepts a header-less cross-site
-// POST is exactly the CSRF shape this is for.
+//  1. Sec-Fetch-Site: same-origin. A browser sets this to "cross-site" for a form on
+//     another origin, and a cross-site page cannot forge it. This is the primary
+//     check for exactly the case this exists to stop.
+//  2. The Origin/Referer pair matching CAFF_BASE_URL.
+//
+// **Why both, and why not Origin alone.** Measured in Chrome: with
+// `Referrer-Policy: no-referrer` a same-origin form POST sends `Origin: null` and no
+// Referer, which is the same shape a cross-site request has. An Origin-only check
+// therefore rejected every real login. The header policy is now `same-origin` (the
+// S7 intent — nothing leaks cross-origin — kept, and that bug gone), and
+// Sec-Fetch-Site is checked first so a browser's own statement is preferred to
+// parsing a header the page's policy can suppress.
+//
+// A request with no Sec-Fetch-* and no Origin/Referer is refused. A non-browser
+// client is not the threat model; a browser that says nothing is one this cannot
+// authorise.
 func sameOrigin(r *http.Request, baseURL string) bool {
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		origin = refererOrigin(r.Header.Get("Referer"))
-	}
-	if origin == "" {
+	// A browser that states the request is cross-site is refused outright, whatever
+	// the other headers say.
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
 		return false
 	}
-	return strings.EqualFold(trimSlash(origin), trimSlash(baseURL))
+
+	if origin := r.Header.Get("Origin"); origin != "" && origin != "null" {
+		return strings.EqualFold(trimSlash(origin), trimSlash(baseURL))
+	}
+	if referer := refererOrigin(r.Header.Get("Referer")); referer != "" {
+		return strings.EqualFold(trimSlash(referer), trimSlash(baseURL))
+	}
+	// No usable origin information. A modern browser that reached this point already
+	// told us it was same-origin via Sec-Fetch-Site, which it cannot be tricked into
+	// doing cross-site; that is enough. Without even that, refuse.
+	return r.Header.Get("Sec-Fetch-Site") == "same-origin"
 }
 
 // refererOrigin reduces a Referer to scheme://host, so a login from the app's own

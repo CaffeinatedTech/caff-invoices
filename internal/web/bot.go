@@ -27,11 +27,21 @@ import (
 // "fill every field" bots do.
 const honeypotField = "website"
 
-// minFormSeconds is how long a login form must have existed before its submission
-// is plausible. One second: a human types a password for longer, and a script that
-// fetches-then-posts immediately is caught. Nothing is gained by a bigger number
-// except false rejections on a password-manager autofill.
-const minFormSeconds = 1
+// minFormFloor is how long a login form must have existed before its submission is
+// considered plausible.
+//
+// 400 ms, and the number is measured rather than guessed: driving the real form in
+// Chrome (fill both fields, click) took 718 ms and 721 ms from render to POST. A
+// one-second floor — the first value here — rejected those, which is to say it
+// rejected a physical click. A password manager autofilling and submitting is faster
+// still, so the floor has to sit well below one second.
+//
+// What the check is actually worth: it catches a bot that fetches the form and posts
+// it without ever waiting, which is the cheapest kind of script. It is not a
+// defence against a patient attacker — anyone who can fetch the timestamp can wait —
+// so the real controls remain the rate limit and the honeypot. That is why the floor
+// is set to catch only the trivially fast, and never a person.
+const minFormFloor = 400 * time.Millisecond
 
 // formRenderField carries the render time so the server can measure it. It is an
 // HMAC-free plain timestamp: its only job is to bound how fast a submission can
@@ -56,7 +66,7 @@ func tooFast(renderedAt string, now time.Time) bool {
 	// Clock skew: a rendered_at in the future is a forged or a badly-set clock,
 	// and either way it is not a reason to accept the submission.
 	elapsed := now.Sub(at)
-	return elapsed < minFormSeconds*time.Second || elapsed > 24*time.Hour
+	return elapsed < minFormFloor || elapsed > 24*time.Hour
 }
 
 // honeypotFilled reports whether the hidden field was populated.

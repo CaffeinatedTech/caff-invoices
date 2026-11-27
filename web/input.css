@@ -3,6 +3,64 @@
 /* Tailwind scans these paths for class names. Paths are relative to this file. */
 @source "../templates/**/*.html";
 
+/* HTMX's request-indicator rules, verbatim from its built-in stylesheet.
+   They live here because the CSP forbids inline style: htmx injects a <style>
+   element by default and the browser blocks it (see layout.html, which turns the
+   injection off with hx-config). Keeping the rulesmeans a request still shows a
+   spinner instead of looking hung. */
+.htmx-indicator {
+  opacity: 0;
+  visibility: hidden;
+}
+.htmx-request .htmx-indicator,
+.htmx-request.htmx-indicator {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 200ms ease-in;
+}
+
+/* Touch targets (Q8: usable at 375px, and invoices get chased from a phone).
+   Measured in a real browser at 375x812: the nav links were 20px tall and the primary
+   buttons 36-38px, both under the 44px minimum a thumb needs. Rather than adding a
+   height class to every link and button in every template — which the next screen
+   would forget — the floor is set once here for the interactive element types. */
+/* Unlayered on purpose. Inside @layer base these lose to Tailwind's own utilities
+   (that is what layers are for), which is how the first attempt at this silently did
+   nothing — measured: the rule was present in app.css and the element still computed
+   to min-height:auto. Unlayered rules beat every layered one on equal specificity. */
+a,
+button,
+[role="button"] {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Only on a narrow viewport: at desktop the roomy line-height is fine, and forcing
+   every link to 44px would space out prose for no benefit. */
+@media (min-width: 641px) {
+  a,
+  button,
+  [role="button"] {
+    min-height: auto;
+  }
+}
+
+/* A link inside running prose must stay inline, or the paragraph breaks apart. */
+@media (max-width: 640px) {
+  p a,
+  li a,
+  dd a,
+  footer a,
+  #customer-results td a,
+  #vendor-results td a {
+    display: inline;
+    min-height: 0;
+    padding-top: 0.5rem;
+    padding-bottom: 0.5rem;
+  }
+}
+
 /* Print styles are here rather than in per-page <style> tags, because the CSP
    forbids inline style and a future print/PDF path shares this sheet (ADR-003). */
 @media print {

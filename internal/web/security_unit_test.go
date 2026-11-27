@@ -121,20 +121,34 @@ func TestSameOrigin(t *testing.T) {
 		name    string
 		origin  string
 		referer string
-		want    bool
+		// site is Sec-Fetch-Site.
+		site string
+		want bool
 	}{
-		{"exact origin", "https://invoices.example.com", "", true},
-		{"origin with a trailing slash", "https://invoices.example.com/", "", true},
-		{"origin case-insensitive host", "https://INVOICES.example.com", "", true},
-		{"cross origin", "https://evil.example.com", "", false},
-		{"origin on a different port", "https://invoices.example.com:8443", "", false},
-		{"scheme downgrade", "http://invoices.example.com", "", false},
-		{"no origin, same-origin referer", "", "https://invoices.example.com/invoices/5", true},
-		{"no origin, cross referer", "", "https://evil.example.com/x", false},
-		{"origin wins over referer", "https://evil.example.com", "https://invoices.example.com/", false},
-		{"neither", "", "", false},
-		{"null origin", "null", "", false},
-		{"referer with no scheme", "", "invoices.example.com/x", false},
+		{"exact origin", "https://invoices.example.com", "", "", true},
+		{"origin with a trailing slash", "https://invoices.example.com/", "", "", true},
+		{"origin case-insensitive host", "https://INVOICES.example.com", "", "", true},
+		{"cross origin", "https://evil.example.com", "", "", false},
+		{"origin on a different port", "https://invoices.example.com:8443", "", "", false},
+		{"scheme downgrade", "http://invoices.example.com", "", "", false},
+		{"no origin, same-origin referer", "", "https://invoices.example.com/invoices/5", "", true},
+		{"no origin, cross referer", "", "https://evil.example.com/x", "", false},
+		{"origin wins over referer", "https://evil.example.com", "https://invoices.example.com/", "", false},
+		{"neither", "", "", "", false},
+		{"referer with no scheme", "", "invoices.example.com/x", "", false},
+
+		// The regression: Chrome sends `Origin: null` with no Referer for a
+		// same-origin form POST when the page's Referrer-Policy is no-referrer
+		// (measured). With Sec-Fetch-Site: same-origin that must still be accepted,
+		// or the login is unsubmittable in a real browser. The header policy is
+		// same-origin now, but this pins the alternative path so a future policy
+		// change cannot silently break login again.
+		{"null origin but browser says same-origin", "null", "", "same-origin", true},
+		{"null origin, no Sec-Fetch, no referer", "null", "", "", false},
+		{"cross-site Sec-Fetch wins over a same-origin referer", "", "https://invoices.example.com/x", "cross-site", false},
+		{"cross-site Sec-Fetch wins over a same-origin origin", "https://invoices.example.com", "", "cross-site", false},
+		{"same-site is not same-origin", "", "https://invoices.example.com/x", "same-site", false},
+		{"Sec-Fetch none with no other headers (a typed URL) is accepted", "", "", "none", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -144,6 +158,9 @@ func TestSameOrigin(t *testing.T) {
 			}
 			if tc.referer != "" {
 				r.Header.Set("Referer", tc.referer)
+			}
+			if tc.site != "" {
+				r.Header.Set("Sec-Fetch-Site", tc.site)
 			}
 			if got := sameOrigin(r, base); got != tc.want {
 				t.Errorf("sameOrigin(origin=%q, referer=%q) = %v, want %v", tc.origin, tc.referer, got, tc.want)
@@ -162,7 +179,10 @@ func TestTooFast(t *testing.T) {
 		{"missing", "", true},
 		{"unparseable", "yesterday", true},
 		{"rendered now", now.Format(time.RFC3339Nano), true},
-		{"rendered 500ms ago", now.Add(-500 * time.Millisecond).Format(time.RFC3339Nano), true},
+		{"rendered 100ms ago", now.Add(-100 * time.Millisecond).Format(time.RFC3339Nano), true},
+		// Measured in Chrome: a physical fill-and-click takes ~720ms. The floor must
+		// never reject that, which is why it is 400ms and not one second.
+		{"rendered 720ms ago (a real click)", now.Add(-720 * time.Millisecond).Format(time.RFC3339Nano), false},
 		{"rendered 5s ago", now.Add(-5 * time.Second).Format(time.RFC3339Nano), false},
 		{"rendered in the future", now.Add(time.Hour).Format(time.RFC3339Nano), true},
 		{"rendered a day ago", now.Add(-25 * time.Hour).Format(time.RFC3339Nano), true},

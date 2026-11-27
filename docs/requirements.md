@@ -91,9 +91,12 @@ Recorded so they are not invented later:
   backoff after repeated failures. Limits are enforced in-process; state may live in
   SQLite so it survives a restart.
 - **F1.9** Bot mitigation on the login route: a timing check (reject a submission that
-  arrives less than a second after the form was rendered, or carries no usable render
-  timestamp), a honeypot field (`website`), and optional Cloudflare Turnstile when both
-  keys are configured. Turnstile must be **off by default** so the app works
+  arrives sooner than **400 ms** after the form was rendered, or carries no usable
+  render timestamp), a honeypot field (`website`), and optional Cloudflare Turnstile
+  when both keys are configured. The floor is measured, not chosen: driving the real
+  form in Chrome (fill both fields, click) takes about 720 ms, so a one-second floor
+  rejected a physical click. The check only catches a script that fetches and posts
+  without waiting; the rate limit is the real control. Turnstile must be **off by default** so the app works
   self-hosted with no third-party dependency; when it is on, a failed or errored
   verification refuses the login (fail closed). Bootstrap has no web route — it is a CLI
   subcommand — so there is no bootstrap form to protect.
@@ -481,9 +484,20 @@ Explicitly out of scope, and the UI must not ask for them:
 - **S6** All HTML is rendered through `html/template` auto-escaping. No string-built
   HTML. No `template.HTML` on user data, ever.
 - **S7** Security headers: `Content-Security-Policy` with no `unsafe-inline` on scripts,
-  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
-  `X-Frame-Options: DENY` (or `frame-ancestors 'none'`), and HSTS when behind TLS.
-  All assets self-hosted; no CDN, no remote fonts, no analytics, no telemetry.
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` (or `frame-ancestors
+  'none'`), and HSTS when behind TLS. All assets self-hosted; no CDN, no remote fonts,
+  no analytics, no telemetry.
+  - `Referrer-Policy: same-origin`, not `no-referrer`. The requirement's intent is that
+    no URL leaks to a third party, and `same-origin` achieves exactly that: a
+    cross-origin request sends no Referer at all. The stricter value was measured to
+    break the app — with `no-referrer`, Chrome sends `Origin: null` and no Referer for a
+    **same-origin** form POST, which is indistinguishable from a cross-site request, so
+    the login was unsubmittable in any real browser. See F1.9 and
+    `internal/web/csrf.go` `sameOrigin`.
+  - The CSP widens for Cloudflare Turnstile's origins **only** when a site key is
+    configured; the default deployment keeps `script-src 'self'`. A widget loaded under
+    a policy that forbids it is a login that can never succeed, so the template and the
+    header are kept in step by test.
 - **S8** `X-Forwarded-*` is trusted only when `TRUST_PROXY=true`, because getting this
   wrong silently defeats rate limiting by making every client look like one IP. When it
   is trusted, only the rightmost `X-Forwarded-For` entry (the one the proxy appended) is

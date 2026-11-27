@@ -122,7 +122,10 @@ func TestSecurityHeaders(t *testing.T) {
 			want := map[string]string{
 				"X-Content-Type-Options": "nosniff",
 				"X-Frame-Options":        "DENY",
-				"Referrer-Policy":        "no-referrer",
+				// S7's intent is that nothing leaks cross-origin; `same-origin` does
+				// that and keeps a same-origin form POST's Origin usable (see
+				// middleware.go). `no-referrer` broke login in a real browser.
+				"Referrer-Policy": "same-origin",
 			}
 			for header, value := range want {
 				if got := rec.Header().Get(header); got != value {
