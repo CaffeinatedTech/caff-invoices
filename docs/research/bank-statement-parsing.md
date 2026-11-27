@@ -316,7 +316,7 @@ repo; do not commit it.)*
 ```
 "Date","Description","Debit","Credit","Balance"
 "01 Oct 2026","Railway Railway.com Us","$7.90","","+$264.23"
-"03 Oct 2026","Payment from PARKER ADAM MATHEW","","$395.00","+$630.23"
+"03 Oct 2026","Payment from EXAMPLE CUSTOMER","","$395.00","+$630.23"
 ```
 
 - Quoted CSV, header row present.
