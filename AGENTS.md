@@ -189,6 +189,7 @@ go run ./cmd/caff-invoices migrate              # apply migrations
 go run ./cmd/caff-invoices bootstrap-admin       # create the single account (password via stdin/env)
 go run ./cmd/caff-invoices serve                 # HTTP server
 make dev                                        # migrate + serve a throwaway .dev/ DB with synthetic data
+make dev-watch                                  # the same under Air: rebuild on template/CSS/Go change
 go run ./cmd/caff-invoices worker                # scheduler: recurring invoices, email queue
 go run ./cmd/caff-invoices healthcheck           # decrypting DB read; exit 0/1 for HEALTHCHECK
 go run ./cmd/caff-invoices healthcheck -v        # + schema version and per-table row counts

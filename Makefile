@@ -52,6 +52,15 @@ run:
 dev:
 	scripts/dev.sh
 
+## dev-watch: `make dev` under Air — rebuilds and restarts when Go, template, CSS,
+##   JS or SQL changes. It exists because the templates are //go:embed-ed, so
+##   editing one changes nothing until the binary is rebuilt, which has already
+##   sent two browser checks at a stale build. Run `make dev` once first to create
+##   and migrate .dev/; the watcher then reuses it.
+dev-watch:
+	@command -v air >/dev/null || { echo "air not found: go install github.com/air-verse/air@latest (or mise use air@latest)"; exit 1; }
+	air
+
 ## check: everything CI must pass. Q6 names `go build ./...` explicitly, so it is
 ## a dependency here rather than implicitly covered by `go test` compiling the
 ## same packages — `make check` should express the documented command set.

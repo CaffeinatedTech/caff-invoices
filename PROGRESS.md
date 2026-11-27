@@ -1522,3 +1522,59 @@ $10,000,000,000.00 limit for one line."`, `/invoices` → `200`, void → reacha
 works.
 
 **M5 is closed.** M6 (PDF) may start.
+
+### `make dev-watch` — Air, for one specific reason
+
+The question was "should we use air so we get live recompile?", and the answer is yes —
+but not because live reload is pleasant. It is because **the templates and assets are
+`//go:embed`ed**, so editing one changes nothing until the binary is rebuilt, and that has
+already cost real time twice in this project:
+
+- the M4 browser session, where a CSS change appeared to do nothing because the served
+  sheet predated it (md5 of served vs on-disk differed);
+- the M5 review fixes, where my first live check reported `303`/`500` on a fixed build —
+  it was serving the *pre-fix* binary, and I briefly believed the fix had not worked.
+
+Both are the same failure: a check run against a binary that does not contain the change.
+A watcher removes the class of error rather than the instance.
+
+**What was added, and what was deliberately not.** `.air.toml` plus a `dev-watch` target
+that reuses `scripts/dev.sh` (`--watch-child` skips the migrate/bootstrap, which are
+one-time), so `make dev` and `make dev-watch` cannot drift into two definitions of the dev
+environment. Air is not a module dependency, not in the Dockerfile, and `make check` does
+not require it.
+
+Air's config was chosen around this app rather than copied from a template:
+
+| Setting | Why, here |
+|---|---|
+| `exclude_dir = [".dev", …]` | `.dev/` holds the live SQLite database, its WAL and its key. Watching it would rebuild on every invoice created while browsing — verified: three customer creates caused **zero** rebuilds. |
+| `send_interrupt` + `kill_delay = 2s` | `serve` drains and closes the database on SIGINT (F12.7). Verified in the log on every rebuild: `shutdown requested, draining` → `stopped cleanly`, so no WAL lock survives a restart. |
+| `stop_on_error = true` | A broken build kills the old binary. Leaving a stale server answering requests with pre-edit code is precisely the failure that misled me, so it should not be the watcher's default either. Verified: a syntax error → `health=000` and `failed to build`; fixing it → `health=200` with no manual restart. |
+| `CGO_ENABLED=0` in the build command | Same as production (ADR-002), so a local rebuild proves the cgo-free claim every time, not only in CI. |
+| `exclude_regex = ["_test\\.go"]` | Editing a test restarts the server for no reason. |
+| `include_ext` includes `html`/`css`/`js`/`sql` | The whole point: a template edit is a rebuild trigger. |
+
+**Evidence.** Verified with a live edit, not by reading the config:
+
+```
+$ make dev            → health=200, .dev/ created and migrated
+$ air (dev-watch)
+  watching web/templates/pages …
+  building … running … dev-watch: serving http://localhost:8080
+$ edit login.html → <h1> changed
+  6 seconds later, curl /login → "PROBE-EDIT-WORKS"    (no manual step)
+$ git checkout the template
+  → rebuild, /login → "Sign in" again
+$ 3 customer creates while watching
+  → builds before=3, after=3                            (the dev DB does not trigger builds)
+$ break render.go on purpose
+  → "syntax error: unexpected *" / "failed to build" / health=000
+$ restore it
+  → health=200 without touching air
+```
+
+**Deferred / open:** Air is pinned as `latest` in the user's mise config, not in the
+repo. That is deliberate — it is a developer tool, and pinning a tool the CI does not use
+adds a file to maintain for no correctness gain. If it ever becomes part of a documented
+onboarding step, pin it then.

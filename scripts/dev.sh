@@ -1,6 +1,12 @@
 #!/bin/bash
 # Run the server locally against a throwaway encrypted database: `make dev`.
 #
+# `make dev-watch` runs this file under Air with --watch-child, which skips the
+# migrate and bootstrap steps: Air rebuilt the binary, but the database is not new,
+# so re-migrating and re-bootstrapping on every template edit would be noise (and the
+# bootstrap would print its refusal each time). The environment below is still set,
+# which is the point — one definition of the dev environment, shared by both targets.
+#
 # Every value below is synthetic (AGENTS.md non-negotiable 10) and every value is
 # only a *default*, so anything already exported wins:
 #
@@ -59,6 +65,14 @@ fi
 export CAFF_DB_KEY CAFF_DATA_DIR CAFF_LISTEN_ADDR CAFF_BASE_URL CAFF_TRUST_PROXY \
     CAFF_BUSINESS_NAME CAFF_BUSINESS_ABN CAFF_BUSINESS_ADDRESS CAFF_BUSINESS_EMAIL \
     CAFF_BUSINESS_PHONE CAFF_BSB CAFF_ACCOUNT_NO CAFF_ACCOUNT_NAME CAFF_GST_REGISTERED
+
+if [ "${1:-}" = "--watch-child" ]; then
+    # Under Air: the binary already exists and the database is already set up.
+    # `serve` never migrates by design (F12.4), so the watch child must not either;
+    # it was migrated by the first `make dev` that created this .dev/ directory.
+    echo "dev-watch: serving ${CAFF_BASE_URL} on ${CAFF_LISTEN_ADDR} (data: ${CAFF_DATA_DIR})" >&2
+    exec ./.air/caff-invoices serve
+fi
 
 # Migrations are explicit and never run from `serve` (F12.4). Idempotent, so this
 # is safe on every start, including a first run with no database at all.

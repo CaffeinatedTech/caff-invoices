@@ -122,12 +122,26 @@ make check     # fmt-check + vet + test
 make css       # rebuild web/static/app.css from web/input.css
 make run       # go run ./cmd/caff-invoices serve
 make dev       # migrate + serve a throwaway .dev/ database with synthetic data
+make dev-watch # the same, but rebuild and restart when code/templates/CSS change
 ```
 
 `make dev` is the one to use to look at the app: it generates a throwaway key in
 `.dev/db.key` (gitignored, never printed), keeps it across restarts, sets the synthetic
 business identity above, and leaves SMTP, Turnstile and bounce polling unset. Anything
 already exported wins, so `CAFF_LISTEN_ADDR=:9090 make dev` re-points it.
+
+**Use `make dev-watch` while changing templates or CSS.** The templates and assets are
+`//go:embed`-ed, so editing one changes nothing until the binary is rebuilt — which has
+already sent a browser check at a stale build twice in this project, once reporting a bug
+that was fixed and once missing one that was not. `dev-watch` runs `make dev` under
+[Air](https://github.com/air-verse/air) (`.air.toml`), rebuilds with `CGO_ENABLED=0` on a
+Go/template/CSS/JS/SQL change, and restarts through the app's own graceful shutdown so
+the encrypted database is closed properly each time. It ignores `.dev/`, so browsing the
+app does not cause rebuilds.
+
+Run `make dev` once first: it creates and migrates `.dev/`, and the watcher then reuses
+that database rather than re-bootstrapping on every edit. Air is a developer tool only —
+not a module dependency, not in the Dockerfile, and not required by `make check`.
 
 `go test ./...` runs offline by design: the SMTP transport is faked, the clock is
 injected, and bank-statement fixtures are synthetic. A test that needs the network is a

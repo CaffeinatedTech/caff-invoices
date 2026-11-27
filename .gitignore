@@ -36,3 +36,6 @@ __pycache__/
 
 # Local dev working tree (`make dev`): throwaway database and its key
 /.dev/
+
+# Air's build output (`make dev-watch`). The compiled dev binary and its build log.
+/.air/

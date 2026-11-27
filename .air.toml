@@ -1,0 +1,55 @@
+# Air: live rebuild for local development. `make dev-watch`.
+#
+# The reason this exists is narrow and worth stating, because "live reload is nice"
+# is not enough to justify a tool in this repo: **the templates are //go:embed-ed**,
+# so editing `web/templates/*.html` or `web/static/app.css` changes nothing until the
+# binary is rebuilt. Twice in one session a browser check ran against a stale build
+# and reported a bug that was already fixed (and once the reverse). Air rebuilds on a
+# template or CSS change, which removes that class of confusion rather than papering
+# over it.
+#
+# Everything else here is about not fighting the app:
+#   - `.dev/` is excluded: it holds the live SQLite database, its WAL and its key, so
+#     watching it would rebuild on every invoice created while browsing.
+#   - `_test.go` is excluded: editing a test should not restart the server.
+#   - the build is `CGO_ENABLED=0` exactly like production (AGENTS.md), so a local
+#     rebuild proves the same cgo-free claim the Dockerfile relies on.
+#   - `send_interrupt` + graceful shutdown: the app drains and closes the database on
+#     SIGINT (F12.7), so each rebuild is a clean stop, not a killed process holding a
+#     WAL lock.
+#
+# Air is a developer tool only. It is not a dependency of the module, it is not in the
+# Dockerfile, and nothing in `make check` requires it. Losing it costs convenience,
+# not correctness.
+
+root = "."
+tmp_dir = ".air"
+
+[build]
+  cmd = "CGO_ENABLED=0 go build -o ./.air/caff-invoices ./cmd/caff-invoices"
+  bin = "./.air/caff-invoices"
+  # The dev environment, the migration and the once-only bootstrap all live in
+  # scripts/dev.sh. Reusing it means `make dev` and `make dev-watch` cannot drift:
+  # there is one definition of "a throwaway dev server", and this only chooses
+  # whether it is restarted on change.
+  full_bin = "./scripts/dev.sh --watch-child"
+  include_ext = ["go", "html", "css", "svg", "js", "sql", "toml"]
+  exclude_dir = [".dev", ".air", "tmp", "bin", "prototype", "docs", "vendor", ".git"]
+  exclude_regex = ["_test\\.go"]
+  # A database write is not a source change, and the dev DB is written on every
+  # request. Belt and braces with the exclude_dir above.
+  exclude_unchanged = true
+  delay = 300
+  stop_on_error = true
+  send_interrupt = true
+  kill_delay = "2s"
+  log = "build-errors.log"
+
+[log]
+  time = true
+  main_only = false
+
+[misc]
+  # Do not clear the terminal on rebuild: the previous run's log lines are usually
+  # what you are comparing against.
+  clean_on_exit = false
