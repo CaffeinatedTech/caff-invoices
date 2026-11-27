@@ -367,21 +367,49 @@ and whether archive can orphan or hide financial history.
 - Register the routes with auth + CSRF.
 
 **Acceptance criteria**
-- Draft has no number; issuing allocates exactly one, atomically.
-- Editing an issued invoice is impossible through any route; a store-level test proves
-  it (not just a missing UI button).
-- Totals computed server-side; client-submitted totals are ignored. Tested by posting
-  a forged total.
-- Void keeps the number and the record; the number is never reissued.
-- Invoice list filters by FY and by status with correct boundaries.
-- Attempting to issue a draft with no lines or a missing customer is refused inline.
+- [x] Draft has no number; issuing allocates exactly one, atomically.
+  (`TestDraftHasNoNumberAndIssueAllocatesExactlyOne`; the allocation is
+  `UPDATE ... RETURNING` inside the issue transaction, and
+  `TestAllocatorConcurrentGaplessAgainstSQL` proves 50 concurrent issues produce 50
+  distinct gapless numbers under `-race`.)
+- [x] Editing an issued invoice is impossible through any route; a store-level test proves
+  it (not just a missing UI button). (`TestIssuedInvoiceIsImmutableThroughEveryRoute`,
+  `TestEditingAnIssuedInvoiceIsRefusedAtEveryRoute`; mutation-verified — dropping
+  `AND issued_at IS NULL` fails it.)
+- [x] Totals computed server-side; client-submitted totals are ignored. Tested by posting
+  a forged total. (`TestClientSubmittedTotalsAreIgnored` posts `total`, `gst`, `subtotal`,
+  `amount`, `line_total` and the stored total is still the arithmetic one.)
+- [x] Void keeps the number and the record; the number is never reissued.
+  (`TestVoidKeepsTheNumberAndTheRecord`, `TestVoidThroughTheFormKeepsTheNumber`,
+  `TestIssueRefusesAVoidedInvoice`.)
+- [x] Invoice list filters by FY and by status with correct boundaries.
+  (`TestListFiltersByFinancialYearAndStatus` — 30 June 2026 in FY2025-26, 1 July 2026 in
+  FY2026-27, and an unknown status is a validation error rather than an empty page.)
+- [x] Attempting to issue a draft with no lines or a missing customer is refused inline.
+  (`TestIssueWithNoLinesIsRefusedInline`, `TestMissingCustomerIsRefusedInline`; the
+  refused issue allocates nothing — asserted on the counter.)
+- [x] The issue confirmation shows the number that will be allocated, without drawing it.
+  (`TestIssueConfirmationShowsTheNumberThatWillBeAllocated`,
+  `TestNextInvoiceSequencePeekDoesNotDraw`.)
+- [x] The M3 review's transferred obligation is closed: a negative unit price or quantity
+  is refused at the boundary with a field message, and the schema refuses it too.
+  (`TestNegativeLinesAreRefusedAtTheBoundary`, four sub-cases.)
+- [x] The M4 pattern rules reach the new screens: archived customers out of the picker,
+  LIKE wildcards escaped, `on*=` handlers absent (CSP), and the ten new routes behind the
+  gate and CSRF. (`TestDraftCustomerPickerOmitsArchived`,
+  `TestInvoiceListSearchIsParameterised`, `TestInvoiceScreensRequireAuthAndCSRF`,
+  `TestNoInlineEventHandlersAnywhere`.)
 
 **Review focus (adversarial, mandatory):** client-supplied money fields being trusted,
 immutability bypass, number allocation under failure/retry, IDOR (fetching another
 customer's invoice by id — there is one user, but the pattern still matters for
 correctness), and void-then-reissue number handling.
 
----
+**Known gaps, recorded rather than claimed:** the concurrency test proves gaplessness but
+cannot detect a non-atomic increment, because `inTx` takes `BEGIN IMMEDIATE` and
+serialises writers. `UPDATE ... RETURNING` is kept for correctness without relying on that
+mode, and the test does not claim more than it shows. See `PROGRESS.md` for the mutation
+audit, including that survivor.
 
 ## Milestone 6 — PDF invoices
 

@@ -1239,3 +1239,222 @@ unit test does.
 - M5 (invoices). The lesson carries: after the first invoice screen exists, drive it in
   the browser before calling it done — the money paths have unit tests, but the
   Origin/CSRF/CSP interactions do not.
+
+---
+
+## 2026-11-27 — M5 (invoices) — SLICE PLAN, written before dispatch
+
+Milestone: 5 (invoices). Status: slices defined, not started.
+
+M5 is one aggregate in two halves — `internal/store` writes and reads it, `internal/web`
+drives it — so it is split by *file ownership*, not by layer, and the halves run in
+sequence because the handlers cannot be written against a store that does not exist yet.
+
+- **M5-S1 — the store: schema fix, sequencer, invoice + line CRUD, issue, void, list.**
+  Owns `internal/store/invoice.go`, `invoice_line.go`, `invoice_sequencer.go` and their
+  tests. Also `internal/money`: the per-line amount cap the M3 review transferred to this
+  milestone.
+- **M5-S2 — the web: invoice list with filters, draft editor with server-computed
+  totals, issue, detail, void, plus the customer detail invoice panel.** Owns
+  `internal/web/invoices.go`, `internal/web/invoice_form.go`, the templates, and their
+  tests. Depends on S1's exported API and nothing else.
+- **M5-S3 — the SQL sequencer's real concurrency test.** The M3 review left this
+  explicitly to M5: `TestAllocatorConcurrentGapless` proves the seam, not the database.
+  Fifty goroutines issuing at once must produce fifty distinct, gapless numbers under
+  `-race -count=50`, and the test must fail if the counter UPDATE is moved outside the
+  issue transaction. Measured already (see below) that `UPDATE ... RETURNING` works
+  through the driver.
+- **M5-S4 — review.** Adversarial, fresh session, mandatory before M6. Brief must name
+  the M3 findings M5 inherited (negative unit price/quantity, unknown treatment on read,
+  `due_date NOT NULL`) and the M4 pattern rules (archive, LIKE escaping) so they are
+  checked at the invoice boundary too.
+
+Two things the plan gets wrong and this slice fixes, recorded here so the spec, the
+schema and the code agree afterwards:
+
+1. **`invoices.due_date` is `NOT NULL` already, but `invoices.issue_date` is a calendar
+   date and `issued_at` is the instant.** F4.8 says the number's year segment is the
+   calendar year of *issue*, which is `issue_date`, not `issued_at` — so
+   `issued_at` must never be the source of the year. The store sets both in the same
+   statement and the allocator is given `issue_date`.
+2. **`invoice_lines.unit_price_cents >= 0` and `quantity_milli > 0` are already in the
+   schema (M1), so the M3 F4 finding is enforced by SQLite, not only by Go.** S1 adds
+   the *Go* boundary check too, so the form gets a message naming the field rather than a
+   CHECK-constraint error, and a test asserts the refusal happens before the insert.
+
+**Decision: no new migration.** PLAN M5 asks the issue confirmation to show "the number
+that **will** be allocated". The three ways to satisfy that are: reserve a number at
+confirmation (burns one if the form is abandoned, and needs a reservation column plus a
+lifecycle), allocate only at issue and say "a number will be allocated" (true, but it
+does not show a number), or **peek** at `invoice_sequences.next_seq` and render it as the
+next number, then allocate for real at issue.
+
+Peeking wins: one SELECT, no burned numbers, no extra column, no failure mode. The
+only way the previewed number differs from the issued one is a concurrent issue in the
+window between rendering and confirming — a recurring-invoice worker run or a second
+signed-in session, neither of which exists yet, and both of which make the *page* stale
+rather than the numbering wrong. The rendered number is still allocated inside the issue
+transaction and still `UNIQUE`, so the invariant that matters is untouched. When M12
+adds the worker, the peek must be labelled as "next available" rather than promised;
+that is recorded in the M12 brief.
+
+So M5 adds no migration. The schema M1 produced already carries every column the
+milestone needs (`issued_at`, `voided_at`, `void_reason`, `line_no`, `quantity_milli`,
+the `>= 0` / `> 0` checks, `number UNIQUE`, the `(recurring_template_id,
+period_start)` index).
+
+---
+
+## 2026-11-27 — M5: invoices, and the two bugs only a browser could find
+
+Milestone: 5 (invoices)   Status: built, offline-verified, browser-verified, mutation-audited. **Adversarial review dispatched but not yet landed** (see Deferred).
+
+**What happened**
+
+- **Store** (`internal/store/invoice.go`, `invoice_sequencer.go`). Create draft, update
+  draft (lines replaced wholesale), issue, void, delete draft, get, list with filters,
+  plus `NextInvoiceSequence` (a peek, not a draw). Immutability is a `WHERE
+  issued_at IS NULL` in the write, so it is a database condition rather than a check the
+  UI is trusted to perform.
+- **The SQL sequencer, drawn inside the issue transaction.** `UPDATE ... RETURNING`
+  (measured working through this driver: drawn 7, 8, 9 with `next_seq` ending at 10).
+  A number allocated *outside* the transaction would survive a failed issue as a gap, so
+  the allocator — a process-lifetime object that remembers what it issued — draws
+  through the transaction's connection via a context value (`txSequencerKey`).
+- **Money cap, closing M3's F1 properly.** `money.MaxLineTotalCents` = $10,000,000,000
+  and `Cents.CheckLineTotal()`, enforced per line in `ComputeTotals`. The M3 fix
+  (checked addition) stopped two huge lines wrapping, but a $92-quadrillion *single*
+  line was still legal; the cap is the ceiling, and the old test was rewritten to say
+  which of the two problems it now covers.
+- **The 375 px rule was incomplete and a browser found it** (again). Measured on the new
+  editor at 375×812: line-item inputs computed to **30 px**, the GST select to **27 px**,
+  the date inputs to 38 px, the search box to 38 px. `web/input.css` only floored `a` and
+  `button`. Now `input:not([type=checkbox]):not([type=radio]), select, textarea` get
+  `min-height: 44px` under 640 px. After the fix, measured again: `smallCount: 0` on
+  `/invoices`, `/invoices/new`, `/invoices/1`, `/customers/1`, all at 375 px with
+  `scrollWidth == innerWidth`.
+- **BLOCKER-class bug, found only by clicking in a real browser: every confirmation
+  dialog was silently dead.** `onsubmit="return confirm(…)"` is an inline event handler,
+  and the CSP is `script-src 'self'` with no `'unsafe-inline'` — so the browser blocked
+  it and the handler never ran. Console, verbatim: *"Executing inline event handler
+  violates the following Content Security Policy directive 'script-src 'self'… The action
+  has been blocked."* Consequence: Archive, Delete, Void and Issue **fired immediately on
+  one click with no confirmation**, in production and in every test, because `httptest`
+  does not enforce CSP. Fixed with `data-confirm` + a ~20-line delegated listener in
+  `web/static/app.js`, plus two tests (`TestNoInlineEventHandlersAnywhere`,
+  `TestConfirmationStillWorksThroughTheDelegatedListener`) that assert both halves —
+  no handler attributes survive, and the attribute the script reads is still there.
+  Verified in Chrome after the fix: clicking Delete **opens a dialog** whose text is the
+  warning, and dismissing it does not submit.
+- **Second browser finding: the live recalculation did not fire at all.** The form had
+  `.htmx-indicator` wired for hx-* attributes that were never on the form, so typing a
+  price left the totals as `—`. Now the form itself carries
+  `hx-post="/invoices/totals" hx-trigger="change" hx-target="#invoice-totals"
+  hx-select="#invoice-totals"`. Measured in Chrome after the fix: filling 2.5 × $88.80
+  and pressing Tab replaced the totals block with `$201.82 / $20.18 / $222.00`, and the
+  draft saved afterwards stored exactly those figures.
+- **Third, smaller:** the detail page said "issued 27 Nov 2026" for a draft. Now "dated"
+  for a draft and "issued" for an issued invoice, and a draft shows neither a stored
+  number nor the bank details — printing an account number on an unissued page invites
+  someone to pay against a document nobody was sent.
+
+**Evidence**
+
+```
+go build ./... / go vet ./... / gofmt -l .   → clean
+go test ./...                                → all packages ok
+go test -race ./...                          → all packages ok
+go test -race -count=5 -run TestAllocatorConcurrentGaplessAgainstSQL ./internal/store/
+                                             → ok (50 goroutines, 50 distinct gapless numbers)
+```
+
+Live drill against `make dev` (`:8080`, real encrypted DB, signed in through the form):
+
+```
+create draft  → 303 → /invoices/1
+detail        → "Issue as INV-2026-0001", $150.00 / $136.36 / $13.64, GST (10%)
+issue         → number=INV-2026-0001
+GET  edit     → 303 → ?err=not-draft          (issued invoices are not editable)
+POST edit     → 303 → ?err=not-draft          (and the amounts did not change)
+issue again   → 303 → ?err=not-draft          (no second number allocated)
+create+issue  → INV-2026-0002, then void → status void, number kept
+/invoices?fy=2026-27        → 2 invoices
+/invoices?status=draft      → "No invoices match those filters"
+POST /invoices/totals (HTMX) → $199.80 / $181.64 / $18.16 for 2.25 × $88.80
+/invoices/9999 → 404, /invoices/abc → 400, /invoices/1/nope → 404
+```
+
+Browser drill (Chrome via CDP, not curl): login → new invoice → fill → **live recalculation
+observed** → Create draft → detail shows the previewed number → Delete button **opens a
+confirm dialog**. Console clean on every page after the CSP fix.
+
+**Mutation audit** (a copy of the tree in `/tmp/mut5`, every mutation reverted; the repo
+was never touched)
+
+| Mutation | Caught? |
+|---|---|
+| `UpdateDraft` drops `AND issued_at IS NULL` | **Yes** — `TestIssuedInvoiceIsImmutableThroughEveryRoute` |
+| Issue's stamp drops `AND issued_at IS NULL` **and** the in-transaction issued check | **Yes** — `TestDraftHasNoNumberAndIssueAllocatesExactlyOne` (second issue succeeded) |
+| Issue's stamp drops the guard but the in-tx check stays | **No, and that is correct** — the check inside the write transaction is the one that protects the race; the WHERE clause is defence in depth. Same shape as the M1 migrate guard. |
+| `UPDATE ... RETURNING` replaced by read-then-write | **No.** This is the honest gap: the concurrency test does not fail, because `inTx` takes `BEGIN IMMEDIATE`, which serialises the writers so the read-then-write window cannot be observed. The test proves gaplessness, not that the increment is atomic. Recorded below. |
+| Number drawn outside the issue transaction | **Yes** — `TestIssueRefusesADraftWithNoLines` (`counter = 2 after a refused issue`) |
+| Line cap removed from `ComputeTotals` | **Yes** — `TestOverflowIsAnErrorNotAWrap` |
+| Negative price / zero quantity allowed past validation | **Yes** — `TestNegativeLinesAreRefusedAtTheBoundary` |
+| Search wildcard escaping removed | **Yes** — `TestInvoiceSearchIsParameterisedAndEscaped` |
+| Status allow-list removed | **Yes** — `TestListFiltersByFinancialYearAndStatus` |
+| `AmountPaid` forced to zero | **Yes** — `TestAmountPaidIsDerivedFromPayments` |
+| `Overdue` forced to false | **Yes** — `TestOverdueIsDerivedAndNeverStored` |
+| Year taken from `time.Now()` instead of the issue date | **Yes** — `TestIssueNumberYearIsTheIssueDateYear` |
+| Allocator stops recording rendered numbers | **Yes** — `TestAllocatorRefusesARepeatedNumber` |
+| Handler trusts a posted `total` | **Yes** — `TestClientSubmittedTotalsAreIgnored` |
+| Issue handler reports a refusal as success | **Yes** — `TestIssueWithNoLinesIsRefusedInline` |
+| Archived customers back in the picker | **Yes** — `TestDraftCustomerPickerOmitsArchived` |
+
+**Surprises worth keeping**
+
+- **`httptest` cannot see CSP, and that cost a real control.** The M2 review found the
+  Turnstile/CSP interaction by reading; this time the same class of bug — an inline
+  handler the policy blocks — was invisible to 200+ passing tests and obvious in one
+  click. The lesson is now mechanical: a test asserts no `on*=` attribute exists in a
+  rendered page, and a second asserts the replacement still works.
+- **`inTx` taking `BEGIN IMMEDIATE` makes the sequencer's "atomic increment" claim
+  untestable by concurrency alone.** The window a read-then-write would open is already
+  closed by the transaction mode, so the test cannot distinguish the two
+  implementations. `UPDATE ... RETURNING` is kept because it is one statement and correct
+  without relying on the transaction mode, and the doc says exactly that rather than
+  claiming the test proves it.
+- **A peek at `next_seq` is the right answer for the issue confirmation**, not a
+  reservation: reserving burns a number every time the owner opens the dialog and changes
+  their mind, and a burned number is indistinguishable from a lost invoice. The preview is
+  a promise only if nothing else issues in between; when M12's worker lands, the label
+  must say "next available" rather than promising. Recorded in the M12 brief.
+- The detail page's "Document" panel was originally a paragraph of prose about the GST
+  label. It now renders the actual heading, the actual GST figure and the actual payment
+  details, so the page is a checkable record rather than a promise about a later
+  milestone.
+
+**Deferred / open**
+
+- **M5's adversarial review has not landed.** It is mandatory before M6 (PLAN §0 rule 5)
+  and is dispatched in this session with the M3-inherited findings and the M4 pattern
+  rules named in its brief. PLAN's M5 boxes stay `[~]` until the findings are resolved or
+  accepted in writing.
+- **The M3 review's `TestAllocatorConcurrentGapless` criticism is only half closed.** The
+  real-SQL version exists and runs under `-race`, but it cannot detect a non-atomic
+  increment because `BEGIN IMMEDIATE` serialises writers. A test that decoupled the draw
+  from the transaction would detect it, and would also be testing a design that does not
+  exist. Recorded as an honest limit, not a claim.
+- The invoice list filters by derived status by scanning in Go. Correct and instant at
+  hundreds of rows; the ponytail ceiling (~10k invoices, then a maintained
+  `amount_paid_cents` column) is in the code.
+- The PDF (M6) and the email (M7) do not exist. The detail page states what the document
+  will say, with the real figures, and `ShowBankDetails` is already the flag M6 will read.
+- No invoice shows an "unpaid" nag beyond the derived `overdue` tag on the list, and
+  nothing counts unreconciled anything (AGENTS.md 14, ADR-010) — worth stating because
+  invoice screens are where that temptation reappears.
+
+**Next**
+
+- M5's review, then M6 (PDF): the ADR-003 spike, byte-identical re-render, and the
+  `pdfinfo` validity check. The GST/heading split and the payment-details block are
+  already computed and tested here, so M6 renders rather than decides.

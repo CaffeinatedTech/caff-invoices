@@ -14,6 +14,8 @@
 // is why MulQty returns an error instead of wrapping.
 package money
 
+import "fmt"
+
 // Cents is an amount of Australian dollars in integer cents. It is a plain
 // int64 rather than a struct so that sums over slices and comparisons stay
 // obvious; the type exists to stop an untyped int64 carrying dollars.
@@ -46,4 +48,28 @@ func (a Cents) Compare(b Cents) int {
 	default:
 		return 0
 	}
+}
+
+// MaxLineTotalCents is the largest amount one invoice line may carry, and the
+// largest a document total may reach. It exists because the M3 review found a
+// document whose two lines were each money.Cents(math.MaxInt64) — a legal line
+// each, a wrapped document together — and a cap at the trust boundary is the
+// lazy-correct fix: one documented ceiling instead of overflow arithmetic in
+// every sum.
+//
+// $10 billion is roughly a thousand times the largest invoice this business could
+// plausibly write, and it leaves six orders of magnitude of headroom before an
+// int64 cent sum could wrap. A line above it is a paste accident or a typed
+// quantity, not a price.
+const MaxLineTotalCents = Cents(1_000_000_000_000) // $10,000,000,000.00
+
+// CheckLineTotal reports whether a computed line or document amount is within
+// MaxLineTotalCents in either direction. A negative amount is allowed here
+// because money does not know whether the caller is a charge or a credit; the
+// invoice boundary refuses negatives separately.
+func (c Cents) CheckLineTotal() error {
+	if c < -MaxLineTotalCents || c > MaxLineTotalCents {
+		return fmt.Errorf("money: %s is beyond the %s limit for one line", c.Format(), MaxLineTotalCents.Format())
+	}
+	return nil
 }

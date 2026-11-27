@@ -357,25 +357,66 @@ func xorshift(seed uint64) uint64 {
 	return x
 }
 
-// TestOverflowIsAnErrorNotAWrap is the review's F1. A single line may legally
-// hold a very large total (MulQty bounds the product, not the document), so two
-// such lines used to wrap to a negative total and still pass Check — because all
+// TestOverflowIsAnErrorNotAWrap is the review's F1, and it records why the
+// resolution is a cap rather than checked addition.
+//
+// The reviewer's construction needs two lines of Cents(math.MaxInt64) each, so
+// two legal lines wrapped to a negative total and still passed Check — all
 // three fields wrapped by the same amount, so the identity held on the garbage.
+// Checked accumulation alone fixes the wrap but leaves a $92 quadrillion invoice
+// legal. money.MaxLineTotalCents is where the ceiling actually lives, so the
+// second half of this test asserts that the absurd price is refused *at the
+// line* and the first half asserts the ceiling does not reject real money.
 func TestOverflowIsAnErrorNotAWrap(t *testing.T) {
-	huge := Line{Description: "huge", UnitPrice: money.Cents(math.MaxInt64), Quantity: 1000, Treatment: TreatmentGST}
-
-	// One line is legal and must not error.
-	if _, err := ComputeTotals([]Line{huge}, true); err != nil {
-		t.Fatalf("a single legal line errored: %v", err)
+	// Real money is nowhere near the cap.
+	big := Line{Description: "big but real", UnitPrice: money.FromDollars(9_999_999_999), Quantity: 1000, Treatment: TreatmentGST}
+	if _, err := ComputeTotals([]Line{big}, true); err != nil {
+		t.Fatalf("a $10 billion line errored: %v", err)
 	}
 
-	// Two of them must report overflow, not return a negative total.
+	// One cent over the cap is refused, and it names the line rather than
+	// reporting an overflow at whichever sum happened to fail.
+	over := Line{Description: "over the cap", UnitPrice: money.MaxLineTotalCents + 1, Quantity: 1000, Treatment: TreatmentGST}
+	if _, err := ComputeTotals([]Line{over}, true); err == nil {
+		t.Fatal("ComputeTotals() accepted a line above money.MaxLineTotalCents")
+	}
+
+	// The reviewer's wrap: two lines that cannot both be legal any more, so the
+	// failure is now the cap and arrives before any addition happens.
+	huge := Line{Description: "huge", UnitPrice: money.Cents(math.MaxInt64), Quantity: 1000, Treatment: TreatmentGST}
 	got, err := ComputeTotals([]Line{huge, huge}, true)
 	if err == nil {
-		t.Fatalf("ComputeTotals(two huge lines) = %+v, nil; want an overflow error", got)
+		t.Fatalf("ComputeTotals(two huge lines) = %+v, nil; want an error", got)
 	}
 	if got != (Totals{}) {
 		t.Errorf("totals = %+v with an error, want the zero value", got)
+	}
+}
+
+// TestLineCapBoundary pins the exact edge, so a future widening of the cap is a
+// deliberate act rather than an accident.
+func TestLineCapBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cents money.Cents
+		ok    bool
+	}{
+		{"zero", 0, true},
+		{"one cent", 1, true},
+		{"cap exactly", money.MaxLineTotalCents, true},
+		{"cap + 1", money.MaxLineTotalCents + 1, false},
+		{"negative cap", -money.MaxLineTotalCents, true},
+		{"negative cap - 1", -money.MaxLineTotalCents - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cents.CheckLineTotal()
+			if tc.ok && err != nil {
+				t.Fatalf("%d: %v", int64(tc.cents), err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatalf("%d: accepted, want a refusal", int64(tc.cents))
+			}
+		})
 	}
 }
 

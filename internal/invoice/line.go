@@ -98,3 +98,14 @@ func (l Line) Amounts(gstRegistered bool) (Totals, error) {
 	gst := money.GSTOfInclusive(total)
 	return Totals{Subtotal: total.Sub(gst), GST: gst, Total: total}, nil
 }
+
+// perLineCap is the ceiling F4.2's quantity and F4.3's arithmetic share with
+// money.MaxLineTotalCents. It is enforced here, at the line, so an absurd price
+// is refused wherever a line is built rather than only where one is rendered.
+func (l Line) checkAmounts() error {
+	total, err := l.Total()
+	if err != nil {
+		return err
+	}
+	return total.CheckLineTotal()
+}

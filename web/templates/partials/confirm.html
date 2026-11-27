@@ -1,9 +1,15 @@
 {{/* A destructive action that is a real form, so it works with JavaScript off (Q1).
      The confirm attribute is progressive enhancement only: without JS the form still
-     submits, and the server still refuses what it must refuse. */}}
+     submits, and the server still refuses what it must refuse.
+     The dialog is wired with data-confirm rather than onsubmit, because the CSP is
+     script-src 'self' with no 'unsafe-inline', and an inline event handler is blocked
+     by it — measured in Chrome: "Executing inline event handler violates the following
+     Content Security Policy directive 'script-src 'self'", so the confirmation never
+     appeared and every Archive/Delete/Void button fired immediately. The ten lines of
+     listener live in app.js; with JavaScript off nothing changes. */}}
 {{define "confirm_form" -}}
 <form method="post" action="{{.action}}" class="inline"
-      {{with .confirm}}onsubmit="return confirm('{{.}}')"{{end}}>
+      {{with .confirm}}data-confirm="{{.}}"{{end}}>
   <input type="hidden" name="csrf_token" value="{{.csrf}}">
   <button type="submit"
           class="rounded-md border px-3 py-1.5 text-xs {{if .danger}}border-red-300 bg-red-50 text-red-900 hover:bg-red-100{{else}}border-slate-300 text-slate-700 hover:bg-slate-100{{end}}">

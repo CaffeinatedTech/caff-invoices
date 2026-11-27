@@ -1,0 +1,141 @@
+{{define "content" -}}
+<div class="mx-auto w-full max-w-3xl">
+  <div class="flex items-center justify-between gap-3">
+    <h1 class="text-2xl font-semibold tracking-tight">{{if .IsEdit}}Edit draft{{else}}New invoice{{end}}</h1>
+    <a class="text-sm text-slate-600 underline underline-offset-4" href="/invoices">Back to invoices</a>
+  </div>
+  <p class="mt-1 text-sm text-slate-600">
+    A draft has no number. The number is allocated the moment you issue it, and after
+    that the amounts cannot be changed.
+  </p>
+
+  {{/* hx-* here is the live recalculation: a change in any field posts the whole
+       form to /invoices/totals, which returns the same page's totals block and
+       nothing else, so the figures are always the server's arithmetic (F4.4) and
+       focus stays in the field being edited. A change event rather than input, so
+       the request happens on blur and not once per keystroke. The form still
+       submits normally — this is an enhancement, not the mechanism (Q1). */}}
+  <form method="post" action="{{if .IsEdit}}/invoices/{{.ID}}{{else}}/invoices{{end}}" class="mt-4"
+        hx-post="/invoices/totals" hx-trigger="change" hx-target="#invoice-totals"
+        hx-select="#invoice-totals" hx-swap="outerHTML" hx-include="closest form">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+
+    <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div class="sm:col-span-3">
+        <label for="f_customer_id" class="block text-sm font-medium">Customer <span class="text-red-700" aria-hidden="true">*</span></label>
+        <select id="f_customer_id" name="customer_id"
+                {{if index .Errors "customer_id"}}aria-invalid="true" aria-describedby="f_customer_id_err"{{end}}
+                class="mt-1 block w-full rounded-md border px-3 py-2 text-sm {{if index .Errors "customer_id"}}border-red-500{{else}}border-slate-300{{end}}">
+          <option value="">Choose a customer…</option>
+          {{range .Customers}}
+          <option value="{{.ID}}"{{if eq .ID $.CustomerID}} selected{{end}}>{{.Name}}</option>
+          {{end}}
+        </select>
+        {{with index .Errors "customer_id"}}<p id="f_customer_id_err" class="mt-1 text-sm text-red-700" role="alert">{{.}}</p>{{end}}
+      </div>
+
+      {{template "field" (dict "name" "issue_date" "label" "Issue date" "type" "date" "value" .IssueDate "error" (index .Errors "issue_date") "required" true "hint" "Sets the year segment of the number.")}}
+      {{template "field" (dict "name" "due_date" "label" "Due date" "type" "date" "value" .DueDate "error" (index .Errors "due_date") "required" true "hint" "Overdue is worked out from this date, never stored.")}}
+    </div>
+
+    {{template "invoice_lines_editor" .}}
+
+    {{template "field" (dict "name" "notes" "label" "Notes" "type" "textarea" "value" .Notes "error" (index .Errors "notes") "rows" 3 "hint" "Printed on the invoice.")}}
+
+    <div class="mt-6 flex flex-wrap items-center gap-3">
+      <button type="submit"
+              class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+        {{if .IsEdit}}Save draft{{else}}Create draft{{end}}
+      </button>
+      <a class="text-sm text-slate-600 underline underline-offset-4"
+         href="{{if .IsEdit}}/invoices/{{.ID}}{{else}}/invoices{{end}}">Cancel</a>
+    </div>
+  </form>
+</div>
+{{- end}}
+
+{{/* invoice_lines_editor is the line rows plus the server-computed totals. It is
+     swapped in by HTMX on every change, and it is what a full-page submit renders
+     too, so the figures a user sees while typing are the figures that would be
+     stored (F4.4: the total is never client-authoritative). */}}
+{{define "invoice_lines_editor" -}}
+<div id="invoice-lines" class="mt-6">
+  <div class="flex items-center justify-between gap-3">
+    <h2 class="text-sm font-medium">Lines</h2>
+    {{/* The button posts the whole form plus add_line, and the handler returns the
+         table with one more empty row and freshly computed totals. With JavaScript
+         off it submits the form (which saves the draft and adds the row on the
+         next render), so the control is not inert. */}}
+    <button type="submit" name="add_line" value="1"
+            formaction="/invoices/totals" formmethod="post" formnovalidate
+            hx-post="/invoices/totals" hx-target="#invoice-lines" hx-swap="outerHTML"
+            hx-include="closest form"
+            class="rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100">
+      Add a line
+    </button>
+  </div>
+
+  <div class="mt-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+    <table class="min-w-full text-sm">
+      <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+        <tr>
+          <th class="px-3 py-2 font-medium">Description</th>
+          <th class="px-3 py-2 font-medium">Qty</th>
+          <th class="px-3 py-2 font-medium">Unit price</th>
+          <th class="px-3 py-2 font-medium">GST</th>
+          <th class="px-3 py-2 text-right font-medium">Line total</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-100">
+        {{range .Lines}}
+        {{$row := .}}
+        <tr>
+          <td class="px-3 py-2">
+            <label class="sr-only" for="f_line_{{.Index}}_description">Description</label>
+            <input id="f_line_{{.Index}}_description" name="line_description" value="{{.Description}}"
+                   {{if .RowError}}aria-invalid="true" aria-describedby="f_line_{{.Index}}_err"{{end}}
+                   class="block w-full rounded-md border border-slate-300 px-2 py-1 text-sm">
+            {{with .RowError}}<p id="f_line_{{$row.Index}}_err" class="mt-1 text-xs text-red-700" role="alert">{{.}}</p>{{end}}
+          </td>
+          <td class="px-3 py-2">
+            <label class="sr-only" for="f_line_{{.Index}}_quantity">Quantity</label>
+            <input id="f_line_{{.Index}}_quantity" name="line_quantity" value="{{.Quantity}}" inputmode="decimal"
+                   {{if .RowError}}aria-invalid="true"{{end}}
+                   class="block w-20 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
+          </td>
+          <td class="px-3 py-2">
+            <label class="sr-only" for="f_line_{{.Index}}_unit_price">Unit price</label>
+            <input id="f_line_{{.Index}}_unit_price" name="line_unit_price" value="{{.UnitPrice}}" inputmode="decimal"
+                   {{if .RowError}}aria-invalid="true"{{end}}
+                   class="block w-28 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
+          </td>
+          <td class="px-3 py-2">
+            <label class="sr-only" for="f_line_{{.Index}}_treatment">GST treatment</label>
+            <select id="f_line_{{.Index}}_treatment" name="line_treatment"
+                    class="rounded-md border border-slate-300 px-2 py-1 text-sm">
+              {{range .Treatments}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+            </select>
+          </td>
+          <td class="px-3 py-2 text-right tabular-nums text-slate-700">{{if .Total}}{{.Total}}{{else}}—{{end}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  <dl id="invoice-totals" class="mt-3 ml-auto max-w-xs text-sm">
+    <div class="flex justify-between gap-4 py-0.5">
+      <dt class="text-slate-600">Subtotal</dt>
+      <dd class="tabular-nums">{{if .Totals.Valid}}{{.Totals.Subtotal}}{{else}}—{{end}}</dd>
+    </div>
+    <div class="flex justify-between gap-4 py-0.5">
+      <dt class="text-slate-600">{{.Totals.GSTLabel}}</dt>
+      <dd class="tabular-nums">{{if .Totals.Valid}}{{.Totals.GST}}{{else}}—{{end}}</dd>
+    </div>
+    <div class="flex justify-between gap-4 border-t border-slate-200 py-1 font-semibold">
+      <dt>Total</dt>
+      <dd class="tabular-nums">{{if .Totals.Valid}}{{.Totals.Total}}{{else}}—{{end}}</dd>
+    </div>
+  </dl>
+</div>
+{{- end}}

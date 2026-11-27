@@ -36,6 +36,17 @@ button,
   align-items: center;
 }
 
+/* Form controls too (measured at 375x812 on the invoice editor, M5): the line-item
+   inputs computed to 30px and the selects to 27-35px, so a quantity typed on a phone
+   was a thumb-misses-the-field problem. The date and search inputs were 38px. */
+@media (max-width: 640px) {
+  input:not([type="checkbox"]):not([type="radio"]),
+  select,
+  textarea {
+    min-height: 44px;
+  }
+}
+
 /* Only on a narrow viewport: at desktop the roomy line-height is fine, and forcing
    every link to 44px would space out prose for no benefit. */
 @media (min-width: 641px) {

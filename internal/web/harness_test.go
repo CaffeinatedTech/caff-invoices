@@ -91,6 +91,7 @@ func newEnvWithStore(t *testing.T, st *store.Store, opts ...func(*Deps)) *testEn
 		Store:           st,
 		SessionIdle:     time.Hour,
 		SessionAbsolute: 2 * time.Hour,
+		Sequencer:       store.NewSequencer(st.DB()),
 	}
 	for _, opt := range opts {
 		opt(&deps)
@@ -241,7 +242,7 @@ func newTestServer(t *testing.T, checker health.Checker) *Server {
 		t.Fatalf("Migrate() error = %v", err)
 	}
 
-	deps := Deps{Config: Config{BaseURL: testBaseURL, Version: "test"}, Checker: checker, Store: st}
+	deps := Deps{Config: Config{BaseURL: testBaseURL, Version: "test"}, Checker: checker, Store: st, Sequencer: store.NewSequencer(st.DB())}
 	svc, err := auth.NewService(st.DB(), auth.Config{
 		Params: testParams,
 		TTLs:   auth.SessionTTLs{Idle: time.Hour, Absolute: 2 * time.Hour},
@@ -294,6 +295,7 @@ func newTestServerWithLogger(t *testing.T, checker health.Checker, logger *slog.
 		Store:           st,
 		SessionIdle:     time.Hour,
 		SessionAbsolute: 2 * time.Hour,
+		Sequencer:       store.NewSequencer(st.DB()),
 	})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -335,6 +337,7 @@ func newTestServerWithURL(t *testing.T, baseURL string) *Server {
 		Store:           st,
 		SessionIdle:     time.Hour,
 		SessionAbsolute: 2 * time.Hour,
+		Sequencer:       store.NewSequencer(st.DB()),
 	})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -405,6 +408,7 @@ func newTestServerWithTurnstile(t *testing.T, siteKey string) *Server {
 		Store:           st,
 		SessionIdle:     time.Hour,
 		SessionAbsolute: 2 * time.Hour,
+		Sequencer:       store.NewSequencer(st.DB()),
 	})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)

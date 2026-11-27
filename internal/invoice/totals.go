@@ -33,6 +33,12 @@ type Totals struct {
 func ComputeTotals(lines []Line, gstRegistered bool) (Totals, error) {
 	var t Totals
 	for _, l := range lines {
+		// The cap is checked before the sum so an out-of-range line names itself
+		// in the error, rather than surfacing as an overflow at an unrelated line
+		// three rows later.
+		if err := l.checkAmounts(); err != nil {
+			return Totals{}, err
+		}
 		line, err := l.Amounts(gstRegistered)
 		if err != nil {
 			return Totals{}, err

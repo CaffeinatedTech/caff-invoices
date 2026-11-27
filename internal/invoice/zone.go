@@ -18,3 +18,10 @@ var sydney = func() *time.Location {
 	}
 	return loc
 }()
+
+// Location returns the business timezone, so callers that store calendar dates
+// parse them in the same zone the rules are expressed in. It is exported because
+// internal/store writes issue_date rows and must not re-derive a fallback zone of
+// its own: two zones for one business is how a 30 June invoice becomes a 1 July
+// invoice.
+func Location() *time.Location { return sydney }

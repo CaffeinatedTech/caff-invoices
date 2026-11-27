@@ -12,6 +12,7 @@ import (
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/auth"
 	"github.com/CaffeinatedTech/caff-invoices/internal/health"
+	"github.com/CaffeinatedTech/caff-invoices/internal/invoice"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 	webassets "github.com/CaffeinatedTech/caff-invoices/web"
 )
@@ -37,6 +38,31 @@ type Config struct {
 	}
 	// SessionAbsolute is how long a session can live at all; it sizes the cookie.
 	SessionAbsolute time.Duration
+	// GSTRegistered controls the invoice document's GST arithmetic and heading
+	// (F5a). It is configuration rather than a constant because the business may
+	// register later, and both modes must keep working (F5a.4).
+	GSTRegistered bool
+	// InvoiceTemplate is the number template CAFF_INVOICE_TEMPLATE sets; it is
+	// shown on the issue confirmation so the previewed number is the real format.
+	InvoiceTemplate string
+	// Business is the identity printed on invoices, used by the PDF (M6) and by
+	// the issue confirmation's preview.
+	Business BusinessIdentity
+}
+
+// BusinessIdentity is the seller's details as the invoice documents them.
+type BusinessIdentity struct {
+	Name    string
+	ABN     string
+	Address string
+	Email   string
+	Phone   string
+	// Bank details are the payment instructions printed on the document and in
+	// the email body (F9.4, F10.5).
+	BSB         string
+	AccountNo   string
+	AccountName string
+	PayID       string
 }
 
 // Server holds the dependencies the handlers need.
@@ -54,7 +80,10 @@ type Server struct {
 	turnstile turnstileClient
 	// pending holds half-finished TOTP enrolments (see pending.go).
 	pending pendingStore
-	handler http.Handler
+	// allocator hands out invoice numbers. It is built once at startup and shared,
+	// because it remembers every number this process has issued (F4.8).
+	allocator *invoice.Allocator
+	handler   http.Handler
 }
 
 // sessionTTLs is what the cookie sizing and the auth service agree on.
@@ -80,6 +109,9 @@ type Deps struct {
 	SessionAbsolute time.Duration
 	// Turnstile is optional; nil disables the check.
 	Turnstile turnstileClient
+	// Sequencer is the invoice-number source (ADR-007). It is injected so the
+	// allocator is built here rather than the web package reaching for SQL.
+	Sequencer invoice.Sequencer
 }
 
 // New builds a Server and its routing table.
@@ -98,6 +130,19 @@ func New(deps Deps) (*Server, error) {
 	if deps.Store == nil {
 		return nil, errNoStore
 	}
+	// A server without a number source could render every screen except the one
+	// that issues a document, and would fail in front of a customer at that point.
+	if deps.Sequencer == nil {
+		return nil, errNoSequencer
+	}
+	tmpl := deps.Config.InvoiceTemplate
+	if tmpl == "" {
+		tmpl = invoice.NumberLayout
+	}
+	alloc, err := invoice.NewAllocator(deps.Sequencer, tmpl)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &Server{
 		cfg:       deps.Config,
@@ -109,6 +154,7 @@ func New(deps Deps) (*Server, error) {
 		sessions:  sessionTTLs{Idle: deps.SessionIdle, Absolute: deps.SessionAbsolute},
 		turnstile: deps.Turnstile,
 	}
+	s.allocator = alloc
 	s.handler = s.routes(staticFS)
 	return s, nil
 }
@@ -117,8 +163,9 @@ func New(deps Deps) (*Server, error) {
 // without the thing that makes it safe: a server without an auth service would
 // skip the gate, and one without a store cannot answer anything.
 var (
-	errNoAuth  = errors.New("web: New needs an auth service; a server without one would skip the authentication gate")
-	errNoStore = errors.New("web: New needs an open store")
+	errNoAuth      = errors.New("web: New needs an auth service; a server without one would skip the authentication gate")
+	errNoStore     = errors.New("web: New needs an open store")
+	errNoSequencer = errors.New("web: New needs an invoice-number sequencer; without one no invoice could ever be issued")
 )
 
 // Handler returns the fully wrapped handler, ready for http.Server.
@@ -163,6 +210,17 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /vendors/{id}/archive", s.handleVendorArchive)
 	mux.HandleFunc("POST /vendors/{id}/restore", s.handleVendorRestore)
 	mux.HandleFunc("POST /vendors/{id}/delete", s.handleVendorDelete)
+
+	mux.HandleFunc("GET /invoices", s.handleInvoicesList)
+	mux.HandleFunc("GET /invoices/new", s.handleInvoiceNew)
+	mux.HandleFunc("POST /invoices", s.handleInvoiceCreate)
+	mux.HandleFunc("GET /invoices/{id}", s.handleInvoiceDetail)
+	mux.HandleFunc("GET /invoices/{id}/edit", s.handleInvoiceEdit)
+	mux.HandleFunc("POST /invoices/{id}", s.handleInvoiceUpdate)
+	mux.HandleFunc("POST /invoices/{id}/issue", s.handleInvoiceIssue)
+	mux.HandleFunc("POST /invoices/{id}/void", s.handleInvoiceVoid)
+	mux.HandleFunc("POST /invoices/{id}/delete", s.handleInvoiceDeleteDraft)
+	mux.HandleFunc("POST /invoices/totals", s.handleInvoiceTotals)
 
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("GET /settings/sessions", s.handleSessions)

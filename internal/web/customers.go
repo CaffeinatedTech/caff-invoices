@@ -260,8 +260,8 @@ func (s *Server) handleCustomerUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleCustomerDetail renders one customer with the related panels. The invoice and
-// payment panels are empty at M4 and are the seam M5/M8 fill.
+// handleCustomerDetail renders one customer with the related panels. The payment
+// panel is empty at M5 and is the seam M8 fills.
 func (s *Server) handleCustomerDetail(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
@@ -278,7 +278,14 @@ func (s *Server) handleCustomerDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model := customerDetailPage{page: s.shell(r, c.Name), Customer: c}
+	invoices, err := store.ListInvoices(r.Context(), s.st.DB(), store.ListInvoicesOptions{CustomerID: id}, s.cfg.GSTRegistered)
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "list customer invoices", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	model := customerDetailPage{page: s.shell(r, c.Name), Customer: c, Invoices: invoices}
 	switch r.URL.Query().Get("msg") {
 	case "archived":
 		model.Message = "Customer archived."
@@ -292,6 +299,10 @@ func (s *Server) handleCustomerDetail(w http.ResponseWriter, r *http.Request) {
 type customerDetailPage struct {
 	page
 	Customer store.Customer
+	// Invoices are this customer's invoices, drafts included, newest first. The
+	// panel is empty until M5 and is filled from the same reader the invoice list
+	// uses, so a total here cannot disagree with the one on /invoices.
+	Invoices []store.Invoice
 	Message  string
 }
 

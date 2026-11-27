@@ -8,6 +8,7 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -272,5 +273,66 @@ func TestIsPublicMatchesOnlyTheAllowList(t *testing.T) {
 	r := httptest.NewRequest(http.MethodDelete, "/healthz", nil)
 	if isPublic(r) {
 		t.Error("DELETE /healthz is public, want false")
+	}
+}
+
+// TestNoInlineEventHandlersAnywhere is S7/S6 enforced mechanically: the CSP forbids
+// inline script, so an on* attribute in a template is a control that silently does
+// nothing in a browser. That is exactly what happened to every confirm dialog (the
+// Archive/Delete/Void buttons fired without asking) and it was only visible in a
+// real browser, because httptest does not enforce CSP.
+func TestNoInlineEventHandlersAnywhere(t *testing.T) {
+	// Rendered pages, because a template can only be checked by rendering it.
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+	page := env.do(http.MethodGet, "/customers/"+id64(cust), nil, cookies)
+	if page.Code != http.StatusOK {
+		t.Fatalf("customer detail = %d", page.Code)
+	}
+	body := page.Body.String()
+	for _, handler := range []string{" onsubmit=", " onclick=", " onchange=", " onload=", " onerror="} {
+		if strings.Contains(body, handler) {
+			t.Errorf("the rendered page carries an inline handler (%q), which the CSP blocks", strings.TrimSpace(handler))
+		}
+	}
+	// And the destructive buttons still carry their confirmation, via the attribute
+	// the delegated listener reads.
+	if !strings.Contains(body, "data-confirm=") {
+		t.Error("the destructive forms lost their confirmation entirely")
+	}
+	// The listener that makes data-confirm work is served.
+	if rec := env.do(http.MethodGet, "/static/app.js", nil, nil); rec.Code != http.StatusOK {
+		t.Errorf("/static/app.js = %d, want 200: without it nothing asks before deleting", rec.Code)
+	}
+	// And the shell loads it.
+	if !strings.Contains(body, `/static/app.js`) {
+		t.Error("the layout does not load the confirmation script")
+	}
+}
+
+// TestConfirmationStillWorksThroughTheDelegatedListener is the behavioural half of
+// the inline-handler bug: the attribute the form carries is one a listener actually
+// reads. A template that renamed it to data-confirm-me, or dropped it while removing
+// onsubmit, would pass the test above and silently stop asking.
+func TestConfirmationStillWorksThroughTheDelegatedListener(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	body := env.do(http.MethodGet, "/customers/"+id64(cust), nil, cookies).Body.String()
+	if !strings.Contains(body, `action="/customers/1/delete"`) {
+		t.Fatal("the delete form is not on the page, so this test proves nothing")
+	}
+	// The form that deletes must carry a message, and the script that reads it must
+	// be served. Both halves are asserted, because either alone is a dead control.
+	if !strings.Contains(body, `data-confirm="Delete this customer permanently`) {
+		t.Error("the delete form carries no confirmation message")
+	}
+	js := env.do(http.MethodGet, "/static/app.js", nil, nil).Body.String()
+	if !strings.Contains(js, "getAttribute('data-confirm')") {
+		t.Error("/static/app.js does not read data-confirm, so nothing asks before deleting")
 	}
 }

@@ -221,10 +221,15 @@ func inTx(ctx context.Context, db *sql.DB, fn func(execer) error) error {
 }
 
 // execer is the statement half shared by *sql.DB and *sql.Conn, so the same
-// query helpers run inside and outside the migration transaction.
+// query helpers run inside and outside a transaction.
+//
+// QueryContext is part of it because the issue path reads an invoice's lines
+// through the same seam it will number: a transaction that can write but not
+// read cannot decide anything before it writes.
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 // schemaVersion reads PRAGMA user_version. An unset version is 0, which is what

@@ -106,6 +106,19 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 				SiteKey string
 				Secret  string
 			}{SiteKey: cfg.Turnstile.SiteKey},
+			GSTRegistered:   cfg.GSTRegistered,
+			InvoiceTemplate: cfg.InvoiceTemplate,
+			Business: web.BusinessIdentity{
+				Name:        cfg.Business.Name,
+				ABN:         cfg.Business.ABN,
+				Address:     cfg.Business.Address,
+				Email:       cfg.Business.Email,
+				Phone:       cfg.Business.Phone,
+				BSB:         cfg.Bank.BSB,
+				AccountNo:   cfg.Bank.AccountNo,
+				AccountName: cfg.Bank.AccountName,
+				PayID:       cfg.Bank.PayID,
+			},
 		},
 		Logger:          logger,
 		Checker:         st,
@@ -114,6 +127,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		SessionIdle:     cfg.SessionTTL,
 		SessionAbsolute: 2 * cfg.SessionTTL,
 		Turnstile:       turnstile,
+		Sequencer:       store.NewSequencer(st.DB()),
 	})
 	if err != nil {
 		return err

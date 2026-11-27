@@ -59,6 +59,9 @@ func NewRenderer() (*Renderer, error) {
 		// one. It errors on an odd argument count so a typo fails loudly at render
 		// rather than producing a partial with a missing field.
 		"dict": templateDict,
+		// add1 is the 1-based row number a line error names ("line_1_quantity"),
+		// from the 0-based index the editor keeps.
+		"add1": func(i int) int { return i + 1 },
 	}
 
 	pages := make(map[string]*template.Template, len(names))
