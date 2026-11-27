@@ -13,27 +13,16 @@ import (
 // distinct sentinel so the exit code is 1 (a runtime refusal), never 0.
 var errNotImplemented = errors.New("not implemented")
 
-// The three subcommands below exist as dispatch targets in M0 so the command
-// surface is complete and the Dockerfile, Makefile and runbooks can name them.
-// Each refuses with a clear message instead of pretending to work: a `migrate`
-// that silently does nothing is how an operator ends up serving a database that
-// was never migrated.
+// The subcommands below exist as dispatch targets before their milestone so the
+// command surface is complete and the Dockerfile, Makefile and runbooks can name
+// them. Each refuses with a clear message instead of pretending to work: a
+// command that silently does nothing is how an operator ends up trusting a
+// feature that was never built.
 //
-//   migrate          -> M1 (internal/store migrations)
 //   bootstrap-admin  -> M2 (auth, Argon2id)
 //   worker           -> M4 (scheduler: recurring invoices, email queue)
-
-// cmdMigrate applies migrations and exits. Not implemented before M1.
-func cmdMigrate(_ context.Context, args []string, _ io.Writer, stderr io.Writer) error {
-	fs := newFlagSet("migrate", stderr)
-	if err := parseFlags(fs, args); err != nil {
-		return err
-	}
-	if _, err := config.Load(); err != nil {
-		return err
-	}
-	return fmt.Errorf("migrate: %w (no schema exists before M1)", errNotImplemented)
-}
+//
+// `migrate` was here until M1 and now lives in migrate.go.
 
 // cmdBootstrapAdmin creates the single account. Not implemented before M2.
 func cmdBootstrapAdmin(_ context.Context, args []string, _ io.Writer, stderr io.Writer) error {

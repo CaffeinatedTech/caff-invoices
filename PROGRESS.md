@@ -678,3 +678,49 @@ Mutation audit (`/tmp/mut3`, reverted, repo untouched):
 That last row is the useful kind of survivor: it looked like a test gap and turned out to be
 a property of the divisor. Recorded because a future reader will wonder why there is no
 "GST exact half" test — the answer is that no such input exists.
+
+### M1-S2 — migrations and schema v1: closure evidence (orchestrator)
+
+`go build ./...`, `go vet ./...`, `gofmt -l .` clean; `go test -race ./...` ok.
+`internal/store` now has **45** tests, including 13 that assert the schema's own
+constraints rather than the Go code around them.
+
+Observed end to end, by me, in one shell with one key:
+
+```
+$ caff-invoices migrate
+schema v0 -> v1: applied 1 migration(s), invoice counter at 1000
+$ caff-invoices migrate
+schema v1: up to date, nothing applied (invoice counter at 1000)
+$ caff-invoices healthcheck      → ok                              exit 0
+$ curl /healthz                  → {"status":"ok"}                 [200]
+$ CAFF_DB_KEY=<wrong> caff-invoices serve
+caff-invoices serve: open database: sqlite3: file is not a database  exit 1
+$ CAFF_DB_KEY=<wrong> caff-invoices healthcheck
+unhealthy: sqlite3: file is not a database                          exit 1
+$ stat -c%s app.db               → 237568 before and after the wrong-key attempts
+```
+
+That last line is the S2 claim made concrete: a wrong key is refused and the file is not
+touched. It is a startup error for `serve`, not a 503 loop — a service that boots with the
+wrong key and then fails every request is worse than one that will not boot.
+
+Also verified: the migrated database contains **no** readable schema text on disk
+(`invoice_sequences`, `CREATE TABLE`, `recurring_template_id` all absent from the bytes),
+and the 20 tables are STRICT, so SQLite itself refuses a float in an INTEGER money column
+rather than relying on a source-level grep.
+
+Mutation audit (`/tmp/mutm`, reverted):
+
+| Mutation | Caught? |
+|---|---|
+| Seed the invoice counter **outside** the migration transaction | **Yes** — 5 tests, including the concurrent-migrate test |
+| Allow re-seeding, so a changed `CAFF_INVOICE_START` moves the counter | **Yes** — the whole migrate suite |
+| Remove **both** `user_version` downgrade guards | **Yes** — `TestNewerDatabaseVersionIsRefused` |
+| Remove only the pre-lock guard | **No, and that is correct** — there is a second guard inside the write transaction, which is the one that actually protects the race. Removing both fails. Defence in depth that is genuinely deep, not decorative. |
+
+The schema deviated from PLAN's literal text twice, both times for a reason the plan
+itself forced, and both are now recorded in PLAN and `requirements.md`: F11.4's uniqueness
+lives on the generated invoice (a template has no period), and template line items needed
+their own table. Quantity is `quantity_milli` on both line tables, so the fractional-hours
+requirement cannot introduce a float into a money multiplication.

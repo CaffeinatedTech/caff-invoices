@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -125,11 +129,12 @@ func TestRunServeFailsWithoutDBKey(t *testing.T) {
 	}
 }
 
-// TestUnimplementedSubcommandsFailLoudly covers the M0 dispatch targets that
-// belong to later milestones. They must exit non-zero and name what is missing:
-// a silent success is how an operator serves an unmigrated database.
+// TestUnimplementedSubcommandsFailLoudly covers the dispatch targets that
+// belong to later milestones (`migrate` left this list in M1). They must exit
+// non-zero and name what is missing: a silent success is how an operator trusts
+// a feature that was never built.
 func TestUnimplementedSubcommandsFailLoudly(t *testing.T) {
-	for _, name := range []string{"migrate", "bootstrap-admin", "worker"} {
+	for _, name := range []string{"bootstrap-admin", "worker"} {
 		t.Run(name, func(t *testing.T) {
 			requiredEnv(t)
 
@@ -137,7 +142,7 @@ func TestUnimplementedSubcommandsFailLoudly(t *testing.T) {
 			code := run([]string{name}, &stdout, &stderr)
 
 			if code == 0 {
-				t.Fatalf("exit = 0, want non-zero for %s at M0", name)
+				t.Fatalf("exit = 0, want non-zero for %s", name)
 			}
 			if !strings.Contains(stderr.String(), "not implemented") {
 				t.Errorf("stderr = %q, want it to say not implemented", stderr.String())
@@ -242,5 +247,77 @@ func TestRunServeFailsWithAWrongKey(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "open database") {
 		t.Errorf("stderr = %q, want it to name the startup failure", stderr.String())
+	}
+}
+
+// TestRunMigrateCreatesAndIsThenANoOp is the subcommand's contract: first run
+// creates the encrypted database and reaches schema v1, and the second run
+// applies nothing. It also runs the two commands that must *not* migrate: the
+// database must be exactly as the first migrate left it.
+func TestRunMigrateCreatesAndIsThenANoOp(t *testing.T) {
+	dir := t.TempDir()
+	requiredEnv(t)
+	t.Setenv("CAFF_DATA_DIR", dir)
+	t.Setenv("CAFF_INVOICE_START", "1000")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"migrate"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("first migrate exit = %d, want 0 (stderr %q)", code, stderr.String())
+	}
+	first := strings.TrimSpace(stdout.String())
+	if !strings.Contains(first, "v0 -> v1") || !strings.Contains(first, "1000") {
+		t.Errorf("first migrate stdout = %q, want the version transition and the seed", first)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"migrate"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("second migrate exit = %d, want 0 (stderr %q)", code, stderr.String())
+	}
+	second := strings.TrimSpace(stdout.String())
+	if !strings.Contains(second, "up to date") {
+		t.Errorf("second migrate stdout = %q, want a no-op", second)
+	}
+	if first == second {
+		t.Errorf("both runs printed %q, want the second to report nothing applied", first)
+	}
+
+	// serve and healthcheck must not migrate: point them at an empty data dir
+	// and confirm each fails rather than creating a schema.
+	empty := t.TempDir()
+	t.Setenv("CAFF_DATA_DIR", empty)
+	for _, name := range []string{"healthcheck", "serve"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{name}, &stdout, &stderr); code == 0 {
+			t.Errorf("%s exit = 0 against an unmigrated data dir, want a failure", name)
+		}
+		if _, err := os.Stat(filepath.Join(empty, "app.db")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s created a database file; only migrate may create one", name)
+		}
+	}
+}
+
+// TestRunMigrateFailsWithTheWrongKey pins that the create path is not a way
+// round S2: migrating an existing database with the wrong key must fail, not
+// replace it.
+func TestRunMigrateFailsWithTheWrongKey(t *testing.T) {
+	dir := t.TempDir()
+	requiredEnv(t)
+	t.Setenv("CAFF_DATA_DIR", dir)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"migrate"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("migrate exit = %d, want 0 (stderr %q)", code, stderr.String())
+	}
+
+	t.Setenv("CAFF_DB_KEY", strings.Repeat("cd", 32))
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"migrate"}, &stdout, &stderr); code == 0 {
+		t.Fatal("migrate exit = 0 with the wrong key, want a failure")
+	}
+	if strings.Contains(stderr.String(), strings.Repeat("cd", 32)) {
+		t.Errorf("stderr = %q, want the key redacted", stderr.String())
 	}
 }
