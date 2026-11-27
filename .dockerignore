@@ -1,0 +1,47 @@
+# Build context exclusions.
+#
+# The most important line here is `prototype/`: those fixtures contain a real
+# bank statement (name, address, BSB, account number). A statement baked into an
+# image layer is unremovable from the registry, so it never enters the context
+# at all. Same reasoning for databases, backups and local env files.
+
+# Version control — never in an image, and .git can be large.
+.git
+.gitignore
+.github
+
+# Real bank statements and receipts (personal data). Excluded whole.
+prototype/
+
+# State: the database, its WAL sidecars, the data directory and backups.
+data/
+*.db
+*.db-wal
+*.db-shm
+backups/
+
+# Local configuration and secrets.
+.env
+.env.*
+*.pem
+*.key
+secrets/
+
+# Build output and local artefacts.
+/caff-invoices
+/bin/
+*.test
+*.out
+
+# Docs, reviews, research and the ADRs are not needed to compile or run.
+docs/
+*.md
+
+# Editor and OS noise.
+.DS_Store
+.idea/
+.vscode/
+*.swp
+__pycache__/
+*.pyc
+.venv/

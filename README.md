@@ -1,10 +1,23 @@
 # caff-invoices
 
-Single-user invoicing, expense tracking and bank income/expense matching for an
-Australian business. Go + HTMX + Tailwind + SQLite, one binary, one container, encrypted at rest.
+Single-user invoicing, expense tracking and bank income/expense matching for one
+Australian business. Go + HTMX + Tailwind + SQLite, one binary, one container, encrypted
+at rest.
 
-**Status: planning.** No application code exists yet. `prototype/` contains a working
-bank-statement parser extracted from the research phase.
+**Status: M0 — scaffold only.** The process starts, validates its configuration, serves
+`/healthz` and refuses to start without its database key. There is no database, no
+authentication and no invoice feature yet; those arrive in M1–M2. `prototype/` contains
+a working bank-statement parser from the research phase.
+
+## Losing `CAFF_DB_KEY` is permanent, total data loss
+
+The database file and every backup are assumed leakable, so the whole database is
+encrypted at rest and the key exists **only** in the environment. There is no recovery
+path, no reset, and no support channel that can decrypt it. If the key is lost,
+mangled, or rotated without a re-key, the data is gone. Back the key up somewhere that
+is not the same disk as the backups.
+
+The same applies to a restore: a backup restored without its matching key is worthless.
 
 ## Read this first
 
@@ -16,17 +29,15 @@ bank-statement parser extracted from the research phase.
 | [`PROGRESS.md`](PROGRESS.md) | What has actually happened, session by session. |
 | [`docs/decisions/`](docs/decisions/) | ADRs, including the ones that are deliberately still open. |
 | [`docs/research/`](docs/research/) | Evidence: bank statement parsing, email deliverability. |
-| [`docs/runbooks/`](docs/runbooks/) | Backup/restore and email verification procedures. |
+| [`docs/runbooks/`](docs/runbooks/) | Backup/restore, email verification, deployment procedures. |
 | [`docs/reviews/`](docs/reviews/) | Adversarial review protocol and reports. |
-| [`docs/runbooks/deployment.md`](docs/runbooks/deployment.md) | Owner-executed deploy steps, and the `PENDING OWNER` checklist |
-| [`docs/kickoff-prompt.md`](docs/kickoff-prompt.md) | The prompt that starts autonomous building |
 
-## What it does
+## What it will do
 
 - Customers, vendors, invoices, payments, expenses.
 - PDF tax invoices, emailed as an attachment (no links, no tracking).
-- Recurring invoices on a monthly/yearly schedule, numbered `R2026-0042` from the next
-  available sequence.
+- Recurring invoices on a monthly/yearly schedule, numbered `RINV-2026-0042` from the
+  next available sequence.
 - Bank statements uploaded as PDF/CSV, parsed with **proof of completeness**, then used
   to match the few business transactions out of a mostly personal account. The statement
   file is deleted after import; only the parsed rows are kept.
@@ -37,32 +48,134 @@ bank-statement parser extracted from the research phase.
 Multi-user, multi-currency, bank APIs, payment gateways, quotes, BAS lodgement,
 inventory, time tracking. See `docs/requirements.md` §3.
 
-## Security posture, stated plainly
+## Subcommands
 
-The database file and every backup are assumed leakable; the encryption key lives only
-in the environment. **Losing `CAFF_DB_KEY` is permanent, total data loss** — there is no
-recovery path, by design.
+```
+caff-invoices serve            # HTTP server
+caff-invoices worker           # scheduler: recurring invoices, email queue
+caff-invoices migrate          # apply migrations, then exit
+caff-invoices bootstrap-admin  # create the single account (password from stdin/env)
+caff-invoices healthcheck      # decrypting DB read; exit 0 healthy, 1 unhealthy
+caff-invoices version          # print the build version
+```
+
+At M0 only `serve`, `version` and `healthcheck` do real work. `migrate`,
+`bootstrap-admin` and `worker` exit non-zero with a message naming the milestone that
+implements them — a `migrate` that silently does nothing is how an operator ends up
+serving an empty database.
+
+## Configuration
+
+Environment variables only. There is no config file, and validation happens at startup:
+a missing or malformed variable is a startup error naming that variable. Required
+variables have no defaults, because a default key or a default business name is a
+silent misconfiguration.
+
+| Variable | Required | Notes |
+|---|---|---|
+| `CAFF_DATA_DIR` | yes | `/data` in the container; DB and blobs live here, mode `0700` |
+| `CAFF_DB_KEY` | yes | 32-byte key, 64 hex or 44 base64 characters. **Losing it is permanent total loss.** |
+| `CAFF_LISTEN_ADDR` | no | default `:8080`; must be `host:port` with a numeric port |
+| `CAFF_BASE_URL` | yes | e.g. `https://invoices.example.com`; drives HSTS, cookie `Secure`, CSRF origin, TOTP RP |
+| `CAFF_TRUST_PROXY` | no | `true` behind Coolify's proxy; gates `X-Forwarded-*`. Default `false` (S8) |
+| `CAFF_SESSION_TTL` | no | Go duration, default `720h` (30 days) absolute |
+| `CAFF_SMTP_HOST` / `_PORT` / `_USER` / `_PASS` | all four together | Stalwart. Host unset = mail not configured |
+| `CAFF_SMTP_FROM` | with SMTP | `Acme Welding <invoices@example.com>`; stored as the bare address |
+| `CAFF_SMTP_ENVELOPE_FROM` | no | bounce address; must be on the authenticated domain |
+| `CAFF_BOUNCE_IMAP_HOST` / `_PORT` / `_USER` / `_PASS` | all four together | mailbox polled for DSNs (F10.8) |
+| `CAFF_BOUNCE_IMAP_MAILBOX` | no | default `INBOX` |
+| `CAFF_BUSINESS_NAME` | yes | rendered on invoices |
+| `CAFF_BUSINESS_ABN` | yes | 11 digits, spaces and dashes accepted; stored as digits |
+| `CAFF_BUSINESS_ADDRESS` | yes | rendered on invoices |
+| `CAFF_BUSINESS_EMAIL` | yes | rendered on invoices; must parse as an address |
+| `CAFF_BUSINESS_PHONE` | yes | rendered on invoices |
+| `CAFF_BSB` | yes | 6 digits; `000-000` and `000000` both accepted, stored as `000-000` |
+| `CAFF_ACCOUNT_NO` | yes | 5–10 digits |
+| `CAFF_ACCOUNT_NAME` | yes | printed with the payment details |
+| `CAFF_PAYID` | no | alternative payment method, printed alongside the bank details |
+| `CAFF_INVOICE_TEMPLATE` | no | default `INV-{year}-{seq}`; only those two placeholders; `{year}` is the calendar year (ADR-007) |
+| `CAFF_INVOICE_START` | no | seed for the continuous sequence, default `1`, must be `>= 1`. **Must exceed the highest number issued by the previous system.** Seeded once; ignored after that. |
+| `CAFF_GST_REGISTERED` | no | default `false`. False prints `$0.00` GST, "GST not collected" and the heading "Invoice" (F5a) |
+| `CAFF_TURNSTILE_SITE_KEY` / `CAFF_TURNSTILE_SECRET` | both or neither | bot mitigation on the login form; off when unset |
+| `CAFF_DISABLE_2FA` | no | break-glass; logs a loud warning on every start |
+| `CAFF_BACKUP_*` | no | consumed by the backup script, not the app |
+
+Optional integrations are all-or-nothing: half-configured SMTP is a startup error, not
+a surprise when an invoice fails to send.
+
+Secrets are never logged, never echoed in an error, and never rendered. `CAFF_DB_KEY`
+in a log line, a stack trace or a commit is a defect.
 
 ## Development
 
-Requires Go, and the Tailwind standalone CLI for CSS. Bank statement fixtures are not
-committed (they contain personal data).
+Requires Go 1.27 (or a toolchain that honours the `go` directive in `go.mod`) and,
+only to rebuild CSS, the Tailwind standalone CLI.
 
 ```
-go build ./...
-go test ./...        # offline, no network
-go vet ./... && gofmt -l .
+make build     # single binary, CGO disabled
+make test      # offline; no SMTP, no network
+make vet
+make fmt       # gofmt -w .
+make check     # fmt-check + vet + test
+make css       # rebuild web/static/app.css from web/input.css
+make run       # go run ./cmd/caff-invoices serve
 ```
 
-Configuration is environment-only; the full table is in `AGENTS.md`.
+`go test ./...` runs offline by design: the SMTP transport is faked, the clock is
+injected, and bank-statement fixtures are synthetic. A test that needs the network is a
+bug in the test.
+
+Cross-build proof (ADR-002 — the whole stack must be CGO-free):
+
+```
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/caff-amd64 ./cmd/caff-invoices
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/caff-arm64 ./cmd/caff-invoices
+file /tmp/caff-amd64 /tmp/caff-arm64     # both "statically linked"
+```
+
+### Running locally
+
+```
+export CAFF_DATA_DIR=$(mktemp -d)
+export CAFF_DB_KEY=$(openssl rand -hex 32)
+export CAFF_BASE_URL=http://localhost:8080
+export CAFF_BUSINESS_NAME='Acme Welding'
+export CAFF_BUSINESS_ABN='12 345 678 901'
+export CAFF_BUSINESS_ADDRESS='1 Example St, Exampletown NSW 2000'
+export CAFF_BUSINESS_EMAIL='invoices@example.com'
+export CAFF_BUSINESS_PHONE='0400 000 000'
+export CAFF_BSB='000-000'
+export CAFF_ACCOUNT_NO='000000'
+export CAFF_ACCOUNT_NAME='Acme Welding'
+
+go run ./cmd/caff-invoices serve
+curl -i localhost:8080/healthz
+```
+
+Nothing above is a real credential; the values are synthetic.
+
+## Container
+
+```
+docker build -t caff-invoices:dev .
+docker run --rm -p 8080:8080 \
+  -v caff-data:/data \
+  -e CAFF_DB_KEY=... \
+  caff-invoices:dev
+```
+
+The runtime image is distroless/static: no shell, no package manager, non-root uid
+65532, state on `/data`. `HEALTHCHECK` calls `caff-invoices healthcheck`, which is a
+decrypting database read (F12.3), not a port probe.
+
+**This image has never been built in this repository's build environment** — no Docker
+daemon was available. It is reviewed by inspection against checklist D in
+[`docs/runbooks/deployment.md`](docs/runbooks/deployment.md) and matters of fact about it
+are recorded as unverified until the owner builds it.
 
 ## Prototype
 
 `prototype/` is research output, not shipped code — a Python statement parser proving
 the approach against a real Westpac eStatement, with 15 passing tests. `PLAN.md` M9
-ports the design into `internal/banking`.
-
-```
-python3 prototype/test_westpac_parser.py
-python3 prototype/westpac_parser.py prototype/fixtures/westpac_au_real_sample.pdf
-```
+ports the design into `internal/banking`. Its fixtures contain personal data and are
+gitignored; never add one to git.

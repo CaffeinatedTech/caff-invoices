@@ -1,0 +1,552 @@
+// Package config loads and validates the process configuration.
+//
+// Configuration is environment variables only — there is no config file
+// (F12.1). Every problem is reported by naming the offending variable, and a
+// bad value fails startup rather than surfacing later on a request.
+package config
+
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/mail"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Environment variable names. This is the whole configuration surface; keep it
+// in step with AGENTS.md and README.md.
+const (
+	envDataDir    = "CAFF_DATA_DIR"
+	envDBKey      = "CAFF_DB_KEY"
+	envListenAddr = "CAFF_LISTEN_ADDR"
+	envBaseURL    = "CAFF_BASE_URL"
+	envTrustProxy = "CAFF_TRUST_PROXY"
+	envSessionTTL = "CAFF_SESSION_TTL"
+
+	envSMTPHost         = "CAFF_SMTP_HOST"
+	envSMTPPort         = "CAFF_SMTP_PORT"
+	envSMTPUser         = "CAFF_SMTP_USER"
+	envSMTPPass         = "CAFF_SMTP_PASS"
+	envSMTPFrom         = "CAFF_SMTP_FROM"
+	envSMTPEnvelopeFrom = "CAFF_SMTP_ENVELOPE_FROM"
+
+	envBounceIMAPHost    = "CAFF_BOUNCE_IMAP_HOST"
+	envBounceIMAPPort    = "CAFF_BOUNCE_IMAP_PORT"
+	envBounceIMAPUser    = "CAFF_BOUNCE_IMAP_USER"
+	envBounceIMAPPass    = "CAFF_BOUNCE_IMAP_PASS"
+	envBounceIMAPMailbox = "CAFF_BOUNCE_IMAP_MAILBOX"
+
+	envBusinessName    = "CAFF_BUSINESS_NAME"
+	envBusinessABN     = "CAFF_BUSINESS_ABN"
+	envBusinessAddress = "CAFF_BUSINESS_ADDRESS"
+	envBusinessEmail   = "CAFF_BUSINESS_EMAIL"
+	envBusinessPhone   = "CAFF_BUSINESS_PHONE"
+
+	envBSB         = "CAFF_BSB"
+	envAccountNo   = "CAFF_ACCOUNT_NO"
+	envAccountName = "CAFF_ACCOUNT_NAME"
+	envPayID       = "CAFF_PAYID"
+
+	envInvoiceTemplate = "CAFF_INVOICE_TEMPLATE"
+	envInvoiceStart    = "CAFF_INVOICE_START"
+	envGSTRegistered   = "CAFF_GST_REGISTERED"
+
+	envTurnstileSiteKey = "CAFF_TURNSTILE_SITE_KEY"
+	envTurnstileSecret  = "CAFF_TURNSTILE_SECRET"
+
+	envDisable2FA = "CAFF_DISABLE_2FA"
+)
+
+// Defaults for optional configuration.
+const (
+	defaultListenAddr      = ":8080"
+	defaultSessionTTL      = 720 * time.Hour
+	defaultBounceMailbox   = "INBOX"
+	defaultInvoiceTemplate = "INV-{year}-{seq}"
+	defaultInvoiceStart    = 1
+)
+
+// Config is the validated process configuration.
+type Config struct {
+	DataDir    string
+	DBKey      Secret
+	ListenAddr string
+
+	BaseURL    string
+	TrustProxy bool
+	SessionTTL time.Duration
+
+	SMTP   SMTP
+	Bounce BounceIMAP
+
+	Business Business
+	Bank     Bank
+
+	InvoiceTemplate string
+	InvoiceStart    int64
+	GSTRegistered   bool
+
+	Turnstile Turnstile
+
+	Disable2FA bool
+}
+
+// SMTP is the outbound mail configuration. An empty Host means mail is not
+// configured; otherwise all of Host, Port, User, Pass and From are required.
+type SMTP struct {
+	Host string
+	Port int
+	User string
+	Pass Secret
+	// From is the full RFC 5322 mailbox, display name included, because F10.4
+	// requires the business display name on every message. It is kept as the
+	// operator wrote it in CAFF_SMTP_FROM rather than reduced to a bare
+	// address; config.Business.Name is *not* a substitute, since the mail From
+	// and the invoice header are allowed to differ.
+	From string
+	// EnvelopeFrom is the bare bounce address for MAIL FROM, or empty to let
+	// the transport use From's address. A display name in MAIL FROM is invalid
+	// SMTP, so this one is deliberately reduced.
+	EnvelopeFrom string
+}
+
+// BounceIMAP is the mailbox polled for delivery-status notifications. Empty
+// Host means bounce polling is off.
+type BounceIMAP struct {
+	Host    string
+	Port    int
+	User    string
+	Pass    Secret
+	Mailbox string
+}
+
+// Business is the identity printed on invoices.
+type Business struct {
+	Name    string
+	ABN     string
+	Address string
+	Email   string
+	Phone   string
+}
+
+// Bank holds the payment details printed on invoices and in email bodies.
+type Bank struct {
+	BSB         string
+	AccountNo   string
+	AccountName string
+	PayID       string
+}
+
+// Turnstile is the optional bot mitigation on the login form. Both fields are
+// required or neither, because a site key without a secret cannot verify.
+type Turnstile struct {
+	SiteKey string
+	Secret  Secret
+}
+
+// Secret is a configuration value that must never appear in a log line, an
+// error, or a rendered page. String and LogValue both render a fixed marker so
+// an accidental fmt verb or slog call cannot leak it.
+type Secret string
+
+// String implements fmt.Stringer.
+func (Secret) String() string { return "[redacted]" }
+
+// GoString implements fmt.GoStringer, covering %#v.
+func (Secret) GoString() string { return "config.Secret([redacted])" }
+
+// LogValue implements slog.LogValuer.
+func (Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// Load reads and validates the process environment.
+func Load() (Config, error) { return LoadFrom(os.LookupEnv) }
+
+// LoadFrom validates configuration from lookup instead of the process
+// environment, so tests never mutate global state. All problems found are
+// reported together, each naming its variable.
+func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
+	l := &loader{lookup: lookup}
+
+	cfg := Config{
+		DataDir:         l.required(envDataDir),
+		DBKey:           l.dbKey(),
+		ListenAddr:      l.listenAddr(),
+		BaseURL:         l.baseURL(),
+		TrustProxy:      l.boolean(envTrustProxy, false),
+		SessionTTL:      l.duration(envSessionTTL, defaultSessionTTL),
+		SMTP:            l.smtp(),
+		Bounce:          l.bounceIMAP(),
+		Business:        l.business(),
+		Bank:            l.bank(),
+		InvoiceTemplate: l.invoiceTemplate(),
+		InvoiceStart:    l.invoiceStart(),
+		GSTRegistered:   l.boolean(envGSTRegistered, false),
+		Turnstile:       l.turnstile(),
+		Disable2FA:      l.boolean(envDisable2FA, false),
+	}
+
+	if err := errors.Join(l.errs...); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// loader accumulates validation errors so one bad environment reports every
+// problem at once instead of one per deploy attempt.
+type loader struct {
+	lookup func(string) (string, bool)
+	errs   []error
+}
+
+func (l *loader) failf(name, format string, args ...any) {
+	l.errs = append(l.errs, fmt.Errorf("%s: %s", name, fmt.Sprintf(format, args...)))
+}
+
+// get returns a trimmed set value. An empty value counts as unset so a blank
+// variable fails required-variable validation rather than being treated as a
+// real value.
+func (l *loader) get(name string) (string, bool) {
+	v, ok := l.lookup(name)
+	if !ok {
+		return "", false
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", false
+	}
+	return v, true
+}
+
+func (l *loader) required(name string) string {
+	v, ok := l.get(name)
+	if !ok {
+		l.failf(name, "required but not set")
+		return ""
+	}
+	return v
+}
+
+func (l *loader) optional(name, def string) string {
+	if v, ok := l.get(name); ok {
+		return v
+	}
+	return def
+}
+
+func (l *loader) boolean(name string, def bool) bool {
+	v, ok := l.get(name)
+	if !ok {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		l.failf(name, "must be a boolean such as true or false, got %q", v)
+		return def
+	}
+	return b
+}
+
+func (l *loader) integer(name string) (int64, bool) {
+	v, ok := l.get(name)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		l.failf(name, "must be a whole number, got %q", v)
+		return 0, false
+	}
+	return n, true
+}
+
+func (l *loader) duration(name string, def time.Duration) time.Duration {
+	v, ok := l.get(name)
+	if !ok {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		l.failf(name, "must be a positive duration such as 720h, got %q", v)
+		return def
+	}
+	return d
+}
+
+func (l *loader) port(name string) int {
+	v, ok := l.get(name)
+	if !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 65535 {
+		l.failf(name, "must be a port between 1 and 65535, got %q", v)
+		return 0
+	}
+	return n
+}
+
+// dbKey validates the key without ever echoing it: an error message that
+// quoted the key would put it in a container log.
+func (l *loader) dbKey() Secret {
+	v, ok := l.get(envDBKey)
+	if !ok {
+		l.failf(envDBKey, "required but not set (a 32-byte key, hex or base64; losing it is permanent data loss)")
+		return ""
+	}
+	if _, err := decodeKey(v); err != nil {
+		l.failf(envDBKey, "%v", err)
+		return ""
+	}
+	return Secret(v)
+}
+
+func decodeKey(s string) ([]byte, error) {
+	if b, err := hex.DecodeString(s); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	return nil, errors.New("must be a 32-byte key: 64 hex characters or 44 base64 characters")
+}
+
+func (l *loader) listenAddr() string {
+	const name = envListenAddr
+	v := l.optional(name, defaultListenAddr)
+	_, port, err := net.SplitHostPort(v)
+	// A numeric port only: net.Listen would also accept a service name, which
+	// is a nasty surprise when the resolver differs between host and container.
+	if n, convErr := strconv.Atoi(port); err != nil || convErr != nil || n < 1 || n > 65535 {
+		l.failf(name, "must be host:port such as %q, got %q", defaultListenAddr, v)
+		return defaultListenAddr
+	}
+	return v
+}
+
+func (l *loader) baseURL() string {
+	const name = envBaseURL
+	v := l.required(name)
+	if v == "" {
+		return ""
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		l.failf(name, "must be an absolute http or https URL such as https://invoices.example.com, got %q", v)
+		return ""
+	}
+	return strings.TrimRight(v, "/")
+}
+
+func (l *loader) smtp() SMTP {
+	var s SMTP
+	s.Host, _ = l.get(envSMTPHost)
+	s.Port = l.port(envSMTPPort)
+	s.User, _ = l.get(envSMTPUser)
+	s.Pass = l.secret(envSMTPPass)
+	s.From = l.mailbox(envSMTPFrom)
+	s.EnvelopeFrom = l.address(envSMTPEnvelopeFrom)
+	if s.Host == "" {
+		return SMTP{}
+	}
+	if s.Port == 0 {
+		l.failf(envSMTPPort, "required when %s is set", envSMTPHost)
+	}
+	if s.User == "" {
+		l.failf(envSMTPUser, "required when %s is set", envSMTPHost)
+	}
+	if s.Pass == "" {
+		l.failf(envSMTPPass, "required when %s is set", envSMTPHost)
+	}
+	if s.From == "" {
+		l.failf(envSMTPFrom, "required when %s is set", envSMTPHost)
+	}
+	return s
+}
+
+func (l *loader) bounceIMAP() BounceIMAP {
+	var b BounceIMAP
+	b.Host, _ = l.get(envBounceIMAPHost)
+	b.Port = l.port(envBounceIMAPPort)
+	b.User, _ = l.get(envBounceIMAPUser)
+	b.Pass = l.secret(envBounceIMAPPass)
+	b.Mailbox = l.optional(envBounceIMAPMailbox, defaultBounceMailbox)
+	if b.Host == "" {
+		return BounceIMAP{}
+	}
+	if b.Port == 0 {
+		l.failf(envBounceIMAPPort, "required when %s is set", envBounceIMAPHost)
+	}
+	if b.User == "" {
+		l.failf(envBounceIMAPUser, "required when %s is set", envBounceIMAPHost)
+	}
+	if b.Pass == "" {
+		l.failf(envBounceIMAPPass, "required when %s is set", envBounceIMAPHost)
+	}
+	return b
+}
+
+// secret reads an optional secret. An unset value stays empty, which callers
+// treat as "not configured" rather than as a credential.
+func (l *loader) secret(name string) Secret {
+	v, _ := l.get(name)
+	return Secret(v)
+}
+
+// address validates an optional RFC 5322 mailbox and returns the bare address,
+// for values that end up in SMTP envelopes where a display name is invalid.
+func (l *loader) address(name string) string {
+	v, ok := l.get(name)
+	if !ok {
+		return ""
+	}
+	addr, err := mail.ParseAddress(v)
+	if err != nil {
+		l.failf(name, "must be an email address such as Acme Welding <invoices@example.com>, got %q", v)
+		return ""
+	}
+	return addr.Address
+}
+
+// mailbox validates an optional RFC 5322 mailbox but returns it as written,
+// display name included, for values rendered as a message header (F10.4: the
+// business display name must survive to the From header).
+//
+// Validation uses ParseAddress, which rejects a list and, importantly, rejects
+// CR/LF in either the display name or the address — the header-injection shape.
+// The explicit CR/LF/NUL check behind it is belt-and-braces: a header value is
+// exactly the wrong place to trust one parser's tolerance. The value is not
+// re-serialised through addr.String(), because that would silently change the
+// operator's formatting (Go quotes any phrase containing a space).
+func (l *loader) mailbox(name string) string {
+	v, ok := l.get(name)
+	if !ok {
+		return ""
+	}
+	if strings.ContainsAny(v, "\r\n\x00") {
+		l.failf(name, "must be a single email address with no control characters")
+		return ""
+	}
+	if _, err := mail.ParseAddress(v); err != nil {
+		l.failf(name, "must be an email address such as Acme Welding <invoices@example.com>, got %q", v)
+		return ""
+	}
+	return v
+}
+
+func (l *loader) business() Business {
+	b := Business{
+		Name:    l.required(envBusinessName),
+		ABN:     l.abn(envBusinessABN),
+		Address: l.required(envBusinessAddress),
+		Email:   l.address(envBusinessEmail),
+		Phone:   l.required(envBusinessPhone),
+	}
+	if b.Email == "" {
+		l.failf(envBusinessEmail, "required but not set")
+	}
+	return b
+}
+
+// abn accepts the printed form ("12 345 678 901") and stores the digits. The
+// ATO checksum is not verified here; that belongs with invoice rendering (M5).
+func (l *loader) abn(name string) string {
+	v := l.required(name)
+	if v == "" {
+		return ""
+	}
+	digits := strings.NewReplacer(" ", "", "-", "").Replace(v)
+	if len(digits) != 11 || strings.Trim(digits, "0123456789") != "" {
+		l.failf(name, "must be the 11-digit ABN, got %q", v)
+		return ""
+	}
+	return digits
+}
+
+func (l *loader) bank() Bank {
+	return Bank{
+		BSB:         l.bsb(),
+		AccountNo:   l.accountNo(),
+		AccountName: l.required(envAccountName),
+		PayID:       l.optional(envPayID, ""),
+	}
+}
+
+// bsb accepts "000-000" or "000000" and stores the printed form.
+func (l *loader) bsb() string {
+	v := l.required(envBSB)
+	if v == "" {
+		return ""
+	}
+	digits := strings.ReplaceAll(v, "-", "")
+	if len(digits) != 6 || strings.Trim(digits, "0123456789") != "" {
+		l.failf(envBSB, "must be a 6-digit BSB such as 000-000, got %q", v)
+		return ""
+	}
+	return digits[:3] + "-" + digits[3:]
+}
+
+func (l *loader) accountNo() string {
+	v := l.required(envAccountNo)
+	if v == "" {
+		return ""
+	}
+	// Australian account numbers are 5-10 digits and are not uniform in length
+	// across institutions.
+	if len(v) < 5 || len(v) > 10 || strings.Trim(v, "0123456789") != "" {
+		l.failf(envAccountNo, "must be 5 to 10 digits, got %q", v)
+		return ""
+	}
+	return v
+}
+
+func (l *loader) invoiceTemplate() string {
+	const name = envInvoiceTemplate
+	v := l.optional(name, defaultInvoiceTemplate)
+	if !strings.Contains(v, "{seq}") {
+		l.failf(name, "must contain the {seq} placeholder, got %q", v)
+		return defaultInvoiceTemplate
+	}
+	// An unknown placeholder would render literally into a legal invoice
+	// number, so only the two documented ones are allowed (ADR-007).
+	rest := strings.NewReplacer("{year}", "", "{seq}", "").Replace(v)
+	if strings.ContainsAny(rest, "{}") {
+		l.failf(name, "may only use the {year} and {seq} placeholders, got %q", v)
+		return defaultInvoiceTemplate
+	}
+	return v
+}
+
+func (l *loader) invoiceStart() int64 {
+	n, ok := l.integer(envInvoiceStart)
+	if !ok {
+		return defaultInvoiceStart
+	}
+	if n < 1 {
+		l.failf(envInvoiceStart, "must be 1 or greater, got %d", n)
+		return defaultInvoiceStart
+	}
+	return n
+}
+
+func (l *loader) turnstile() Turnstile {
+	siteKey, _ := l.get(envTurnstileSiteKey)
+	secret := l.secret(envTurnstileSecret)
+	switch {
+	case siteKey == "" && secret == "":
+		return Turnstile{}
+	case siteKey == "":
+		l.failf(envTurnstileSiteKey, "required when %s is set", envTurnstileSecret)
+		return Turnstile{}
+	case secret == "":
+		l.failf(envTurnstileSecret, "required when %s is set", envTurnstileSiteKey)
+		return Turnstile{}
+	}
+	return Turnstile{SiteKey: siteKey, Secret: secret}
+}

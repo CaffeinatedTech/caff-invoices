@@ -312,3 +312,145 @@ splitting them across agents would violate the one-writer rule for no gain.
 Acceptance evidence required at close: `make vet fmt test`, cross-builds for amd64/arm64
 with `CGO_ENABLED=0`, `healthcheck` exit codes both ways, `curl /healthz` output, a
 startup failure naming `CAFF_DB_KEY`, and a repo-secret grep.
+
+## 2026-11-27 — M0 (scaffold, config, health, cross-build)
+
+Milestone: 0. Status: **done except the Docker-dependent criteria, which are unverified
+here and must not be recorded as passed.**
+
+**What happened**
+
+- M0-S1: `go mod init github.com/CaffeinatedTech/caff-invoices`, toolchain pinned to the
+  real local version (`go 1.27.4` in `go.mod` — the plan allowed a `1.25`-style directive
+  if 1.27 broke something; nothing broke). **No Go dependencies at all**, so there is no
+  `go.sum`. `cmd/caff-invoices` dispatches the six subcommands through stdlib `flag`:
+  `serve`, `worker`, `migrate`, `bootstrap-admin`, `healthcheck`, `version`.
+  `internal/config` loads the whole AGENTS.md table with no config file, accumulates
+  every problem and reports them together, each naming its variable. Optional
+  integrations (SMTP, bounce IMAP, Turnstile) are all-or-nothing.
+- M0-S2: `internal/web` with the middleware chain in the order
+  security headers → request id → request logging → panic recovery → handler, so even a
+  panic carries the S7 headers. `GET /healthz` returns JSON with an explicit `status`
+  field and 503 while there is no database. `web/` is a small `//go:embed` package
+  (`webassets`) because `//go:embed` cannot reach a parent directory; `internal/web`
+  imports it. One layout + one page, HTMX 2.0.11 vendored with version, source URL and
+  SHA-256 in `web/static/README.md`, Tailwind v4 input CSS and a committed
+  `web/static/app.css`. `Makefile` with `build test vet fmt fmt-check css run check`.
+- M0-S3: `Dockerfile` (multi-stage, `CGO_ENABLED=0`, distroless/static nonroot, pinned
+  tag **and** digest, `HEALTHCHECK` calling the binary's own `healthcheck` subcommand,
+  `/data` volume, `EXPOSE 8080`), `.dockerignore`, and the `README.md` env table with the
+  "losing `CAFF_DB_KEY` is permanent total loss" warning stated plainly.
+- The health seam is `internal/health.Checker`, one method. M0 supplies
+  `health.NotConfigured`, which returns `ErrNoDatabase`, so both `/healthz` and the
+  `healthcheck` subcommand honestly report that no database exists. M1 passes the store
+  in and nothing in the web package changes.
+
+**Evidence**
+
+- `go build ./...` → exit 0. `go vet ./...` → exit 0. `gofmt -l .` → no output.
+- `GOPROXY=off go test ./...` → 4 packages ok, 96 tests passing, exit 0 (offline).
+  `go test -race ./...` clean.
+- `CGO_ENABLED=0 GOOS=linux GOARCH=amd64|arm64 go build` → both exit 0,
+  `file` says **statically linked** for both, `ldd` says `not a dynamic executable`.
+- `caff-invoices version` → `dev`, exit 0.
+- `caff-invoices healthcheck` with a complete valid environment →
+  `unhealthy: no database configured: the encrypted store arrives in M1`, **exit 1**.
+  The exit-0 half of PLAN's criterion needs M1; it is not claimed here.
+- `curl -i localhost:18123/healthz` →
+  `HTTP/1.1 503 Service Unavailable`, body
+  `{"status":"unhealthy","error":"no database configured: the encrypted store arrives in M1"}`,
+  with CSP, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer` and a server-generated `X-Request-Id` on the response.
+- `CAFF_DB_KEY` unset, `serve` → exit 1 with
+  `CAFF_DB_KEY: required but not set (a 32-byte key, hex or base64; losing it is permanent data loss)`.
+  A malformed key also names the variable and does **not** echo the value (test:
+  `TestLoadFromErrorNeverEchoesTheKey`).
+- SIGTERM during a live `serve` → `shutdown requested, draining` then `stopped cleanly`,
+  exit 0 (F12.7).
+- Secret grep over the tree excluding `prototype/`, `htmx.min.js` and `app.css`: no
+  64-hex key material except the two Tailwind release checksums in the `Dockerfile`
+  (public, in the upstream `sha256sums.txt`); no base64 32-byte blobs, no PEM
+  private-key header, no AWS access-key id, no committed `.env*`.
+
+**Deferred / open**
+
+- **Docker was never executed** — no daemon, and the task forbade invoking one. The
+  `Dockerfile` and `.dockerignore` are deliverables reviewed by inspection against
+  checklist D of `runbooks/deployment.md`. Specifically unverified: that the build
+  succeeds, that the image runs as uid 65532, that `HEALTHCHECK` behaves as written, and
+  that the distroless digest still resolves. Base image digests were resolved by querying
+  the registries directly (`golang:1.27.4-bookworm` → `sha256:ce59b414…`,
+  `distroless/static-debian12:nonroot` → `sha256:afa5c872…`), and the two Tailwind
+  checksums were verified against the published `sha256sums.txt` and by downloading the
+  binary and hashing it. **M13 must record these as "unverified in this environment".**
+- The container is expected to be **unhealthy at M0 by design**: `healthcheck` exits 1
+  until M1 provides the store. Coolify must not treat that as a failed deploy before M1.
+- `worker`, `migrate` and `bootstrap-admin` exist as dispatch targets and exit **1** with
+  a message naming the milestone that implements them (M4/M1/M2). They deliberately do
+  not pretend to succeed.
+- No `internal/money`, `internal/store`, `internal/auth` and no SQL: those are M1–M3.
+- Access logging of `/healthz` is WARN when unhealthy and DEBUG when healthy, so a 30s
+  Docker poll does not bury real requests. M1 may want to revisit if the unhealthy state
+  is expected to persist.
+
+**Ambiguities resolved**
+
+- `web/` needed its own package for `//go:embed`; named `webassets` so importing it from
+  `internal/web` does not read as self-import, while the directory stays `web/` as
+  AGENTS.md's shape requires.
+- `Config.Secret` type with redacting `String`, `GoString` and `LogValue`, so a `%v`, a
+  `%#v` or an accidental `slog` call cannot leak a password or the DB key. Errors name
+  variables, never values.
+- Exit codes: 2 for a bad invocation (unknown subcommand, unknown flag), 1 for a runtime
+  failure, 0 for success. PLAN only specified "non-zero", so this refines it.
+- `healthcheck` loads and validates config before checking the database, so a missing
+  `CAFF_DB_KEY` fails the healthcheck — which is the failure that matters most.
+
+**Next**
+
+- M1: `internal/store` behind `health.Checker`, so `healthcheck` and `/healthz` flip to
+  healthy; then the `migrate` subcommand stops being a stub.
+
+## 2026-11-27 — M1 (encryption, store, migrations, backup/restore) — SLICE PLAN
+
+Written before dispatch. M1 is serial: everything lives in or depends on
+`internal/store`, and the store is one package. Two builders in sequence, with an
+orchestrator verification gate between them, rather than two writers in one tree.
+
+- **M1-S1 — store core + the spike as a permanent test.** `internal/store`:
+  `Open(dir, key)`, `Close`, a per-connection initialiser that applies `PRAGMA hexkey`
+  **first**, then `foreign_keys=ON`, `journal_mode=WAL`, `busy_timeout`,
+  `temp_store=memory`; a decrypting ping at open so a wrong key fails at `Open` and not
+  at the first unrelated query; `internal/health.Checker` implemented by the store so
+  `/healthz` and `healthcheck` flip without touching `internal/web`.
+  The M1 spike does not get its own throwaway program — it becomes
+  `internal/store/encryption_test.go`, so every later change re-proves it:
+  wrong key fails closed, the on-disk `.db`/`-wal`/`-shm` contain no plaintext marker,
+  a `VACUUM INTO` backup reopens with the same key and the same rows, and a corrupted
+  page is reported as malformed rather than as empty.
+  **The two measured traps from pre-flight are acceptance criteria, not advice:**
+  a missing path opened in the create path leaves a 0-byte file, so `Open` must open an
+  existing database with `mode=rw` and never create one; and the `database/sql` driver
+  is lazy, so without an eager decrypting ping "fails closed" is a timing claim.
+- **M1-S2 — migrations + schema v1.** Embedded `NNNN_name.sql`, forward-only, applied
+  inside one transaction with `PRAGMA user_version` in lockstep, refusing to run when the
+  file is newer than the embedded set. Schema v1 carries the day-one invariants from
+  PLAN M1, using **`bank_matches`** (ADR-010) where PLAN's older text says
+  `reconciliations`. `invoice_sequences` is a single-row counter; the `CAFF_INVOICE_START`
+  seed is applied by Go inside the migration transaction and recorded in `settings`
+  (see the pre-flight note — static `.sql` cannot read the environment).
+- **M1-S3 — wiring.** `migrate` stops being a stub; `serve` opens the store before
+  listening; `healthcheck` exits 0 against a real database and non-zero against a wrong
+  key or a missing one.
+- **M1-S4 — backup and a real restore drill.** A `backup` subcommand doing `VACUUM INTO`
+  over the keyed connection, plus `scripts/backup.sh` (tar+gzip, upload, monitor ping,
+  **no prune** — ADR-009). Then the drill is *executed* against a scratch directory and
+  the observed output pasted into `docs/runbooks/backup-restore.md` and this file.
+- **M1-S5 — ADR-002** updated with the observed numbers from the real test, not from the
+  pre-flight scratch program.
+
+Acceptance evidence required at close: migrations apply from empty to v1 in one
+transaction and re-running is a no-op; a failing migration rolls back; wrong key is
+refused with no empty database created; no plaintext marker in the database or its WAL;
+`healthcheck` exit 0 with the right key and non-zero with the wrong one; the restore
+drill's commands and output, dated.

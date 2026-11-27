@@ -1,0 +1,80 @@
+// Package webassets embeds the HTML templates and static files served by
+// internal/web.
+//
+// It is a separate package because //go:embed cannot reference a parent
+// directory: the files must live under this package's own directory, which is
+// the repository shape named in AGENTS.md (web/templates, web/static). Its
+// package name differs from the directory so that importing it from
+// internal/web does not read as importing itself.
+package webassets
+
+import (
+	"embed"
+	"fmt"
+	"html/template"
+	"io"
+	"io/fs"
+	"path"
+	"strings"
+)
+
+//go:embed templates/layout.html templates/pages/*.html
+var templatesFS embed.FS
+
+//go:embed static
+var staticFS embed.FS
+
+// Renderer executes a page template inside the shared layout.
+//
+// Each page gets its own clone of the layout because every page defines the
+// same "content" block; parsing them all into one namespace would leave the
+// last file winning.
+type Renderer struct {
+	pages map[string]*template.Template
+}
+
+// NewRenderer parses the layout and every page template.
+func NewRenderer() (*Renderer, error) {
+	names, err := fs.Glob(templatesFS, "templates/pages/*.html")
+	if err != nil {
+		return nil, fmt.Errorf("glob page templates: %w", err)
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("no page templates found")
+	}
+
+	pages := make(map[string]*template.Template, len(names))
+	for _, name := range names {
+		tmpl, err := template.New(path.Base(name)).ParseFS(templatesFS, "templates/layout.html", name)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", name, err)
+		}
+		pages[path.Base(name)] = tmpl
+	}
+	return &Renderer{pages: pages}, nil
+}
+
+// Render writes page (e.g. "home.html") into w. It renders to a buffer first
+// so a template error mid-render cannot emit a half page with a 200 status.
+func (r *Renderer) Render(w io.Writer, page string, data any) error {
+	tmpl, ok := r.pages[page]
+	if !ok {
+		return fmt.Errorf("unknown page template %q", page)
+	}
+	var buf strings.Builder
+	if err := tmpl.ExecuteTemplate(&buf, "layout", data); err != nil {
+		return fmt.Errorf("render %s: %w", page, err)
+	}
+	_, err := io.WriteString(w, buf.String())
+	return err
+}
+
+// Static returns the embedded static assets rooted at static/, so a request
+// for /static/app.css maps to app.css.
+func Static() (fs.FS, error) {
+	sub, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		return nil, fmt.Errorf("sub static: %w", err)
+	}
+	return sub, nil
+}

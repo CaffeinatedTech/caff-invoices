@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+/* Tailwind scans these paths for class names. Paths are relative to this file. */
+@source "../templates/**/*.html";
+
+/* Print styles are here rather than in per-page <style> tags, because the CSP
+   forbids inline style and a future print/PDF path shares this sheet (ADR-003). */
+@media print {
+  body {
+    background: #fff;
+  }
+  header,
+  footer {
+    display: none;
+  }
+}
