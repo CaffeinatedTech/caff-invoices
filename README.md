@@ -1,7 +1,7 @@
 # caff-invoices
 
-Single-user invoicing, expense tracking and bank reconciliation for an Australian
-business. Go + HTMX + Tailwind + SQLite, one binary, one container, encrypted at rest.
+Single-user invoicing, expense tracking and bank income/expense matching for an
+Australian business. Go + HTMX + Tailwind + SQLite, one binary, one container, encrypted at rest.
 
 **Status: planning.** No application code exists yet. `prototype/` contains a working
 bank-statement parser extracted from the research phase.
@@ -25,8 +25,9 @@ bank-statement parser extracted from the research phase.
 - PDF tax invoices, emailed as an attachment (no links, no tracking).
 - Recurring invoices on a monthly/yearly schedule, numbered `R2026-0042` from the next
   available sequence.
-- Bank statements uploaded as PDF/CSV, parsed with **proof of completeness**, then
-  reconciled against recorded payments and expenses.
+- Bank statements uploaded as PDF/CSV, parsed with **proof of completeness**, then used
+  to match the few business transactions out of a mostly personal account. The statement
+  file is deleted after import; only the parsed rows are kept.
 - Profit & loss per Australian financial year (1 July – 30 June).
 
 ## What it deliberately does not do

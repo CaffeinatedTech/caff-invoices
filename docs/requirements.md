@@ -1,7 +1,7 @@
 # Requirements — caff-invoices
 
-Single-user invoicing, expense tracking and bank reconciliation for an Australian
-business. Status: **draft for approval**. This document is the spec; if code and this
+Single-user invoicing, expense tracking and bank income/expense matching for an
+Australian business. Status: **draft for approval**. This document is the spec; if code and this
 document disagree, one of them is a bug. Update this file when behaviour changes.
 
 ---
@@ -9,14 +9,16 @@ document disagree, one of them is a bug. Update this file when behaviour changes
 ## 1. Purpose and problem
 
 Running a small Australian business on invoices issued by hand, with payments recorded
-manually and reconciled against bank statements by eye. The goal is not to build a
+manually and matched against bank statements by eye. The goal is not to build a
 general accounting package — it is to remove the copy-paste, guarantee the invoice
-numbering is never wrong or duplicated, and make the monthly reconcile a ten-minute job
-instead of an evening.
+numbering is never wrong or duplicated, and make finding the few business transactions
+in a personal bank account a two-minute job instead of an evening.
 
-The system is the **system of record for invoices and payments**. It is *not* the
-system of record for the bank: statements arrive as PDFs and are treated as external,
-authoritative evidence that is compared against what the business believes.
+The system is the **system of record for invoices, payments and expenses**. It is *not*
+the system of record for the bank: statements arrive as PDFs/CSVs, are used to find the
+business transactions among the personal ones, and are then discarded. Most transactions
+in these accounts are not business transactions and the system does not pretend
+otherwise.
 
 ## 2. Target user and operating context
 
@@ -51,7 +53,7 @@ Recorded so they are not invented later:
 | **Financial year (FY)** | 1 July to 30 June. `FY2026-27` = 2026-07-01 .. 2027-06-30. |
 | **GST** | Australian Goods and Services Tax. Rate 10%, i.e. 1/11 of a GST-inclusive price. |
 | **Recurring invoice** | A template that generates a real invoice on a schedule. |
-| **Reconciliation** | Matching a bank statement transaction to a recorded payment, or classifying it as an expense/transfer. |
+| **Matching** | Linking a bank transaction to a payment or an expense, or marking it as not business. Deliberately *not* reconciliation: most lines are simply not business. |
 | **Statement** | A PDF the bank issues. Authoritative, self-validating (opening + movements = closing). |
 | **Ledger** | Only this app's own records. Nothing else in this document calls the bank's ledger. |
 
@@ -212,12 +214,13 @@ Recorded so they are not invented later:
   rounded half-up **when `GST_REGISTERED` is true**, and to `0` when it is false (an
   unregistered business cannot claim GST credits, so recording them would be
   misleading). Always editable per expense.
-- **F6.3** Expenses feed the profit-and-loss report. They do not need to be reconciled
-  to a bank line in v1, but carry an optional link to one (see F8).
+- **F6.3** Expenses feed the profit-and-loss report. They do not need to be linked to a
+  bank line at all; when an expense is created from a bank debit (F7.6.2) the link is
+  recorded automatically.
 - **F6.4** Receipt attachments are stored as files on the data volume, referenced by
   an opaque key, never by a user-supplied filename.
 
-### F7 — Bank statements and reconciliation
+### F7 — Bank statements and income/expense matching
 
 - **F7.1** Statements are uploaded as PDF or CSV (see
   `research/bank-statement-parsing.md`). Two institutions are in scope: **Westpac (PDF,
@@ -485,8 +488,8 @@ Explicitly out of scope, and the UI must not ask for them:
 
 - **Q1** Works without JavaScript for reads and all form submissions. HTMX enhances;
   it does not gate.
-- **Q2** The reconciliation screen is keyboard-operable end to end. Typing an amount
-  and pressing Enter matches and advances. This is the screen used most.
+- **Q2** The matching screen is keyboard-operable end to end. Typing an amount and
+  pressing Enter matches and advances. This is the screen used most.
 - **Q3** Invoice PDF generation takes < 200 ms and is not on the HTTP request path for
   sending.
 - **Q4** A statement PDF of 40 pages / 800 transactions parses in < 2 s.
