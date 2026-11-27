@@ -209,9 +209,16 @@ func (l *loader) failf(name, format string, args ...any) {
 	l.errs = append(l.errs, fmt.Errorf("%s: %s", name, fmt.Sprintf(format, args...)))
 }
 
-// get returns a trimmed set value. An empty value counts as unset so a blank
+// get returns a set value, trimmed. An empty value counts as unset so a blank
 // variable fails required-variable validation rather than being treated as a
 // real value.
+//
+// Trimming is right for paths, URLs, addresses and enums, and it is right for
+// the common accident of a trailing newline from a YAML block scalar or an
+// env file. It is NOT right for an opaque credential: a leading or trailing
+// space can be part of a password, and silently removing it produces an
+// authentication failure at send time against a config that looks correct (M7).
+// `secret()` and `dbKey()` therefore read the raw value.
 func (l *loader) get(name string) (string, bool) {
 	v, ok := l.lookup(name)
 	if !ok {
@@ -295,7 +302,7 @@ func (l *loader) port(name string) int {
 // dbKey validates the key without ever echoing it: an error message that
 // quoted the key would put it in a container log.
 func (l *loader) dbKey() Secret {
-	v, ok := l.get(envDBKey)
+	v, ok := l.rawKey(envDBKey)
 	if !ok {
 		l.failf(envDBKey, "required but not set (a 32-byte key, hex or base64; losing it is permanent data loss)")
 		return ""
@@ -341,7 +348,21 @@ func (l *loader) baseURL() string {
 		l.failf(name, "must be an absolute http or https URL such as https://invoices.example.com, got %q", v)
 		return ""
 	}
-	return strings.TrimRight(v, "/")
+	// Normalise from the parsed URL rather than returning the operator's string.
+	// url.Parse lowercases the scheme, so `HTTPS://...` validates; returning the
+	// original would then defeat the case-sensitive `https://` prefix test that
+	// decides whether HSTS is sent, silently dropping a security header for a
+	// value this function declared valid. Only the origin is kept: a BaseURL with
+	// a path or a query would be a different bug, and rejecting it here is clearer
+	// than letting it reach cookie-origin comparisons later.
+	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		l.failf(name, "must be an origin only, with no path, query, fragment or credentials, got %q", v)
+		return ""
+	}
+	// Host names are case-insensitive and a browser puts the lowercased form in
+	// its Origin header, so lowercase here too; otherwise the CSRF origin
+	// comparison at M2 fails for an operator who typed the host in capitals.
+	return u.Scheme + "://" + strings.ToLower(u.Host)
 }
 
 func (l *loader) smtp() SMTP {
@@ -392,10 +413,35 @@ func (l *loader) bounceIMAP() BounceIMAP {
 	return b
 }
 
+// raw returns a set value exactly as given, for opaque credentials.
+//
+// A whitespace-only value still counts as unset, so a "required" secret cannot
+// be satisfied by a stray space; anything else is preserved byte for byte.
+func (l *loader) raw(name string) (string, bool) {
+	v, ok := l.lookup(name)
+	if !ok || strings.TrimSpace(v) == "" {
+		return "", false
+	}
+	return v, true
+}
+
+// rawKey is raw for a value whose format has no meaningful whitespace: the
+// database key. A trailing newline from a docker env file or a YAML block
+// scalar is a packaging accident, never part of a hex or base64 key, so it is
+// stripped — but interior characters are preserved so a genuinely malformed key
+// still fails rather than being quietly repaired.
+func (l *loader) rawKey(name string) (string, bool) {
+	v, ok := l.raw(name)
+	if !ok {
+		return "", false
+	}
+	return strings.TrimRight(v, "\r\n"), true
+}
+
 // secret reads an optional secret. An unset value stays empty, which callers
 // treat as "not configured" rather than as a credential.
 func (l *loader) secret(name string) Secret {
-	v, _ := l.get(name)
+	v, _ := l.raw(name)
 	return Secret(v)
 }
 
@@ -486,7 +532,9 @@ func (l *loader) bsb() string {
 	}
 	digits := strings.ReplaceAll(v, "-", "")
 	if len(digits) != 6 || strings.Trim(digits, "0123456789") != "" {
-		l.failf(envBSB, "must be a 6-digit BSB such as 000-000, got %q", v)
+		// Never quote the value: a BSB is half of a bank account identifier
+		// (AGENTS.md non-negotiable 6). Report its shape instead.
+		l.failf(envBSB, "must be a 6-digit BSB such as 000-000 (got %d characters)", len(digits))
 		return ""
 	}
 	return digits[:3] + "-" + digits[3:]
@@ -500,7 +548,12 @@ func (l *loader) accountNo() string {
 	// Australian account numbers are 5-10 digits and are not uniform in length
 	// across institutions.
 	if len(v) < 5 || len(v) > 10 || strings.Trim(v, "0123456789") != "" {
-		l.failf(envAccountNo, "must be 5 to 10 digits, got %q", v)
+		// The value must not be echoed, even though it is invalid: the realistic
+		// trigger is an operator who mistyped their own account number, and this
+		// message goes to stderr and therefore to the container log. AGENTS.md
+		// non-negotiable 6 forbids the full account number in a log, and a wrong
+		// account number is still a real one.
+		l.failf(envAccountNo, "must be 5 to 10 digits (got %d characters)", len(v))
 		return ""
 	}
 	return v

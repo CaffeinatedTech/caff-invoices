@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,8 +54,11 @@ func TestHealthzUnhealthyWithoutDatabase(t *testing.T) {
 	if body.Status != "unhealthy" {
 		t.Errorf("status field = %q, want unhealthy", body.Status)
 	}
-	if !strings.Contains(body.Error, "no database") {
-		t.Errorf("error field = %q, want it to say there is no database", body.Error)
+	// The reason is not on the wire; it is in the log (see
+	// TestHealthzHidesCheckerErrorFromTheWire). The explicit status is the
+	// contract with Docker/Coolify.
+	if strings.Contains(rec.Body.String(), "database") {
+		t.Errorf("body = %q, want no diagnosis on an unauthenticated endpoint", rec.Body.String())
 	}
 }
 
@@ -76,8 +80,8 @@ func TestHealthzHealthy(t *testing.T) {
 	if body.Status != "ok" {
 		t.Errorf("status field = %q, want ok", body.Status)
 	}
-	if body.Error != "" {
-		t.Errorf("error field = %q, want empty when healthy", body.Error)
+	if strings.Contains(rec.Body.String(), "error") {
+		t.Errorf("body = %q, want no error field when healthy", rec.Body.String())
 	}
 }
 
@@ -85,8 +89,19 @@ type stubChecker struct{}
 
 func (stubChecker) Check(context.Context) error { return nil }
 
-func TestHealthzReportsCheckerError(t *testing.T) {
-	srv := newTestServer(t, failingChecker{err: errors.New("wrong database key")})
+// TestHealthzHidesCheckerErrorFromTheWire pins the opposite of what this test
+// used to assert. /healthz is unauthenticated, and at M1 the checker's failure
+// text is the database driver's: a path, "file is not a database", or a cipher
+// diagnostic. None of that may reach an anonymous caller (F12.2, S3); it belongs
+// in the log.
+func TestHealthzHidesCheckerErrorFromTheWire(t *testing.T) {
+	const reason = "file is not a database: /var/lib/private/invoices.db"
+	var logged bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logged, nil))
+	srv, err := New(Config{BaseURL: "https://invoices.example.com", Version: "test"}, logger, failingChecker{err: errors.New(reason)})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
 	rec := httptest.NewRecorder()
 
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -94,8 +109,17 @@ func TestHealthzReportsCheckerError(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "wrong database key") {
-		t.Errorf("body = %q, want the checker's reason", rec.Body.String())
+	if strings.Contains(rec.Body.String(), reason) || strings.Contains(rec.Body.String(), "not a database") {
+		t.Fatalf("body leaks the checker's reason: %q", rec.Body.String())
+	}
+	// The status must still be explicit, so a caller is not inferring health
+	// from the HTTP code alone.
+	if !strings.Contains(rec.Body.String(), `"status":"unhealthy"`) {
+		t.Errorf("body = %q, want an explicit unhealthy status", rec.Body.String())
+	}
+	// And the operator must still be able to see why.
+	if !strings.Contains(logged.String(), "not a database") {
+		t.Errorf("reason was not logged, an operator is blind: %q", logged.String())
 	}
 }
 

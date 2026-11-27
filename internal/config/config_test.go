@@ -494,3 +494,125 @@ func TestSMTPFromKeepsDisplayNameAndRejectsInjection(t *testing.T) {
 		})
 	}
 }
+
+// TestBankIdentifiersAreNeverEchoed guards AGENTS.md non-negotiable 6 for the two
+// values that are half of a bank account. The realistic trigger is not an
+// attacker: it is the owner mistyping their own account number, which puts a real
+// (if wrong) number into stderr and therefore into the container log.
+func TestBankIdentifiersAreNeverEchoed(t *testing.T) {
+	const (
+		realisticAccount = "12345678901" // 11 digits: one too many
+		realisticBSB     = "063-1X1"     // a typo in a real BSB
+	)
+
+	for _, tc := range []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{"account no too long", "CAFF_ACCOUNT_NO", realisticAccount},
+		{"account no not numeric", "CAFF_ACCOUNT_NO", "12345x"},
+		{"bsb malformed", "CAFF_BSB", realisticBSB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			env[tc.key] = tc.value
+
+			_, err := LoadFrom(lookupFrom(env))
+			if err == nil {
+				t.Fatalf("LoadFrom() accepted %s=%q", tc.key, tc.value)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.key) {
+				t.Errorf("error does not name %s: %v", tc.key, err)
+			}
+			if strings.Contains(msg, tc.value) {
+				t.Fatalf("error echoes the bank identifier: %q", msg)
+			}
+		})
+	}
+}
+
+// TestBaseURLIsNormalised pins the case-sensitivity trap found in review: the
+// validator accepts `HTTPS://…` because url.Parse lowercases the scheme, but the
+// header layer tests a case-sensitive `https://` prefix to decide whether to send
+// HSTS. Returning the operator's original string silently dropped HSTS for a
+// value that had just been declared valid.
+func TestBaseURLIsNormalised(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"https://invoices.example.com", "https://invoices.example.com"},
+		{"https://invoices.example.com/", "https://invoices.example.com"},
+		{"HTTPS://invoices.example.com", "https://invoices.example.com"},
+		{"Https://Invoices.Example.COM/", "https://invoices.example.com"},
+		{"http://localhost:8080", "http://localhost:8080"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			env := validEnv()
+			env["CAFF_BASE_URL"] = tc.in
+
+			cfg, err := LoadFrom(lookupFrom(env))
+			if err != nil {
+				t.Fatalf("LoadFrom() error = %v", err)
+			}
+			if cfg.BaseURL != tc.want {
+				t.Errorf("BaseURL = %q, want %q", cfg.BaseURL, tc.want)
+			}
+		})
+	}
+
+	// An origin with a path or embedded credentials is not an origin. Reject it
+	// rather than quietly truncating, because a truncated BaseURL changes what
+	// the CSRF origin check compares against.
+	for _, in := range []string{
+		"https://invoices.example.com/app",
+		"https://invoices.example.com?x=1",
+		"https://user:pass@invoices.example.com",
+	} {
+		env := validEnv()
+		env["CAFF_BASE_URL"] = in
+		if _, err := LoadFrom(lookupFrom(env)); err == nil {
+			t.Errorf("LoadFrom() accepted non-origin BaseURL %q", in)
+		}
+	}
+}
+
+// TestSecretsAreNotTrimmed pins a class of bug that only shows up in production:
+// a credential with a significant leading or trailing space is silently altered
+// by a global TrimSpace, and the resulting auth failure looks like a wrong
+// password rather than a config bug. Paths and addresses are still trimmed,
+// because there the newline accident is more likely than a significant space.
+func TestSecretsAreNotTrimmed(t *testing.T) {
+	const padded = "  correct horse battery staple  "
+
+	env := validEnv()
+	env["CAFF_SMTP_HOST"] = "smtp.example.com"
+	env["CAFF_SMTP_PORT"] = "587"
+	env["CAFF_SMTP_USER"] = "invoices@example.com"
+	env["CAFF_SMTP_PASS"] = padded
+	env["CAFF_SMTP_FROM"] = "Acme Welding <invoices@example.com>"
+
+	cfg, err := LoadFrom(lookupFrom(env))
+	if err != nil {
+		t.Fatalf("LoadFrom() error = %v", err)
+	}
+	if got := string(cfg.SMTP.Pass); got != padded {
+		t.Errorf("SMTP.Pass = %q, want the value preserved exactly", got)
+	}
+
+	// A whitespace-only secret is still "not set", so it cannot satisfy a
+	// required credential by accident.
+	env["CAFF_SMTP_PASS"] = "   "
+	if _, err := LoadFrom(lookupFrom(env)); err == nil {
+		t.Error("LoadFrom() accepted a whitespace-only password")
+	} else if !strings.Contains(err.Error(), "CAFF_SMTP_PASS") {
+		t.Errorf("error does not name CAFF_SMTP_PASS: %v", err)
+	}
+
+	// A trailing newline in the key (the classic env-file accident) must not make
+	// the key malformed, because it is hex and the newline is not part of it.
+	keyEnv := validEnv()
+	keyEnv["CAFF_DB_KEY"] = "ab" + strings.Repeat("cd", 31) + "\n"
+	if _, err := LoadFrom(lookupFrom(keyEnv)); err != nil {
+		t.Errorf("a trailing newline made the key invalid: %v", err)
+	}
+}

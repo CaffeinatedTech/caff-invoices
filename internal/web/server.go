@@ -2,10 +2,12 @@
 package web
 
 import (
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/health"
 	webassets "github.com/CaffeinatedTech/caff-invoices/web"
@@ -65,8 +67,38 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /{$}", s.handleHome)
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(staticFS)))
+	mux.HandleFunc("GET /static/{name}", staticHandler(staticFS))
 	return mux
+}
+
+// staticHandler serves one file from the embedded static directory.
+//
+// It replaces http.FileServerFS deliberately. That handler serves a generated
+// directory index for /static/ (string-built HTML, which S6 wants none of
+// anywhere, even for a listing) and will serve anything that happens to be
+// embedded. An exact-name handler cannot list, cannot serve a subdirectory, and
+// keeps the public asset surface to the files the layout actually references.
+func staticHandler(staticFS fs.FS) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		// "{name}" does not match a slash, and these two rejections close the
+		// remaining shapes: a dot-only name and an escaped separator.
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+			http.NotFound(w, r)
+			return
+		}
+		f, err := staticFS.Open(name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f.Close()
+		if st, err := f.Stat(); err != nil || st.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, name, time.Time{}, f.(io.ReadSeeker))
+	}
 }
 
 // homeData is the page model for home.html.

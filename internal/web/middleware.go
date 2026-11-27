@@ -25,10 +25,15 @@ const contentSecurityPolicy = "default-src 'self'; " +
 	"object-src 'none'; " +
 	"frame-ancestors 'none'"
 
-// middlewareChain wraps next in the request pipeline. Order matters: the
-// header and request-id layers are outermost so that even a panic carries the
-// security headers and a correlation id, and logging is inside recovery so a
-// recovered panic still produces one access-log line.
+// middlewareChain wraps next in the request pipeline. The resulting order, from
+// the outside in, is:
+//
+//	securityHeaders → requestID → requestLogger → recoverPanic → handler
+//
+// So a panic is recovered INSIDE the logger, which is what makes a recovered
+// panic still produce exactly one access-log line, and the panic is handled
+// INSIDE the header layer, which is what puts the S7 headers on the 500.
+// Reversing any of this silently changes both behaviours.
 func middlewareChain(next http.Handler, cfg Config, logger *slog.Logger) http.Handler {
 	h := next
 	h = recoverPanic(h, logger)
@@ -143,7 +148,7 @@ func recoverPanic(next http.Handler, logger *slog.Logger) http.Handler {
 			)
 			// requestLogger wraps this handler, so w is its recorder and knows
 			// whether a status line is already on the wire.
-			if sr, ok := w.(*statusRecorder); ok && sr.status != 0 {
+			if rs, ok := w.(responseState); ok && rs.wroteHeader() {
 				return
 			}
 			http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -151,6 +156,17 @@ func recoverPanic(next http.Handler, logger *slog.Logger) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+// responseState is the narrow interface recoverPanic needs: has a status line
+// gone out yet? It exists so the "do not append to a partial response" rule is
+// a typed contract rather than a downcast to *statusRecorder, which would fail
+// silently if the chain were ever reordered or the recorder replaced.
+type responseState interface {
+	wroteHeader() bool
+}
+
+// wroteHeader reports whether a status line has been sent.
+func (r *statusRecorder) wroteHeader() bool { return r.status != 0 }
 
 // statusRecorder captures the status and byte count for the access log. It is
 // not a full ResponseWriter wrapper: Flush and Hijack are deliberately absent,

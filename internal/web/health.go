@@ -13,11 +13,16 @@ import (
 const checkTimeout = 2 * time.Second
 
 // healthResponse is the /healthz body. Status is explicit so a caller does not
-// have to infer health from the HTTP code alone, and Error carries the reason
-// when unhealthy — which at M0 is always "no database configured".
+// have to infer health from the HTTP code alone.
+//
+// It deliberately carries no error detail. /healthz is unauthenticated (it is on
+// the allow-list), and at M1 the checker is a decrypting read whose failure text
+// is the driver's: a filesystem path, "file is not a database", or a cipher
+// diagnostic. Publishing that to anonymous callers would leak the shape of the
+// data directory and, at worst, material derived from the key (F12.2/S3). The
+// reason goes to the log, where an operator can see it and the internet cannot.
 type healthResponse struct {
 	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
 }
 
 // handleHealthz reports whether this process can serve traffic (F12.3).
@@ -32,8 +37,11 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	body := healthResponse{Status: "ok"}
 	status := http.StatusOK
 	if err := s.checker.Check(ctx); err != nil {
-		body = healthResponse{Status: "unhealthy", Error: err.Error()}
+		body = healthResponse{Status: "unhealthy"}
 		status = http.StatusServiceUnavailable
+		// The detail is for the operator, not for the caller. requestLogger has
+		// already logged the status; this adds the reason.
+		s.logger.WarnContext(r.Context(), "health check failed", slog.Any("err", err))
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
