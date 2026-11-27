@@ -821,3 +821,38 @@ The near-miss-key gap is closed with tests on both sides: a key one bit wrong fa
 *correct* key is reported as malformed rather than served. That property is inherited from
 SQLite's header check rather than designed into the VFS, which is why it now has a test
 pinning it to this repo.
+
+## 2026-11-27 — `make dev`, so progress can be looked at
+
+Milestone: M1/M3 support. Status: done.
+
+**What happened**
+
+- Added `make dev` → `scripts/dev.sh`: migrate then serve, against a throwaway
+  `.dev/` database, with the synthetic identity from the README and SMTP/Turnstile
+  unset. `serve` still never migrates (F12.4), so the script runs `migrate` first.
+- Synthetic values are defaults, not overrides — anything already exported wins, which
+  makes `CAFF_LISTEN_ADDR=:9090 make dev` work without editing the script.
+- The key is generated once from `/dev/urandom` into `.dev/db.key` (mode 0600, under a
+  umask-077 directory) and reused, so a restart keeps the data. `.dev/` is gitignored,
+  which matters here precisely because this is the one target that generates a key.
+- `CAFF_GST_REGISTERED=true` by default so the GST-bearing rendering is what gets
+  looked at, not the F5a fallback.
+
+**Surprise worth keeping.** `CAFF_DATA_DIR` must be absolute. The store builds a
+`file:` DSN and the SQLite VFS resolves it against `/`, so the first run died with
+`lstat /.dev: no such file or directory` — a confusing message for a relative path the
+operator just typed. The script now resolves it with `pwd` before exporting. This is a
+property of `store.dsn`, not of the script, and it will bite the next person who sets a
+relative `CAFF_DATA_DIR` in any other context.
+
+**Evidence**
+
+- `make dev` → `schema v0 -> v1: applied 1 migration(s), invoice counter at 1`, then
+  `listening addr=:8080`; `curl /healthz` → `{"status":"ok"}`, `/` → 200, `/static/app.css` → 200.
+- Second run → `schema v1: up to date, nothing applied (invoice counter at 1)`, same key
+  reused, service healthy.
+- `CAFF_LISTEN_ADDR=:9090 make dev` → listens on `:9090`; `curl localhost:9090/healthz` → ok.
+- `make check` clean (fmt-check, vet, CGO-free build, all tests).
+- `.dev/` contains `app.db` (237568 bytes) + key, mode 0600, and `git status` shows the
+  tree clean of it.

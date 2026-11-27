@@ -119,7 +119,13 @@ make fmt       # gofmt -w .
 make check     # fmt-check + vet + test
 make css       # rebuild web/static/app.css from web/input.css
 make run       # go run ./cmd/caff-invoices serve
+make dev       # migrate + serve a throwaway .dev/ database with synthetic data
 ```
+
+`make dev` is the one to use to look at the app: it generates a throwaway key in
+`.dev/db.key` (gitignored, never printed), keeps it across restarts, sets the synthetic
+business identity above, and leaves SMTP, Turnstile and bounce polling unset. Anything
+already exported wins, so `CAFF_LISTEN_ADDR=:9090 make dev` re-points it.
 
 `go test ./...` runs offline by design: the SMTP transport is faked, the clock is
 injected, and bank-statement fixtures are synthetic. A test that needs the network is a

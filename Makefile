@@ -11,7 +11,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 
 TAILWIND ?= tailwindcss
 
-.PHONY: build test vet fmt fmt-check css run clean check vuln
+.PHONY: build test vet fmt fmt-check css run dev clean check vuln
 
 ## build: compile the single binary
 build:
@@ -44,6 +44,13 @@ css:
 ## run: start the server with the current environment
 run:
 	go run $(CMD) serve
+
+## dev: migrate a throwaway .dev/ database, then serve it with synthetic data
+##   and no SMTP. Values already exported win, so `CAFF_LISTEN_ADDR=:9090 make dev`
+##   works. This is the only target that generates a key: it does so once, keeps
+##   it in .dev/db.key (gitignored), and never prints it.
+dev:
+	scripts/dev.sh
 
 ## check: everything CI must pass. Q6 names `go build ./...` explicitly, so it is
 ## a dependency here rather than implicitly covered by `go test` compiling the

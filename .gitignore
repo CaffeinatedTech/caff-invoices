@@ -33,3 +33,6 @@ __pycache__/
 .idea/
 .vscode/
 *.swp
+
+# Local dev working tree (`make dev`): throwaway database and its key
+/.dev/
