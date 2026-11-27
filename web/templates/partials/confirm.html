@@ -1,0 +1,13 @@
+{{/* A destructive action that is a real form, so it works with JavaScript off (Q1).
+     The confirm attribute is progressive enhancement only: without JS the form still
+     submits, and the server still refuses what it must refuse. */}}
+{{define "confirm_form" -}}
+<form method="post" action="{{.action}}" class="inline"
+      {{with .confirm}}onsubmit="return confirm('{{.}}')"{{end}}>
+  <input type="hidden" name="csrf_token" value="{{.csrf}}">
+  <button type="submit"
+          class="rounded-md border px-3 py-1.5 text-xs {{if .danger}}border-red-300 bg-red-50 text-red-900 hover:bg-red-100{{else}}border-slate-300 text-slate-700 hover:bg-slate-100{{end}}">
+    {{.label}}
+  </button>
+</form>
+{{- end}}

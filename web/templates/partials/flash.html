@@ -1,0 +1,10 @@
+{{/* A flash message rendered from a query flag. Server-rendered, no JavaScript, and
+     no cookie: a redirect to ?msg=saved means a refresh cannot re-submit anything. */}}
+{{define "flash" -}}
+{{with .Message}}
+<p class="mt-4 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900" role="status">{{.}}</p>
+{{end}}
+{{with .Error}}
+<p class="mt-4 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900" role="alert">{{.}}</p>
+{{end}}
+{{- end}}

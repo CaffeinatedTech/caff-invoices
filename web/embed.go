@@ -18,7 +18,7 @@ import (
 	"strings"
 )
 
-//go:embed templates/layout.html templates/pages/*.html
+//go:embed templates/layout.html templates/pages/*.html templates/partials/*.html
 var templatesFS embed.FS
 
 // The embed names extensions rather than the whole directory: embedding `static`
@@ -47,9 +47,19 @@ func NewRenderer() (*Renderer, error) {
 		return nil, fmt.Errorf("no page templates found")
 	}
 
+	partials, err := fs.Glob(templatesFS, "templates/partials/*.html")
+	if err != nil {
+		return nil, fmt.Errorf("glob partial templates: %w", err)
+	}
+
 	pages := make(map[string]*template.Template, len(names))
 	for _, name := range names {
-		tmpl, err := template.New(path.Base(name)).ParseFS(templatesFS, "templates/layout.html", name)
+		// Every page gets the layout and every partial: a page can use any shared
+		// component without declaring which it needs, and a partial that is missing
+		// fails at parse time rather than at render time in front of a user.
+		files := append([]string{"templates/layout.html"}, partials...)
+		files = append(files, name)
+		tmpl, err := template.New(path.Base(name)).ParseFS(templatesFS, files...)
 		if err != nil {
 			return nil, fmt.Errorf("parse %s: %w", name, err)
 		}

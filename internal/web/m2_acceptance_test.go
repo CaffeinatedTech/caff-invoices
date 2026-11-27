@@ -834,3 +834,44 @@ func TestDeadSessionCookieIsCleared(t *testing.T) {
 		t.Error("the dead session cookie was not expired on the response")
 	}
 }
+
+// TestAbsoluteSessionCapIsEnforced closes the one finding from the M2 review: the
+// `absolute_expires_at > ?` predicate in SessionByTokenHash was correct but no test
+// failed when it was removed. The sliding expiry test above checks that the column is
+// written and not moved; this one checks that the cap actually ends the session even
+// while the idle expiry is still in the future — which is the entire point of having
+// two expiries.
+func TestAbsoluteSessionCapIsEnforced(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+
+	var id int64
+	if err := env.db().QueryRow(`SELECT id FROM sessions LIMIT 1`).Scan(&id); err != nil {
+		t.Fatalf("read session error = %v", err)
+	}
+
+	// The sliding expiry is a long way off, but the absolute cap has passed. Only the
+	// absolute predicate can end this session; a sliding-only check would let it run.
+	future := time.Now().Add(24 * time.Hour).UTC().Format("2006-01-02T15:04:05Z")
+	past := time.Now().Add(-time.Minute).UTC().Format("2006-01-02T15:04:05Z")
+	if _, err := env.db().Exec(
+		`UPDATE sessions SET expires_at = ?, absolute_expires_at = ? WHERE id = ?`,
+		future, past, id); err != nil {
+		t.Fatalf("set expiries error = %v", err)
+	}
+
+	rec := env.do(http.MethodGet, "/", nil, cookies)
+	if rec.Code == http.StatusOK {
+		t.Fatal("a session past its absolute cap still served the app: the cap is not enforced")
+	}
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+		t.Errorf("status = %d location = %q, want 303 to /login", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// And the resolved session must be gone, not merely redirected: a second request
+	// with the same cookie is still refused.
+	if rec := env.do(http.MethodGet, "/settings", nil, cookies); rec.Code != http.StatusSeeOther {
+		t.Errorf("a capped session served a second request: status %d", rec.Code)
+	}
+}

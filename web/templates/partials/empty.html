@@ -1,0 +1,10 @@
+{{/* The empty state: what this screen is, and the one action that fills it. Arguments:
+     dict with title, body, actionHref, actionLabel. */}}
+{{define "empty" -}}
+<div class="mt-8 rounded-lg border border-dashed border-slate-300 bg-white p-8 text-center">
+  <p class="text-sm font-medium text-slate-900">{{.title}}</p>
+  {{with .body}}<p class="mx-auto mt-1 max-w-prose text-sm text-slate-600">{{.}}</p>{{end}}
+  {{with .actionLabel}}<a href="{{$.actionHref}}"
+     class="mt-4 inline-block rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">{{.}}</a>{{end}}
+</div>
+{{- end}}
