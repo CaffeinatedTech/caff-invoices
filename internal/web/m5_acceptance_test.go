@@ -10,6 +10,7 @@ package web
 import (
 	"context"
 	"errors"
+	"html"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -864,5 +865,217 @@ func TestInvoiceStoreRefusalIsNotASilentNoOp(t *testing.T) {
 	_, err := store.Issue(context.Background(), env.store.DB(), env.allocator, id)
 	if !errors.Is(err, store.ErrInvoiceNotDraft) {
 		t.Fatalf("store.Issue(issued) = %v, want ErrInvoiceNotDraft", err)
+	}
+}
+
+// TestAnUnparseablePriceIsRefusedNotStoredAsZero is the M5 review's F1, and it is the
+// worst defect the milestone had: money.Parse refuses "1,50", the editor recorded the
+// error and then appended the zero value, so a $150.00 quote became a legal $0.00 line,
+// saved without a message, and could be issued as a numbered $0.00 invoice.
+//
+// The test is per-price rather than one case, because the original bug was invisible
+// for exactly one of them (a negative price) and that is what made it look covered.
+func TestAnUnparseablePriceIsRefusedNotStoredAsZero(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	// Each case names the message it must produce: "-110.00" parses fine and is
+	// refused by the store for being negative, while "$-5.00" does not parse at all.
+	for _, tc := range []struct{ price, want string }{
+		{"1,50", "That is not an amount"},
+		{"abc", "That is not an amount"},
+		{"", "That is not an amount"},
+		{"11O.00", "That is not an amount"},
+		{"110.0.0", "That is not an amount"},
+		{"1 100.00", "That is not an amount"},
+		{"$-5.00", "That is not an amount"},
+		{"-110.00", "cannot be negative"},
+	} {
+		price, want := tc.price, tc.want
+		t.Run(price, func(t *testing.T) {
+			rec := env.postC("/invoices", url.Values{
+				"customer_id":      {id64(cust)},
+				"issue_date":       {"2026-11-27"},
+				"due_date":         {"2026-12-11"},
+				"line_description": {"Welding"},
+				"line_quantity":    {"1"},
+				"line_unit_price":  {price},
+				"line_treatment":   {"gst"},
+			}, cookies)
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("price %q: status = %d, want 422 (it was stored as $0.00 before the fix)", price, rec.Code)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, want) {
+				t.Errorf("the reason is not explained next to the field (want %q)", want)
+			}
+			// Q5: the value the owner typed comes back, not a blank.
+			if price != "" && !strings.Contains(body, html.EscapeString(price)) && !strings.Contains(body, price) {
+				t.Errorf("the submitted price %q was lost from the returned form", price)
+			}
+		})
+	}
+
+	var n int
+	if err := env.store.DB().QueryRow(`SELECT count(*) FROM invoices`).Scan(&n); err != nil {
+		t.Fatalf("count invoices: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("%d invoice(s) were written by refused posts", n)
+	}
+}
+
+// TestAPriceWithABadDigitIsNotSilentlyFree is the end-to-end form of F1: the invoice
+// must never exist, because once issued it is immutable and the only correction is a
+// void, which leaves a gap the owner has to explain.
+func TestAPriceWithABadDigitIsNotSilentlyFree(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	rec := env.postC("/invoices", url.Values{
+		"customer_id":      {id64(cust)},
+		"issue_date":       {"2026-11-27"},
+		"due_date":         {"2026-12-11"},
+		"line_description": {"Welding"},
+		"line_quantity":    {"1"},
+		"line_unit_price":  {"1,50"}, // meant 150.00
+		"line_treatment":   {"gst"},
+	}, cookies)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422", rec.Code)
+	}
+	// Nothing to issue, and the counter is untouched, so no number was burned.
+	var n int
+	if err := env.store.DB().QueryRow(`SELECT count(*) FROM invoices`).Scan(&n); err != nil {
+		t.Fatalf("count invoices: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("an invoice was created from a mis-typed price (%d rows)", n)
+	}
+	if next := invoiceCounter(t, env); next != 1 {
+		t.Errorf("counter = %d, want 1: no number was allocated", next)
+	}
+}
+
+// TestALineOverTheCapIsRefusedAtTheBoundary is the M5 review's F3. The cap lived only
+// in ComputeTotals (the read path), so a single fat-fingered price was accepted,
+// numbered, made permanent, and then made /invoices, /customers/{id} and every status
+// filter return 500 with no way in the app to correct or delete it.
+func TestALineOverTheCapIsRefusedAtTheBoundary(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	for _, tc := range []struct {
+		name        string
+		qty, price  string
+		wantRefusal bool
+	}{
+		{"exactly the cap", "1", "10000000000.00", false},
+		{"one cent over", "1", "10000000000.01", true},
+		{"small price, huge quantity", "999999", "999999.00", true},
+		{"eleven digits", "1", "100000000000", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := env.postC("/invoices", url.Values{
+				"customer_id":      {id64(cust)},
+				"issue_date":       {"2026-11-27"},
+				"due_date":         {"2026-12-11"},
+				"line_description": {"Absurd"},
+				"line_quantity":    {tc.qty},
+				"line_unit_price":  {tc.price},
+				"line_treatment":   {"gst"},
+			}, cookies)
+			if tc.wantRefusal {
+				if rec.Code != http.StatusUnprocessableEntity {
+					t.Fatalf("status = %d, want 422 for a line over the cap", rec.Code)
+				}
+				if !strings.Contains(rec.Body.String(), "limit for one line") {
+					t.Error("the refusal does not name the limit")
+				}
+				return
+			}
+			if rec.Code != http.StatusSeeOther {
+				t.Fatalf("status = %d, want 303: exactly the cap is legal", rec.Code)
+			}
+		})
+	}
+
+	// The point of the fix: the list still works, because no unreadable row exists.
+	if rec := env.do(http.MethodGet, "/invoices", nil, cookies); rec.Code != http.StatusOK {
+		t.Fatalf("/invoices = %d, want 200", rec.Code)
+	}
+	if rec := env.do(http.MethodGet, "/customers/"+id64(cust), nil, cookies); rec.Code != http.StatusOK {
+		t.Fatalf("/customers = %d, want 200", rec.Code)
+	}
+}
+
+// TestVoidIsReachableFromThePage is the M5 review's F4: the void form rendered a
+// button with no reason field, so the only Void in the app always failed with "give a
+// reason" and offered nowhere to type one. Cancelling an invoice needed curl.
+func TestVoidIsReachableFromThePage(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	rec := env.createDraftThroughTheForm(cookies, cust, "Welding", "1", "110.00")
+	id := lastPathID(t, rec.Header().Get("Location"))
+	env.postC("/invoices/"+id64(id)+"/issue", nil, cookies)
+
+	body := env.do(http.MethodGet, "/invoices/"+id64(id), nil, cookies).Body.String()
+	if !strings.Contains(body, `name="void_reason"`) {
+		t.Fatal("the void form has no reason field, so voiding cannot succeed")
+	}
+	if !strings.Contains(body, `data-confirm="Void this invoice`) {
+		t.Error("the void button does not ask before cancelling")
+	}
+
+	// And the round trip through the real form voids it.
+	rec = env.postC("/invoices/"+id64(id)+"/void", url.Values{"void_reason": {"Wrong customer"}}, cookies)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("void: status = %d", rec.Code)
+	}
+	inv, err := store.GetInvoice(context.Background(), env.store.DB(), id, true)
+	if err != nil {
+		t.Fatalf("GetInvoice() error = %v", err)
+	}
+	if !inv.IsVoid() || inv.VoidReason != "Wrong customer" {
+		t.Fatalf("invoice is not voided with its reason: void=%v reason=%q", inv.IsVoid(), inv.VoidReason)
+	}
+	// The void form is gone once it is void.
+	body = env.do(http.MethodGet, "/invoices/"+id64(id), nil, cookies).Body.String()
+	if strings.Contains(body, `name="void_reason"`) {
+		t.Error("a voided invoice still offers the void form")
+	}
+}
+
+// TestABlankVoidReasonKeepsWhatWasTyped is Q5 on the void form, which the review found
+// was unreachable; a form that comes back blank would be almost as bad.
+func TestABlankVoidReasonKeepsWhatWasTyped(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	rec := env.createDraftThroughTheForm(cookies, cust, "Welding", "1", "110.00")
+	id := lastPathID(t, rec.Header().Get("Location"))
+	env.postC("/invoices/"+id64(id)+"/issue", nil, cookies)
+
+	rec = env.postC("/invoices/"+id64(id)+"/void", url.Values{"void_reason": {"   "}}, cookies)
+	if !strings.Contains(rec.Header().Get("Location"), "err=noreason") {
+		t.Fatalf("Location = %q, want the missing-reason flag", rec.Header().Get("Location"))
+	}
+	body := env.do(http.MethodGet, rec.Header().Get("Location"), nil, cookies).Body.String()
+	if !strings.Contains(body, "Give a reason") {
+		t.Error("the refusal is not explained")
+	}
+	if !strings.Contains(body, `aria-invalid="true"`) {
+		t.Error("the field is not marked invalid")
 	}
 }

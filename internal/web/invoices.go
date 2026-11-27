@@ -74,13 +74,16 @@ func (s *Server) handleInvoicesList(w http.ResponseWriter, r *http.Request) {
 		opts.IncludeDrafts = false
 	}
 
+	// A refused filter is reported, not silently widened. The M5 review found that
+	// ?status=bogus showed the whole ledger with no message, which makes a typo look
+	// like a complete list — the one thing a filter must never do.
+	filterRefused := ""
 	invoices, err := store.ListInvoices(r.Context(), s.st.DB(), opts, s.cfg.GSTRegistered)
 	if err != nil {
 		var ve *store.ValidationError
 		if errors.As(err, &ve) {
-			// A hand-edited query string is a bad request, not a 500.
-			opts.FY = ""
-			opts.Status = ""
+			filterRefused = ve.Message
+			opts.FY, opts.Status, opts.Search = "", "", ""
 			invoices, err = store.ListInvoices(r.Context(), s.st.DB(), opts, s.cfg.GSTRegistered)
 		}
 		if err != nil {
@@ -111,6 +114,9 @@ func (s *Server) handleInvoicesList(w http.ResponseWriter, r *http.Request) {
 	}
 	if q.Get("err") == "not-draft" {
 		model.Error = "That invoice has already been issued, so it cannot be edited. Void it and issue a replacement."
+	}
+	if filterRefused != "" {
+		model.Error = filterRefused + " The filters were cleared, so this is the unfiltered list."
 	}
 
 	if r.Header.Get("HX-Request") == "true" && q.Get("partial") == "results" {
@@ -186,6 +192,14 @@ func (s *Server) handleInvoiceCreate(w http.ResponseWriter, r *http.Request) {
 	in, model := s.editorInput(r)
 	s.loadPicker(r, &model)
 
+	// A row that did not parse means the input list is not what the owner wrote,
+	// so saving it would store a document they never saw. Refused before any store
+	// call: the form comes back with every value and the message on the field.
+	if model.unsaveable() {
+		s.renderPage(w, r, "invoice_form.html", http.StatusUnprocessableEntity, model)
+		return
+	}
+
 	id, err := store.CreateDraft(r.Context(), s.st.DB(), in)
 	if err != nil {
 		if s.renderEditorError(w, r, model, in, err) {
@@ -260,6 +274,11 @@ func (s *Server) handleInvoiceUpdate(w http.ResponseWriter, r *http.Request) {
 	model.IsEdit, model.ID = true, id
 	s.loadPicker(r, &model)
 
+	if model.unsaveable() {
+		s.renderPage(w, r, "invoice_form.html", http.StatusUnprocessableEntity, model)
+		return
+	}
+
 	err = store.UpdateDraft(r.Context(), s.st.DB(), id, in)
 	switch {
 	case err == nil:
@@ -297,6 +316,9 @@ func (s *Server) renderEditorError(w http.ResponseWriter, r *http.Request, model
 	model.DueDate = in.DueDate.Format("2006-01-02")
 	model.Notes = in.Notes
 	s.finishEditor(&model)
+	// After the store's message has been added, not before: the first version called
+	// this before the assignment above, so a refusal from the store (a line over the
+	// cap, an unknown treatment) produced a 422 with no message anywhere on the page.
 	resolveRowErrors(&model)
 	s.renderPage(w, r, "invoice_form.html", http.StatusUnprocessableEntity, model)
 	return true
@@ -340,6 +362,12 @@ type invoiceDetailPage struct {
 	// instructions, and printing an account number on an unissued draft invites
 	// someone to pay against a page nobody has seen.
 	ShowBankDetails bool
+	// VoidReasonDraft is what the void form should show when the last attempt was
+	// refused for being blank — empty on a first render, and the offending value
+	// otherwise so the owner does not lose what they typed.
+	VoidReasonDraft string
+	// VoidReasonMissing marks the void field invalid after a blank submission.
+	VoidReasonMissing bool
 }
 
 // detailFormula is the formatted money on the detail page.
@@ -414,6 +442,8 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 		model.Error = "An invoice needs a customer before it can be issued."
 	case "noreason":
 		model.Error = "Give a reason for voiding it, so the gap in the numbering is explainable later."
+		model.VoidReasonMissing = true
+		model.VoidReasonDraft = r.URL.Query().Get("reason")
 	}
 	s.renderPage(w, r, "invoice_detail.html", http.StatusOK, model)
 }
@@ -496,8 +526,10 @@ func (s *Server) handleInvoiceVoid(w http.ResponseWriter, r *http.Request) {
 	default:
 		var ve *store.ValidationError
 		if errors.As(err, &ve) {
-			// A missing reason: back to the page, which shows the field error.
-			s.redirectInvoiceError(w, r, id, "noreason")
+			// A missing reason: back to the page, carrying what was typed so the
+			// owner does not lose it on the round trip (Q5).
+			q := url.Values{"err": {"noreason"}, "reason": {reason}}
+			http.Redirect(w, r, fmt.Sprintf("/invoices/%d?%s", id, q.Encode()), http.StatusSeeOther)
 			return
 		}
 		s.logger.ErrorContext(r.Context(), "void invoice", "err", err)

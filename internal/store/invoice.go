@@ -143,6 +143,12 @@ const (
 	maxInvoiceLines       = 200
 )
 
+// MaxSearchLen bounds a list search string. It exists because SQLite refuses a LIKE
+// pattern beyond its internal limit, so a 100 KB query string was a 500 rather than a
+// refusal (found by the M5 review). 200 characters is far more than a customer name or
+// an invoice number needs, and it is a boundary check rather than a driver error.
+const MaxSearchLen = 200
+
 // validateInvoiceInput checks a draft at the boundary and names the field the
 // form uses.
 //
@@ -187,13 +193,28 @@ func validateInvoiceInput(in InvoiceDraftInput) error {
 		}
 		// The line total, not the unit price, is what the cap protects: a small
 		// price with a huge quantity is the same money as a huge price.
-		if _, err := (invoice.Line{
+		//
+		// This is the *write* boundary, and it must enforce money.MaxLineTotalCents
+		// itself. The M5 review found that it did not: the cap lived only in
+		// invoice.ComputeTotals, which is the read path, so a single fat-fingered
+		// price ($10,000,000,000.01 at quantity 1) was accepted, numbered, made
+		// immutable, and then made every invoice screen return 500 with no way in
+		// the app to correct or delete it. A cap enforced only where a value is
+		// displayed is not a cap.
+		total, err := (invoice.Line{
 			Description: l.Description,
 			Quantity:    l.Quantity,
 			UnitPrice:   l.UnitPrice,
 			Treatment:   l.Treatment,
-		}).Total(); err != nil {
+		}).Total()
+		if err != nil {
 			return &ValidationError{Field: field + "_quantity", Message: "That quantity and price are too large."}
+		}
+		if err := total.CheckLineTotal(); err != nil {
+			return &ValidationError{
+				Field:   field + "_unit_price",
+				Message: fmt.Sprintf("That line comes to %s, over the %s limit for one line.", total.Format(), money.MaxLineTotalCents.Format()),
+			}
 		}
 	}
 	return nil
@@ -371,6 +392,12 @@ func Issue(ctx context.Context, db *sql.DB, alloc *invoice.Allocator, id int64) 
 		if len(lines) == 0 {
 			return ErrInvoiceHasNoLines
 		}
+		// Defence in depth for a row written before the boundary enforced the cap
+		// (review N3): numbering a document whose own totals cannot be computed
+		// makes it permanent and unreadable. A draft is at least correctable.
+		if err := checkLinesComputable(lines); err != nil {
+			return err
+		}
 		if customerID == 0 {
 			return ErrInvoiceHasNoCustomer
 		}
@@ -379,6 +406,12 @@ func Issue(ctx context.Context, db *sql.DB, alloc *invoice.Allocator, id int64) 
 		// today's: an invoice dated 30 June and issued on 1 July is a June
 		// invoice.
 		date, err := parseDate(storeIssueDate)
+		if err != nil {
+			// A corrupt issue_date must not become a number: time.Time{} renders a
+			// year of 1, and "INV-1-0001" is a legal-looking number for a document
+			// that has none. The M5 review found this error discarded.
+			return err
+		}
 		// Drawn on this transaction's connection: a number allocated outside the
 		// transaction would survive a failed issue as a gap (see
 		// txSequencerKey).
@@ -409,6 +442,27 @@ func Issue(ctx context.Context, db *sql.DB, alloc *invoice.Allocator, id int64) 
 	}
 	return number, nil
 }
+
+// checkLinesComputable reports whether an invoice's stored lines produce totals at
+// all — no overflow and no line over money.MaxLineTotalCents. It is what Issue runs
+// before making a document permanent.
+func checkLinesComputable(lines []InvoiceLine) error {
+	arith := make([]invoice.Line, 0, len(lines))
+	for _, l := range lines {
+		arith = append(arith, l.invoiceLine())
+	}
+	// Both GST modes are checked: a line can be under the cap for one and over for
+	// the other? No — the cap is on the line total, which does not depend on the
+	// mode. Registered is checked because it is the stricter arithmetic.
+	if _, err := invoice.ComputeTotals(arith, true); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvoiceNotComputable, err)
+	}
+	return nil
+}
+
+// ErrInvoiceNotComputable means an invoice's stored lines cannot produce totals, so
+// issuing it would make an unreadable document permanent.
+var ErrInvoiceNotComputable = errors.New("store: this invoice's totals cannot be computed, so it cannot be issued")
 
 // Void cancels an issued invoice, keeping its number and its record (F4.8).
 //
@@ -675,6 +729,9 @@ func ListInvoices(ctx context.Context, db *sql.DB, opts ListInvoicesOptions, gst
 		clauses = append(clauses, "i.issued_at IS NOT NULL")
 	}
 	if s := strings.TrimSpace(opts.Search); s != "" {
+		if len(s) > MaxSearchLen {
+			return nil, &ValidationError{Field: "q", Message: fmt.Sprintf("Search must be %d characters or fewer.", MaxSearchLen)}
+		}
 		pattern := "%" + escapeLike(s) + "%"
 		clauses = append(clauses, `(i.number LIKE ? ESCAPE '\' OR i.customer_id IN (SELECT id FROM customers WHERE name LIKE ? ESCAPE '\'))`)
 		args = append(args, pattern, pattern)

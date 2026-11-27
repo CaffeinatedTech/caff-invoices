@@ -405,11 +405,19 @@ immutability bypass, number allocation under failure/retry, IDOR (fetching anoth
 customer's invoice by id — there is one user, but the pattern still matters for
 correctness), and void-then-reissue number handling.
 
+- [x] **Adversarial review run and resolved.** `docs/reviews/M5-invoices.md`; two
+  blocker-class money defects found and fixed with tests that fail when the fix is
+  reverted (a mis-typed price became `$0.00` and could be issued; the per-line cap was
+  enforced only on the read path, so a fat-fingered price made every invoice screen 500
+  with no way to correct it), plus four should-fix/note findings. Two accepted in writing.
+  `PROGRESS.md` records which of my own mutation-audit rows missed them and why.
+
 **Known gaps, recorded rather than claimed:** the concurrency test proves gaplessness but
 cannot detect a non-atomic increment, because `inTx` takes `BEGIN IMMEDIATE` and
 serialises writers. `UPDATE ... RETURNING` is kept for correctness without relying on that
-mode, and the test does not claim more than it shows. See `PROGRESS.md` for the mutation
-audit, including that survivor.
+mode, and the test does not claim more than it shows — the reviewer independently agreed,
+and added that relaxing the mode makes a read-then-write fail with `database is locked`
+rather than duplicate numbers. See `PROGRESS.md` for both mutation audits.
 
 ## Milestone 6 — PDF invoices
 

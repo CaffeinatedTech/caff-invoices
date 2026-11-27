@@ -52,6 +52,15 @@ type invoiceEditor struct {
 	Message string
 	Error   string
 
+	// Invalid reports that at least one submitted row did not parse. The handler
+	// must refuse to save while it is set, because the parsed line list is then
+	// incomplete — saving it would store a document the owner did not write.
+	Invalid bool
+	// LinesError is a problem with the line items as a whole (a total that cannot
+	// be computed), as opposed to one field. It is rendered above the table, because
+	// an error a page does not show is the same as no error.
+	LinesError string
+
 	// Totals are computed server-side from Lines, never posted (F4.4).
 	Totals editorTotals
 	// GSTRegistered drives the GST caption (F5a).
@@ -227,15 +236,29 @@ func (s *Server) editorInput(r *http.Request) (store.InvoiceDraftInput, invoiceE
 			continue // a blank row the user added and left alone
 		}
 		line := store.InvoiceLineInput{Description: row.Description, Treatment: invoice.Treatment(row.Treatment)}
+		// A row that does not parse is NOT added to the input and NOT silently
+		// dropped either: the error is recorded, the row is marked invalid, and
+		// the handler refuses to save. Appending the zero value here was a real
+		// defect (found by the M5 review): a mis-typed price like "1,50" became a
+		// legal $0.00 line, the draft saved, and it could be issued as a $0.00
+		// invoice with no error anywhere. money.Parse refuses the value; the only
+		// correct response to a refusal is to stop, not to substitute zero.
+		parsed := true
 		if q, err := money.ParseQuantity(row.Quantity); err == nil {
 			line.Quantity = q
 		} else {
 			model.Errors[fmt.Sprintf("line_%d_quantity", i+1)] = "That is not a quantity."
+			parsed = false
 		}
 		if p, err := money.Parse(row.UnitPrice); err == nil {
 			line.UnitPrice = p
 		} else {
-			model.Errors[fmt.Sprintf("line_%d_unit_price", i+1)] = "That is not an amount."
+			model.Errors[fmt.Sprintf("line_%d_unit_price", i+1)] = "That is not an amount. Write it like 110.00 or 1,234.56."
+			parsed = false
+		}
+		if !parsed {
+			model.Invalid = true
+			continue
 		}
 		in.Lines = append(in.Lines, line)
 	}
@@ -266,6 +289,14 @@ func resolveRowErrors(model *invoiceEditor) {
 	}
 }
 
+// unsaveable reports whether the editor may be saved. It is the single place the
+// rule lives, so create, update and the live recalculation cannot disagree.
+func (m invoiceEditor) unsaveable() bool {
+	// LinesError is advisory only: the store produces the authoritative, per-field
+	// message when the draft is saved, and it is a better sentence than this one.
+	return m.Invalid || len(m.Errors) > 0
+}
+
 // finishEditor computes the totals from the rows as typed, marking the model
 // invalid if any row did not parse. The parse errors are already in Errors; this
 // only decides whether the totals may be shown.
@@ -287,8 +318,15 @@ func (s *Server) finishEditor(model *invoiceEditor) {
 	}
 	totals, err := invoice.ComputeTotals(lines, s.cfg.GSTRegistered)
 	if err != nil {
-		// An overflow or an over-cap line: the figures are not showable, and the
-		// refusal is the field error the store would give anyway.
+		// An overflow or an over-cap line: the figures are not showable. This is the
+		// *live* recalculation's guard, so it must be quiet about the raw error —
+		// a user typing a price should read "that is over the limit for one line",
+		// not "money: $10,000,000,000.01 is beyond the …". The store's message is the
+		// human one, and it is reached on save; here the row is simply marked.
+		// Invalid is deliberately NOT set: the store re-checks on save and its
+		// message names the line and the limit, which is better than this sentence.
+		// Setting it here would refuse before the store could explain itself.
+		model.LinesError = "One of these lines is too large to total. Check the quantities and prices."
 		model.Totals = editorTotals{GSTLabel: invoice.GSTLabel(s.cfg.GSTRegistered)}
 		return
 	}

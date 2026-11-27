@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -867,5 +868,169 @@ func TestIssueFromAnEmptyCounterRow(t *testing.T) {
 	_, err := (invoiceSequencer{ex: db}).NextSeq(ctx)
 	if err == nil {
 		t.Fatal("NextSeq() with no counter row succeeded, want an error")
+	}
+}
+
+// TestTheLineCountIsCapped is the M5 review's N2: maxInvoiceLines existed with no
+// test, so removing it survived the suite. The cap is the only bound on the per-row
+// work derive() does for a list, so it is worth a two-line test.
+func TestTheLineCountIsCapped(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	line := func(i int) InvoiceLineInput {
+		return InvoiceLineInput{Description: "line", Quantity: money.Qty(1), UnitPrice: money.Cents(100 + i), Treatment: invoice.TreatmentGST}
+	}
+	atLimit := make([]InvoiceLineInput, 0, maxInvoiceLines)
+	for i := 0; i < maxInvoiceLines; i++ {
+		atLimit = append(atLimit, line(i))
+	}
+
+	in := InvoiceDraftInput{CustomerID: cust, IssueDate: sydDate(t, 2026, 11, 27), DueDate: sydDate(t, 2026, 12, 11)}
+	in.Lines = atLimit
+	id, err := CreateDraft(ctx, db, in)
+	if err != nil {
+		t.Fatalf("CreateDraft(%d lines) error = %v; the maximum must be allowed", maxInvoiceLines, err)
+	}
+	inv, err := GetInvoice(ctx, db, id, true)
+	if err != nil {
+		t.Fatalf("GetInvoice() error = %v", err)
+	}
+	if len(inv.Lines) != maxInvoiceLines {
+		t.Errorf("stored %d lines, want %d", len(inv.Lines), maxInvoiceLines)
+	}
+
+	over := InvoiceDraftInput{CustomerID: cust, IssueDate: sydDate(t, 2026, 11, 27), DueDate: sydDate(t, 2026, 12, 11)}
+	over.Lines = append(append([]InvoiceLineInput{}, atLimit...), line(0))
+	var ve *ValidationError
+	if _, err := CreateDraft(ctx, db, over); !errors.As(err, &ve) {
+		t.Fatalf("CreateDraft(%d lines) = %v, want a validation error", maxInvoiceLines+1, err)
+	}
+}
+
+// TestTheSearchLengthIsCapped is the M5 review's N4: a 100 KB query string hit SQLite's
+// LIKE-pattern limit and became a 500.
+func TestTheSearchLengthIsCapped(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	minimalCustomer(t, db, "Acme Welding")
+
+	long := strings.Repeat("a", MaxSearchLen+1)
+	var ve *ValidationError
+	if _, err := ListInvoices(ctx, db, ListInvoicesOptions{Search: long}, true); !errors.As(err, &ve) {
+		t.Fatalf("ListInvoices(100KB search) = %v, want a validation error", err)
+	}
+	if _, err := ListInvoices(ctx, db, ListInvoicesOptions{Search: strings.Repeat("a", MaxSearchLen)}, true); err != nil {
+		t.Fatalf("ListInvoices(at the limit) = %v, want success", err)
+	}
+}
+
+// TestIssueRefusesALineItCannotTotal is the M5 review's N3: a row written before the
+// boundary enforced the cap must not become a permanent, unreadable document.
+func TestIssueRefusesALineItCannotTotal(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	id := newDraft(t, db, cust)
+
+	// Smuggle an over-cap price past the Go boundary the way a pre-fix row would have
+	// got there; the schema's >= 0 check does not bound the value.
+	if _, err := db.Exec(`UPDATE invoice_lines SET unit_price_cents = ? WHERE invoice_id = ?`, int64(money.MaxLineTotalCents)+1, id); err != nil {
+		t.Fatalf("update line: %v", err)
+	}
+	if _, err := Issue(ctx, db, newAllocator(t, db), id); !errors.Is(err, ErrInvoiceNotComputable) {
+		t.Fatalf("Issue() error = %v, want ErrInvoiceNotComputable", err)
+	}
+	if next := func() int64 { n, _ := NextInvoiceSequence(ctx, db); return n }(); next != 1 {
+		t.Errorf("counter = %d, want 1: a refused issue must not burn a number", next)
+	}
+}
+
+// TestIssueRefusesACorruptIssueDate is the M5 review's F2: the parseDate error was
+// discarded, so a corrupt date rendered a number with a year segment of 1.
+func TestIssueRefusesACorruptIssueDate(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	id := newDraft(t, db, cust)
+
+	if _, err := db.Exec(`UPDATE invoices SET issue_date = 'not-a-date' WHERE id = ?`, id); err != nil {
+		t.Fatalf("corrupt the date: %v", err)
+	}
+	if _, err := Issue(ctx, db, newAllocator(t, db), id); err == nil {
+		t.Fatal("Issue() with a corrupt issue_date succeeded, want an error")
+	}
+	var number *string
+	if err := db.QueryRow(`SELECT number FROM invoices WHERE id = ?`, id).Scan(&number); err != nil {
+		t.Fatalf("read number: %v", err)
+	}
+	if number != nil {
+		t.Errorf("a corrupt date still produced the number %q", *number)
+	}
+}
+
+// TestCreateDraftRefusesALineOverTheCap is the write boundary itself, tested at the
+// store rather than through the screens. It exists because the web layer also calls
+// ComputeTotals while rendering, so a screen-level test passes even with the store's
+// check removed — mutation-verified by the orchestrator, which is how this gap showed up.
+func TestCreateDraftRefusesALineOverTheCap(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+
+	for _, tc := range []struct {
+		name   string
+		qty    money.QuantityMilli
+		price  money.Cents
+		refuse bool
+	}{
+		{"exactly the cap", money.Qty(1), money.MaxLineTotalCents, false},
+		{"one cent over", money.Qty(1), money.MaxLineTotalCents + 1, true},
+		{"huge quantity", money.Qty(999999), money.FromDollars(999999), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := CreateDraft(ctx, db, InvoiceDraftInput{
+				CustomerID: cust,
+				IssueDate:  sydDate(t, 2026, 11, 27),
+				DueDate:    sydDate(t, 2026, 12, 11),
+				Lines:      []InvoiceLineInput{{Description: "x", Quantity: tc.qty, UnitPrice: tc.price, Treatment: invoice.TreatmentGST}},
+			})
+			var ve *ValidationError
+			if tc.refuse {
+				if !errors.As(err, &ve) {
+					t.Fatalf("CreateDraft() = %v, want a validation error at the boundary", err)
+				}
+				if ve.Field != "line_1_unit_price" {
+					t.Errorf("refusal names %q, want line_1_unit_price", ve.Field)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CreateDraft() = %v, want success at exactly the cap", err)
+			}
+		})
+	}
+
+	// And crucially: nothing unreadable was written, so the list still works.
+	if _, err := ListInvoices(ctx, db, ListInvoicesOptions{}, true); err != nil {
+		t.Fatalf("ListInvoices() = %v, want the list to keep working", err)
+	}
+}
+
+// TestAnOverCapRowCannotBeScrolledBackIntoAlive: the row a pre-fix database might
+// already hold must not break the list either. It refuses to *render* (which is the
+// honest answer: a total that cannot be computed is not shown) but the list reports it
+// as an error rather than returning 500 with no explanation... see the web test for
+// the page behaviour; here the point is that the store does not silently truncate.
+func TestOverCapRowIsNotSilentlyTruncated(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	id := newDraft(t, db, cust)
+	if _, err := db.Exec(`UPDATE invoice_lines SET unit_price_cents = ? WHERE invoice_id = ?`, int64(money.MaxLineTotalCents)+1, id); err != nil {
+		t.Fatalf("update line: %v", err)
+	}
+	if _, err := GetInvoice(ctx, db, id, true); err == nil {
+		t.Fatal("GetInvoice() returned a silently truncated total for an over-cap row")
 	}
 }

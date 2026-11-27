@@ -8,6 +8,9 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -281,34 +284,85 @@ func TestIsPublicMatchesOnlyTheAllowList(t *testing.T) {
 // nothing in a browser. That is exactly what happened to every confirm dialog (the
 // Archive/Delete/Void buttons fired without asking) and it was only visible in a
 // real browser, because httptest does not enforce CSP.
+//
+// It scans the template *sources* rather than one rendered page, because the M5
+// review showed the cost of the narrower version: the original checked only
+// /customers/{id}, so reintroducing the same bug on the Issue form left the whole
+// suite green. A per-page test is a test that the next page will not be covered by.
 func TestNoInlineEventHandlersAnywhere(t *testing.T) {
-	// Rendered pages, because a template can only be checked by rendering it.
+	root := filepath.Join("..", "..", "web", "templates")
+	paths, err := filepath.Glob(filepath.Join(root, "*.html"))
+	if err != nil {
+		t.Fatalf("glob templates: %v", err)
+	}
+	for _, dir := range []string{"pages", "partials"} {
+		more, err := filepath.Glob(filepath.Join(root, dir, "*.html"))
+		if err != nil {
+			t.Fatalf("glob %s: %v", dir, err)
+		}
+		paths = append(paths, more...)
+	}
+	if len(paths) < 10 {
+		t.Fatalf("found %d templates at %s — the test is not looking at the tree", len(paths), root)
+	}
+
+	// on\w+= catches onsubmit/onclick/onchange/oninput/onload/onerror and any future
+	// one. Comment lines are skipped: prose about the rule is not an attribute, and a
+	// comment mentioning `onsubmit` appears in confirm.html deliberately.
+	attr := regexp.MustCompile(`\bon[a-z]+\s*=`)
+	for _, path := range paths {
+		src, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		for i, line := range strings.Split(string(src), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "{{/*") || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "*") {
+				continue
+			}
+			if attr.MatchString(line) {
+				t.Errorf("%s:%d carries an inline handler, which the CSP blocks: %s", path, i+1, trimmed)
+			}
+		}
+	}
+}
+
+// TestDestructiveFormsCarryAConfirmationMessage checks the other half: every form
+// that voids, deletes or archives must carry the attribute the delegated listener
+// reads. A form that swapped data-confirm for something else would pass the scan
+// above and silently stop asking.
+func TestDestructiveFormsCarryAConfirmationMessage(t *testing.T) {
 	env := newEnv(t)
 	env.createAccount()
 	cookies := env.login()
 	cust := env.seedCustomer("Acme Welding")
-	page := env.do(http.MethodGet, "/customers/"+id64(cust), nil, cookies)
-	if page.Code != http.StatusOK {
-		t.Fatalf("customer detail = %d", page.Code)
-	}
-	body := page.Body.String()
-	for _, handler := range []string{" onsubmit=", " onclick=", " onchange=", " onload=", " onerror="} {
-		if strings.Contains(body, handler) {
-			t.Errorf("the rendered page carries an inline handler (%q), which the CSP blocks", strings.TrimSpace(handler))
+
+	// A draft and an issued invoice, so both the draft controls and the void form
+	// are on a rendered page.
+	draft := lastPathID(t, env.createDraftThroughTheForm(cookies, cust, "Welding", "1", "110.00").Header().Get("Location"))
+	issued := lastPathID(t, env.createDraftThroughTheForm(cookies, cust, "Welding", "1", "110.00").Header().Get("Location"))
+	env.postC("/invoices/"+id64(issued)+"/issue", nil, cookies)
+
+	for _, tc := range []struct {
+		page     string
+		mustHave []string
+	}{
+		{"/customers/" + id64(cust), []string{`data-confirm="Delete this customer permanently`, `data-confirm="Archive this customer`}},
+		{"/invoices/" + id64(draft), []string{`data-confirm="Issue this invoice`, `data-confirm="Delete this draft`}},
+		{"/invoices/" + id64(issued), []string{`data-confirm="Void this invoice`}},
+	} {
+		body := env.do(http.MethodGet, tc.page, nil, cookies).Body.String()
+		for _, want := range tc.mustHave {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s does not carry %s, so that button does not ask", tc.page, want)
+			}
 		}
 	}
-	// And the destructive buttons still carry their confirmation, via the attribute
-	// the delegated listener reads.
-	if !strings.Contains(body, "data-confirm=") {
-		t.Error("the destructive forms lost their confirmation entirely")
-	}
-	// The listener that makes data-confirm work is served.
-	if rec := env.do(http.MethodGet, "/static/app.js", nil, nil); rec.Code != http.StatusOK {
-		t.Errorf("/static/app.js = %d, want 200: without it nothing asks before deleting", rec.Code)
-	}
-	// And the shell loads it.
-	if !strings.Contains(body, `/static/app.js`) {
-		t.Error("the layout does not load the confirmation script")
+
+	// And the listener that reads the attribute is served.
+	js := env.do(http.MethodGet, "/static/app.js", nil, nil).Body.String()
+	if !strings.Contains(js, "data-confirm") {
+		t.Error("/static/app.js does not read data-confirm, so nothing asks before deleting")
 	}
 }
 

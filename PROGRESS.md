@@ -1470,3 +1470,55 @@ was never touched)
 - M5's review, then M6 (PDF): the ADR-003 spike, byte-identical re-render, and the
   `pdfinfo` validity check. The GST/heading split and the payment-details block are
   already computed and tested here, so M6 renders rather than decides.
+
+### M5 review — two blockers, both real, both on the money path
+
+`docs/reviews/M5-invoices.md`. The reviewer had a shell this time and used it: 21
+mutations in a `/tmp` copy, a live server, and reproductions rather than readings. It
+found two blocker-class defects that my own 17-row mutation audit had missed, and in both
+cases the reason I missed them is worth recording.
+
+**F1 — a mis-typed price became `$0.00`, silently, and could be issued.** `money.Parse`
+refused `1,50`; `editorInput` recorded the error and *then* appended the zero-value line.
+`$0.00` is a legal price, so nothing downstream could tell "the owner quoted nothing" from
+"the owner's digits did not parse". Reproduced end to end: `1,50` → `303` → draft → issue
+→ `INV-2026-0001 total=$0.00 status=paid`. My tests never caught it because the only
+malformed-value test used a bad *quantity*, which the store does reject — the price path
+was untested in the one direction that mattered.
+
+**F3 — the cap was enforced only where a total is displayed.** `CheckLineTotal` lived in
+`ComputeTotals`, the read path. So `10000000000.01` at quantity 1 was accepted, numbered,
+immutable, and then made `/invoices`, `/customers/{id}` and every status filter return
+**500**, with no route in the app able to correct or delete it. The M5 PROGRESS entry
+above is headed "Money cap, closing M3's F1 properly" and that claim was half true: it
+closed the *sum*, not the *boundary*.
+
+**The trap, which I fell into and then out of.** My first test for F3 was a screen-level
+one, and it **survived the mutation** — because the web layer also calls `ComputeTotals`
+while rendering, so a page test passes with the store's check removed. The test that
+matters is `TestCreateDraftRefusesALineOverTheCap` at the store. This is the same lesson
+as the LIKE-wildcard test in M4: a test at the wrong layer proves nothing about the layer
+the bug is in.
+
+Also fixed: `void` was **unreachable from the UI** (the form rendered a button with no
+reason field, so the only Void always failed and cancelling required `curl` — the
+acceptance test POSTed the field directly, so it proved a route the UI never called);
+`Issue` discarded a `parseDate` error and could number a document `INV-1-0001`; the
+inline-handler guard checked one page, so the CSP bug it exists to catch survived on the
+Issue form; a 100 KB `?q=` was a 500; and an unknown `?status=` silently showed the whole
+ledger, making a typo look like a complete list.
+
+Every fix is mutation-verified — I re-broke it in `/tmp` and confirmed the *new* test
+fails. Seven findings fixed, two accepted in writing (the sequencer's untestable atomicity
+claim, which the reviewer independently agreed is honestly documented, and N5's `$0.00` →
+`paid` label, which is a product decision for the owner).
+
+Suite: `go build/vet/gofmt/test/race` clean. Live drill against `make dev` after a
+rebuild — and the rebuild mattered: `//go:embed` bakes the templates into the binary, so
+the first live check ran the *old* code and reported `303`/`500`. After restarting:
+`1,50` → `422 "That is not an amount. Write it like 110.00 or 1,234.56."`,
+`10000000000.01` → `422 "That line comes to $10,000,000,000.01, over the
+$10,000,000,000.00 limit for one line."`, `/invoices` → `200`, void → reachable and it
+works.
+
+**M5 is closed.** M6 (PDF) may start.
