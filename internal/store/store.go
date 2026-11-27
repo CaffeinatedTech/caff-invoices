@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -44,12 +45,26 @@ const (
 // Store is an open encrypted database.
 type Store struct {
 	db *sql.DB
+	// path is the database file this store has open. It is kept so Backup can
+	// refuse to overwrite the live database, which is the one way an operator
+	// command typed in good faith could destroy the ledger.
+	path string
 	// hexKey is the key in the one written form SQLite accepts in a URI. It is
 	// needed for VACUUM INTO, which creates a new encrypted file and therefore
 	// has to be told the key (see Backup). Nothing logs it.
 	hexKey string
 	guard  keyGuard
 }
+
+// String, GoString and LogValue exist so that %v, %#v and an accidental slog
+// call cannot print the key via the unexported hexKey field. Formatting a value
+// from *another* package with %#v prints unexported fields, which is exactly the
+// accident config.Secret already guards against on its side.
+func (s *Store) String() string   { return "store.Store{[redacted key]}" }
+func (s *Store) GoString() string { return "store.Store{[redacted key]}" }
+
+// LogValue implements slog.LogValuer.
+func (s *Store) LogValue() slog.Value { return slog.StringValue("store.Store{[redacted key]}") }
 
 // Open opens the encrypted database in dataDir.
 //
@@ -89,7 +104,7 @@ func open(dataDir string, key []byte, create bool) (*Store, error) {
 		mode = "rwc"
 	}
 
-	s := &Store{hexKey: hex.EncodeToString(key), guard: newKeyGuard(key)}
+	s := &Store{path: path, hexKey: hex.EncodeToString(key), guard: newKeyGuard(key)}
 	db, err := driver.Open(dsn(path, "vfs="+vfsName, "mode="+mode), initConn(key))
 	if err != nil {
 		return nil, s.guard.scrub(err)

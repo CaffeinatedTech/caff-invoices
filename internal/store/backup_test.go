@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -275,6 +276,80 @@ func TestKeyGuardScrubsEveryWrittenForm(t *testing.T) {
 		err := guard.scrub(errors.New("unable to open: hexkey=" + form + ": nope"))
 		if strings.Contains(err.Error(), form) {
 			t.Errorf("scrub() left %q in %q, want it redacted", form, err.Error())
+		}
+	}
+}
+
+// TestBackupRefusesToOverwriteTheLiveDatabase is the review's F1. Backing up onto
+// the live app.db renames a fresh copy over the inode the connection still holds
+// open, leaving a WAL that describes a database no longer at that path. The next
+// start then fails as corrupt, or recovers the wrong pages.
+func TestBackupRefusesToOverwriteTheLiveDatabase(t *testing.T) {
+	dir := t.TempDir()
+	key := testKey(t)
+	backupStore(t, dir, key)
+
+	st, err := Open(dir, key)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer st.Close()
+
+	live := filepath.Join(dir, "app.db")
+	before, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, dest := range []string{
+		live,
+		live + "-wal",
+		live + "-shm",
+		filepath.Join(dir, ".", "app.db"),
+		filepath.Join(dir, "sub", "..", "app.db"),
+	} {
+		t.Run(dest, func(t *testing.T) {
+			if err := st.Backup(context.Background(), dest); err == nil {
+				t.Fatalf("Backup(%q) = nil, want a refusal to overwrite the live database", dest)
+			}
+		})
+	}
+
+	after, err := os.ReadFile(live)
+	if err != nil {
+		t.Fatalf("the live database is gone: %v", err)
+	}
+	if len(before) != len(after) || len(before) == 0 {
+		t.Errorf("live database size changed: %d -> %d", len(before), len(after))
+	}
+	// And the store still works, which is the point.
+	var n int
+	if err := st.DB().QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil {
+		t.Errorf("the store is unusable after the refused backups: %v", err)
+	}
+}
+
+// TestStoreFormattingRedactsTheKey guards against the %#v accident: a value from
+// another package printed with %#v shows unexported fields, and this one holds the
+// key.
+func TestStoreFormattingRedactsTheKey(t *testing.T) {
+	dir := t.TempDir()
+	key := testKey(t)
+	backupStore(t, dir, key)
+	st, err := Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	hexKey := hex.EncodeToString(key)
+	for _, got := range []string{
+		fmt.Sprintf("%v", st),
+		fmt.Sprintf("%#v", st),
+		fmt.Sprintf("%s", st),
+	} {
+		if strings.Contains(got, hexKey) {
+			t.Fatalf("formatting a Store leaks the key: %q", got)
 		}
 	}
 }

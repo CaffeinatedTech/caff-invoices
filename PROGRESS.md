@@ -786,3 +786,38 @@ strictly harder attack than "write to the volume", and it is the one S1 does not
 
 This does **not** upgrade Adiantum to tamper-evident, and the ADR still records the
 `gosqlite.org/vfs/vault` upgrade path. It narrows what the gap means, with evidence.
+
+### M1 review outcome — two dangerous findings, both real, both fixed
+
+`docs/reviews/M1-encryption-and-backup.md`. The reviewer (no shell, so source-trace
+evidence) found 14 items; I reproduced each before acting. Every one is resolved in the
+report's Resolution table.
+
+The two that mattered:
+
+1. **`backup -out /data/app.db` would have destroyed the live database.** `Store` did not
+   keep its own path and `Backup` accepted any destination, so the rename replaced the live
+   inode underneath the open connection while `app.db-wal` still described the old one —
+   the next start then fails as corrupt or recovers the wrong pages. A command an operator
+   could plausibly type while "refreshing a copy". Now refused (cleaned path **and**
+   `os.SameFile`, so `sub/../app.db` and symlinks are caught), with a test over five
+   spellings that also asserts the store still works afterwards.
+2. **The backup script would silently drop the expense receipts.** A `tar ... || tar ...`
+   fallback turned any I/O or permission failure into an archive containing only the
+   database, discarded the error with `2>/dev/null`, printed `uploaded`, and pinged
+   success. Receipts are the ATO five-year records and that directory is normally their
+   only copy. Now a single `tar` with an explicit member list and a `tar -tzf` verification
+   of each member before upload.
+
+Also: the runbook promised a `healthcheck -v` that did not exist, so I implemented it rather
+than rewriting the drill — it prints `schema_version` and per-table row counts, verified
+against the actual restored backup (`customers = 3`, `vendors = 1`, 20 tables, exit 0).
+F12.4/F12.5 in the spec still described `sqlite3 .backup`, which cannot read an encrypted
+database; the spec was the stale side and is corrected. `Store` gained `String`/`GoString`/
+`LogValue` so `%#v` across a package boundary cannot print the key.
+
+The near-miss-key gap is closed with tests on both sides: a key one bit wrong fails with
+`not a database` and leaves the file byte-identical, and a corrupted body page with the
+*correct* key is reported as malformed rather than served. That property is inherited from
+SQLite's header check rather than designed into the VFS, which is why it now has a test
+pinning it to this repo.

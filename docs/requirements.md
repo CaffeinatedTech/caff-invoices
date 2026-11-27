@@ -418,12 +418,15 @@ Explicitly out of scope, and the UI must not ask for them:
   returns non-zero if the key is wrong or the file is damaged. This is what the
   container healthcheck and Coolify's zero-downtime deploy rely on.
 - **F12.4** One binary, subcommands: `serve`, `worker`, `migrate`, `bootstrap-admin`,
-  `healthcheck`, `version`. `worker` runs the scheduler (recurring invoices, email
-  queue, backups if asked) and may run in the same container as `serve` under a small
-  supervisor, or as a second Coolify application using the same image and volume.
-- **F12.5** Backups run as a separate script, not in-process: `sqlite3 .backup` to a
-  staging directory, tar+gzip, upload to the StorJ S3 bucket with `aws s3 cp`, and ping
-  a monitor. **The script never prunes** — backups are retained indefinitely and cleaned
+  `healthcheck` (with `-v` for per-table row counts), `backup`, `version`. `worker` runs
+  the scheduler (recurring invoices, email queue, backups if asked) and may run in the
+  same container as `serve` under a small supervisor, or as a second Coolify application
+  using the same image and volume.
+- **F12.5** Backups run as a separate script, not in-process: **`caff-invoices backup`
+  (a `VACUUM INTO` over the live, keyed connection)** to a staging directory — the stock
+  `sqlite3 .backup` cannot read an Adiantum-encrypted database, so the copy has to come
+  from the binary — then tar+gzip, upload to the StorJ S3 bucket with `aws s3 cp`, and
+  ping a monitor. **The script never prunes** — backups are retained indefinitely and cleaned
   up manually (ADR-009). There is no `RETENTION_DAYS` and no `aws s3 rm` in the script.
   Follow `runbooks/backup-restore.md`.
 - **F12.6** Deployment: one container image to a private registry, run on Coolify, non-root,

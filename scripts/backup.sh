@@ -82,8 +82,23 @@ if [ ${#stray_statements[@]} -gt 0 ]; then
 fi
 
 # --- 3. archive -----------------------------------------------------------------
-tar -czf "${STAGE}/${ARCHIVE}" -C "${STAGE}" app.db blobs 2>/dev/null \
-    || tar -czf "${STAGE}/${ARCHIVE}" -C "${STAGE}" app.db
+# One tar invocation with an explicit member list, not a "try with blobs, fall back
+# to app.db only" pair. The fallback form was actively dangerous: any tar failure
+# with blobs present (I/O error, a full staging disk, an unreadable receipt) would
+# quietly produce an archive with no receipts, print "uploaded", and ping success.
+# Receipts are ATO five-year records (S11) and this directory is normally their
+# only copy, so a tar failure must fail the backup, not shrink it.
+members=(app.db)
+if [ -d "${STAGE}/blobs" ]; then
+    members+=(blobs)
+fi
+tar -czf "${STAGE}/${ARCHIVE}" -C "${STAGE}" "${members[@]}"
+
+# Prove the archive contains what it was supposed to, before it is uploaded. A
+# tar that exits 0 but wrote a truncated archive is the other silent shape.
+for member in "${members[@]}"; do
+    tar -tzf "${STAGE}/${ARCHIVE}" "${member}" >/dev/null
+done
 
 # --- 4. upload ------------------------------------------------------------------
 # AWS CLI config: newer versions fail against StorJ on checksum negotiation

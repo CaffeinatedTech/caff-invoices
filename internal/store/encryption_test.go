@@ -434,3 +434,123 @@ func TestOpenHandlesAPathWithSpaces(t *testing.T) {
 		t.Errorf("Check() error = %v, want a usable database", err)
 	}
 }
+
+// TestNearMissKeyFailsClosed pins a property this codebase inherits rather than
+// designs: Adiantum is length-preserving with no MAC, so a key one bit wrong
+// decrypts to garbage without the VFS erroring. What catches it is SQLite's
+// header check — the first 16 bytes must read "SQLite format 3\x00" — so a
+// near-miss key is refused with a probability of false-pass around 2^-128, plus
+// the page-size and reserved-byte fields.
+//
+// It is tested because the interesting mistake is not "a completely different
+// key", it is one digit wrong in a .env, and because a future change to how the
+// header is handled could move this guarantee without anything going red.
+func TestNearMissKeyFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	key := testKey(t)
+
+	st, err := Create(dir, key)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := st.DB().Exec("CREATE TABLE t (x TEXT)"); err != nil {
+		t.Fatalf("CREATE TABLE error = %v", err)
+	}
+	if _, err := st.DB().Exec("INSERT INTO t (x) VALUES (?)", marker); err != nil {
+		t.Fatalf("INSERT error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	dbPath := filepath.Join(dir, dbFileName)
+	before, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		index int
+		mask  byte
+	}{
+		{"low bit of the first byte", 0, 0x01},
+		{"low bit of the last byte", len(key) - 1, 0x01},
+		{"high bit of a middle byte", len(key) / 2, 0x80},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			near := make([]byte, len(key))
+			copy(near, key)
+			near[tc.index] ^= tc.mask
+
+			got, err := Open(dir, near)
+			if err == nil {
+				var n int
+				qerr := got.DB().QueryRow("SELECT count(*) FROM t").Scan(&n)
+				got.Close()
+				t.Fatalf("Open() with a near-miss key succeeded and queried (err=%v, n=%d); want a refusal", qerr, n)
+			}
+			if !strings.Contains(err.Error(), "not a database") {
+				t.Errorf("Open() error = %v, want it to report the file is not a database", err)
+			}
+
+			after, rerr := os.ReadFile(dbPath)
+			if rerr != nil {
+				t.Fatalf("the database file is gone after a wrong-key attempt: %v", rerr)
+			}
+			if !bytes.Equal(before, after) {
+				t.Error("a wrong-key open modified the database file")
+			}
+		})
+	}
+}
+
+// TestCorruptedBodyPageIsDetected covers the other half of the no-MAC caveat:
+// with the *correct* key, a corrupted data page must be reported rather than
+// served as plausible values. Page 1 is left intact so the header check cannot
+// mask the result.
+func TestCorruptedBodyPageIsDetected(t *testing.T) {
+	dir := t.TempDir()
+	key := testKey(t)
+
+	st, err := Create(dir, key)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := st.DB().Exec("CREATE TABLE t (x TEXT)"); err != nil {
+		t.Fatalf("CREATE TABLE error = %v", err)
+	}
+	for i := 0; i < 50; i++ {
+		if _, err := st.DB().Exec("INSERT INTO t (x) VALUES (?)", strings.Repeat("payload", 20)); err != nil {
+			t.Fatalf("INSERT %d error = %v", i, err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	dbPath := filepath.Join(dir, dbFileName)
+	b, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	if len(b) < 2*4096 {
+		t.Fatalf("database is only %d bytes, too small to corrupt a body page", len(b))
+	}
+	b[len(b)/2] ^= 0xFF
+	if err := os.WriteFile(dbPath, b, 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	got, err := Open(dir, key)
+	if err != nil {
+		// Failing at open is also acceptable: the header read can reach the
+		// damaged page on a larger page-size probe.
+		return
+	}
+	defer got.Close()
+	var n int
+	if err := got.DB().QueryRow("SELECT count(*) FROM t").Scan(&n); err == nil {
+		t.Fatalf("a corrupted body page was read successfully (count=%d); want a malformed-image error", n)
+	}
+}

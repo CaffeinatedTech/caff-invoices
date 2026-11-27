@@ -6,11 +6,41 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 )
 
 // backupMode is 0600, not the 0644 that VACUUM INTO writes by default: the
 // destination holds the entire financial history.
 const backupMode = 0o600
+
+// refuseLiveDatabase rejects a destination that is the database this store has
+// open, or one of its sidecars.
+//
+// Without it, `backup -out /data/app.db` renames a fresh copy over the live inode
+// while the connection keeps writing to the unlinked original, leaving app.db-wal
+// describing a database that is no longer at that path. The next start then fails
+// as "file is not a database", or worse, recovers pages from a mismatched WAL.
+// The blast radius is the whole ledger, so it is refused rather than documented.
+//
+// Both spellings are checked: a cleaned path comparison catches `./x/../app.db`,
+// and os.SameFile catches a symlink or hard link once the destination exists.
+func (s *Store) refuseLiveDatabase(destPath string) error {
+	if s.path == "" {
+		return nil
+	}
+	dest := filepath.Clean(destPath)
+	for _, live := range []string{s.path, s.path + "-wal", s.path + "-shm"} {
+		if dest == filepath.Clean(live) {
+			return fmt.Errorf("store: refusing to overwrite the live database %s with a backup", live)
+		}
+	}
+	if destInfo, err := os.Stat(dest); err == nil {
+		if liveInfo, err := os.Stat(s.path); err == nil && os.SameFile(destInfo, liveInfo) {
+			return fmt.Errorf("store: refusing to overwrite the live database %s with a backup", s.path)
+		}
+	}
+	return nil
+}
 
 // Backup writes a consistent, encrypted copy of the live database to destPath
 // (F12.5, ADR-002). It is the in-process half of `scripts/backup.sh`: copying
@@ -32,6 +62,9 @@ const backupMode = 0o600
 func (s *Store) Backup(ctx context.Context, destPath string) error {
 	if destPath == "" {
 		return errors.New("store: backup destination is empty")
+	}
+	if err := s.refuseLiveDatabase(destPath); err != nil {
+		return err
 	}
 
 	// VACUUM INTO refuses an existing file, so a temporary left behind by a

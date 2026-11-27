@@ -80,7 +80,7 @@ Module path: `github.com/CaffeinatedTech/caff-invoices`.
 
 ```
 cmd/caff-invoices/        main + subcommands (serve, worker, migrate, bootstrap-admin,
-                          healthcheck, version)
+                          healthcheck, backup, version)
 internal/config/          env loading + validation
 internal/store/           DB open (encryption), migrate, one file per aggregate
 internal/store/migrations embedded .sql
@@ -190,6 +190,8 @@ go run ./cmd/caff-invoices bootstrap-admin       # create the single account (pa
 go run ./cmd/caff-invoices serve                 # HTTP server
 go run ./cmd/caff-invoices worker                # scheduler: recurring invoices, email queue
 go run ./cmd/caff-invoices healthcheck           # decrypting DB read; exit 0/1 for HEALTHCHECK
+go run ./cmd/caff-invoices healthcheck -v        # + schema version and per-table row counts
+go run ./cmd/caff-invoices backup -out /tmp/b.db # consistent copy (VACUUM INTO, keyed)
 go run ./cmd/caff-invoices version
 tailwindcss -i web/input.css -o web/static/app.css --minify   # build CSS
 docker build -t caff-invoices:dev .

@@ -100,12 +100,13 @@ mkdir -p /tmp/restore && tar -xzf /tmp/<archive> -C /tmp/restore
 #    `healthcheck` takes the data directory from the environment only (F12.1: no
 #    config file, no flags that duplicate env), so point it at the scratch dir:
 CAFF_DATA_DIR=/tmp/restore CAFF_DB_KEY=... ./caff-invoices healthcheck; echo $?   # want 0
-#    Then compare row counts. There is deliberately no `sqlite3` step anywhere in
-#    this drill: the file is ciphertext to anything without the key, so a plain
-#    sqlite3 invocation would fail confusingly (or worse, create an empty file).
 CAFF_DATA_DIR=/tmp/restore CAFF_DB_KEY=... ./caff-invoices healthcheck -v
-#    -v additionally prints per-table row counts so they can be compared with the
-#    numbers written down before the drill.
+#   -v additionally prints the schema version and one row count per table, which is
+#   the sqlite3-free way to compare against the numbers written down before the
+#   drill. Verified working against a restored archive (see the executed drill).
+#   There is deliberately no `sqlite3` step anywhere in this drill: the file is
+#   ciphertext to anything without the key, so a plain sqlite3 invocation would fail
+#   confusingly — or, worse, create an empty database beside the real one.
 
 # 4. Prove a WRONG key fails closed (does not silently create an empty DB)
 CAFF_DATA_DIR=/tmp/restore CAFF_DB_KEY=0000... ./caff-invoices healthcheck; echo $?  # want non-zero
