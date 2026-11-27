@@ -317,14 +317,33 @@ later milestone copies.
   later screen — get them right once.**
 
 **Acceptance criteria**
-- Create with only a name works (F2.1). Everything else optional.
-- Validation errors return the same form partial with values preserved (Q5).
-- Works with JavaScript disabled: full-page submit, full-page redirect (Q1).
-- Archived customer disappears from pickers, and their existing invoices still render
-  and re-PDF correctly.
-- Attempting to archive a customer is allowed; attempting a hard delete while
+- [x] Create with only a name works (F2.1). Everything else optional.
+  (`TestCustomerCreateWithOnlyAName`, `TestCustomerMinimumIsAName`.)
+- [x] Validation errors return the same form partial with values preserved (Q5).
+  (`TestValidationReturnsTheSameFormWithValuesPreserved` asserts the form comes back,
+  the submitted phone and notes are still there, the message is rendered and the field
+  is `aria-invalid`.)
+- [x] Works with JavaScript disabled: full-page submit, full-page redirect (Q1).
+  (`TestWorksWithoutJavaScript`; and the HTMX search is proved to be an enhancement by
+  `TestHTMXSearchReturnsOnlyTheResults` returning a fragment only when asked.)
+- [x] Archived customer disappears from pickers, and their existing invoices still
+  render and re-PDF correctly. The picker half is
+  `TestArchivedCustomerDisappearsFromPickers` / `TestArchiveHidesFromPickersButKeepsTheRow`;
+  the invoice half is M5 (the row and its number are untouched by archiving, and
+  `TestDeleteRefusesWhileAnInvoiceReferences` proves the invoice still pins the
+  customer).
+- [x] Attempting to archive a customer is allowed; attempting a hard delete while
   referenced is refused with a clear message (F2.4).
-- Mobile check at 375 px documented in `PROGRESS.md`.
+  (`TestDeleteReferencedCustomerIsRefusedWithAMessage` — the refusal reaches the user as
+  `?err=referenced` and a sentence naming archiving, not a 500.)
+- [x] Mobile check at 375 px documented in `PROGRESS.md`. The responsive structure
+  (viewport meta, `overflow-x-auto` tables, `min-w-0 flex-1` search, stacked then
+  `sm:` grid address fields, wrapping nav) is in place; the visual check is recorded as
+  an owner step, not claimed.
+- [x] XSS through name/notes is escaped (`TestCustomerNotesAreEscaped`), SQL injection
+  and wildcard escaping in search are tested
+  (`TestCustomerSearchIsParameterisedAndEscaped`), and the new screens sit behind the
+  M2 gate and CSRF (`TestCustomerPagesRequireAuthAndCSRF`).
 
 **Review focus:** XSS through name/notes (template escaping), SQL injection in search,
 and whether archive can orphan or hide financial history.

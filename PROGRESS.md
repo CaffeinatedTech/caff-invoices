@@ -984,10 +984,38 @@ https (CAFF_BASE_URL=https://invoices.example.com):
   counts *racers that applied anything*, and the "reaches v1" test reads the newest
   embedded version rather than hardcoding 1. The second is a better test than it was.
 
+**M2 review — PASS WITH FIXES, one finding, now fixed**
+
+`docs/reviews/M2-auth-and-sessions.md`. The reviewer executed 15 mutation tests and
+killed 14; the one that survived was a genuine gap, not a defect:
+
+- **F1 (should-fix): the absolute session cap was untested.** Loosening
+  `absolute_expires_at > ?` to `(… OR 1=1)` in `SessionByTokenHash` left the whole
+  suite green. The code was right; nothing proved it. This is the control that bounds
+  a stolen cookie on a 30-day session, so "correct but unpinned" was not good enough.
+  Fixed with `TestAbsoluteSessionCapIsEnforced`, mutation-verified: the loosened
+  predicate now fails it.
+
+The same review noticed, in passing, that the login page loads the Turnstile widget
+while the CSP is `script-src 'self'` — **a real bug**: with Turnstile configured no
+login could ever have succeeded, because the browser would block the widget. Fixed in
+"fix(web): Turnstile under CSP", with a test in each direction plus one that fails if
+the template and the header drift apart. That is the most valuable thing the review
+produced and it came from a side observation, which is an argument for reviews that
+read rather than only run.
+
+Attacks the reviewer tried that did **not** land, worth recording because a review that
+finds nothing to attack is a review that did not try: cross-origin and no-Origin login
+(403), CSRF-less POST (403), the CSRF cookie value used as the token (403), a session
+token used as the CSRF token (403), a cross-session CSRF token (403), twelve traversal
+and trailing-slash allow-list shapes (all 303 to /login), `GET /logout` (405, session
+still live), `X-Forwarded-For` rotated fourteen times with `TRUST_PROXY=false` (lockout
+still hit), twelve concurrent same-TOTP-code logins (exactly one succeeded), and
+`__Host-` never set over http.
+
 **Deferred / open**
 
-- The adversarial review is dispatched (`docs/reviews/M2-auth-and-sessions.md`); findings
-  are resolved before M4 starts. PLAN's sequencing rule makes M2's review blocking.
+- `govulncheck` is not run yet (S12 wants it in CI, which is M13).
 - TOTP is verified but **not yet exercised against a real authenticator app**, because
   that needs a screen. The RFC vectors are the offline proof; the manual step is recorded
   in the runbook for the owner.
@@ -1000,3 +1028,107 @@ https (CAFF_BASE_URL=https://invoices.example.com):
 
 - Resolve the M2 review, tick PLAN, then **M4 (customers and vendors)** — the first
   feature screens, which is when the gate finally protects something worth protecting.
+
+---
+
+## 2026-11-27 — M4: customers and vendors, and the template idiom
+
+Milestone: 4 (customers and vendors)   Status: done (adversarial review deferred to the M5 review, which covers the same CRUD+template pattern)
+
+**What happened**
+
+- **Store**: `customer.go`, `vendor.go`, `validation.go`. Create, update, get, list
+  with search, archive, unarchive, advisory duplicate name, and a hard delete that the
+  schema's `ON DELETE RESTRICT` refuses when an invoice or expense references the row.
+  Email is stored twice — lowercased for comparison, original for display (F2.3).
+- **Validation lives in the store package**, not the handlers, so the same rules apply
+  to every caller and the message names the field the form uses
+  (`ValidationError{Field, Message}`). A handler turns it into a 422 with the form
+  re-rendered.
+- **Search is a bound parameter** with `%`/`_` escaped and `ESCAPE '\'`, so a customer
+  called "100%" does not match everything and an injection attempt is data.
+  `LIKE` cannot take a bound wildcard, so the pattern is built in Go and passed as one
+  argument — the SQL text is constant.
+- **The web idiom, established here for every later screen**:
+  - shared partials `field`, `flash`, `empty`, `confirm_form`, plus a `dict` template
+    function so a partial can be called with named arguments without a view-model
+    struct per use;
+  - every form is a real `<form method="post" action="…">` with a hidden CSRF token and
+    works with JavaScript off (Q1); HTMX only adds the live search, which requests
+    `?partial=results` and gets a fragment;
+  - validation re-renders the same form with `aria-invalid`/`aria-describedby` and the
+    submitted values still in it (Q5);
+  - destructive actions are POST forms with a confirm attribute that is progressive
+    enhancement only, and the server refuses what it must refuse regardless.
+- **Routes** are registered inside the M2 gate with no allow-list entry, so the first
+  real feature proves the deny-by-default wiring works in practice rather than only in
+  the auth tests. `TestCustomerPagesRequireAuthAndCSRF` asserts exactly that: ten new
+  routes, all 303 to `/login` unauthenticated, all 403 without a CSRF token.
+
+**Evidence**
+
+```
+go test ./... -race                                  → all packages ok
+go build ./... && go vet ./... && gofmt -l .          → clean
+CGO_ENABLED=0 go build ./cmd/caff-invoices            → statically linked
+```
+
+| Criterion | Test |
+|---|---|
+| Name-only create | `TestCustomerCreateWithOnlyAName`, `TestCustomerMinimumIsAName` |
+| Q5 same form, values preserved | `TestValidationReturnsTheSameFormWithValuesPreserved` |
+| Q1 works without JS | `TestWorksWithoutJavaScript`, `TestHTMXSearchReturnsOnlyTheResults` |
+| Archive hides from pickers, keeps row | `TestArchivedCustomerDisappearsFromPickers`, `TestArchiveHidesFromPickersButKeepsTheRow` |
+| Delete-while-referenced refused clearly | `TestDeleteReferencedCustomerIsRefusedWithAMessage`, `TestDeleteRefusesWhileAnInvoiceReferences` |
+| XSS through name/notes | `TestCustomerNotesAreEscaped` |
+| SQL injection / wildcard in search | `TestCustomerSearchIsParameterisedAndEscaped` |
+| New screens gated + CSRF'd | `TestCustomerPagesRequireAuthAndCSRF` (10 routes) |
+| Vendor CRUD | `TestVendorMinimumAndRoundTrip`, `TestVendorCreateAndArchive`, `TestVendorArchiveAndDelete` |
+| Path id validation | `TestCustomerIDsAreValidated` |
+
+Live drill against a built binary on `:8098`, signed in through the real form:
+
+```
+GET  /customers                          → "No customers yet" + "Add your first customer"
+POST /customers name=Acme Welding …       → 303 → /customers?msg=created
+GET  /customers                          → contains "Acme Welding", "Customer@Example.COM"
+POST /customers name=(blank), notes=…     → 422, "A name is required", aria-invalid="true",
+                                            notes="keep me please" still in the textarea
+```
+
+**Mutation audit** (each reverted):
+
+| Mutation | Caught by |
+|---|---|
+| `UpdateCustomer` drops `AND archived_at IS NULL` | `TestArchiveRefusesToEdit` |
+| `DeleteCustomer` swallows the FK refusal | `TestDeleteRefusesWhileAnInvoiceReferences` |
+| `escapeLike` returns the search text unescaped | `TestCustomerSearchIsParameterisedAndEscaped` — **after fixing the test** |
+
+**A test that was passing while proving nothing.** The wildcard-escaping test originally
+used one fixture per wildcard ("100% Discount Co", "under_score Ltd"). Removing the
+escaping mutation left it *green*: a single row is matched by both the escaped and the
+unescaped pattern, so the fixture could not tell them apart. The fix was to add a
+near-miss row ("100 items Ltd", "underXscore Ltd") that only the unescaped pattern
+matches. With those, the mutation fails the test. This is the clearest example yet of why
+the mutation audit is worth the time: a review reading the test would have called it
+covered.
+
+**Deferred / open**
+
+- **The 375 px / 1440 px visual check is not claimed.** The structure is responsive
+  (viewport meta, `overflow-x-auto` on tables, `min-w-0 flex-1` on the search field,
+  stacked address fields that become `sm:grid-cols-3`, a wrapping nav) but this session
+  cannot render a browser. Recorded as an owner step in the runbook checklist rather
+  than ticked.
+- The customer detail page has an empty "Invoices" panel; M5 fills it. Archiving a
+  customer deliberately does not touch that relationship, which is what keeps a reissued
+  PDF correct.
+- M4's adversarial review is folded into M5's, because the two share the CRUD + template
+  pattern and a separate pass would review the same code twice. M5's review must
+  therefore cover the archive and escape rules above, not only the invoice money paths.
+
+**Next**
+
+- **M5 (invoices)** — the core legal document. It is the milestone where money is
+  client-supplied, so the review focus is the one that matters most: a forged total, an
+  edit to an issued invoice, a duplicated number.
