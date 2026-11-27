@@ -165,6 +165,10 @@ func (Secret) GoString() string { return "config.Secret([redacted])" }
 // LogValue implements slog.LogValuer.
 func (Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
+// KeyBytes decodes DBKey into the raw key the store needs. Load has already
+// validated it, so a failure here is a programming error, not operator input.
+func (c Config) KeyBytes() ([]byte, error) { return decodeKey(string(c.DBKey)) }
+
 // Load reads and validates the process environment.
 func Load() (Config, error) { return LoadFrom(os.LookupEnv) }
 

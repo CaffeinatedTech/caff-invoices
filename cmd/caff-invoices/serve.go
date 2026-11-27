@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/config"
-	"github.com/CaffeinatedTech/caff-invoices/internal/health"
+	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 	"github.com/CaffeinatedTech/caff-invoices/internal/web"
 )
 
@@ -44,9 +44,19 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return fmt.Errorf("create data dir: %w", err)
 	}
 
-	// No database yet: M1 supplies the real checker and this line becomes
-	// store-backed. Until then /healthz reports unhealthy, deliberately.
-	srv, err := web.New(web.Config{BaseURL: cfg.BaseURL, Version: version}, logger, health.NotConfigured{})
+	// A bad key or a missing file is a startup error, not a 503 loop: a process
+	// that cannot decrypt its database cannot serve traffic at all (S2, F12.3).
+	key, err := cfg.KeyBytes()
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(cfg.DataDir, key)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer st.Close()
+
+	srv, err := web.New(web.Config{BaseURL: cfg.BaseURL, Version: version}, logger, st)
 	if err != nil {
 		return err
 	}

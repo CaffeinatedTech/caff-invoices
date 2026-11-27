@@ -543,3 +543,46 @@ match the upstream release assets.
 registry/deploy claim are **unverified**: no daemon exists here and none was invoked. They
 are inspection-only, recorded as such in the review and in `docs/runbooks/deployment.md`
 § D2, and remain `PENDING OWNER`.
+
+### M1 mutation-test audit of the store's tests (orchestrator)
+
+A test that cannot fail is worse than no test, because it is counted as evidence. I copied
+the tree to `/tmp/mut`, broke the code deliberately, and recorded which break the suite
+notices. Every mutation was reverted; none of this touched the repo.
+
+| Mutation | Caught? |
+|---|---|
+| `Open` takes the create path (would leave a 0-byte file for a missing DB) | **Yes** — `TestOpenDoesNotCreateADatabase` |
+| Remove both the eager `Ping` and the `Check` after it | **Yes** — `TestWrongKeyFailsClosedAndChangesNothing` reports `Open() with a wrong key = nil error` |
+| Initialiser does not apply `PRAGMA hexkey` | **Yes** — the whole store suite fails, so the keying is genuinely load-bearing |
+| `scrub` returns the original error (no redaction) | **Yes** — `TestBackupErrorDoesNotLeakTheKey` |
+| `scrub` redacts hex only, dropping the base64 form | **No** — the test passes. The real error only ever contains the hex form, so the assertion about base64 is one the test cannot exercise. Recorded as a test-quality note, not a behaviour defect: the behaviour that matters (the hex key, which is what SQLite echoes) *is* proven. |
+| Change `mode := "rw"` to `"rwc"` | **No** — but this mutation is inert, because `open` gates on `requireDatabaseFile` before choosing the mode. Not a gap; the reachable failure is covered by the first row. |
+
+Conclusion: the store's tests are load-bearing, with one honest gap (the base64 scrub path
+is asserted but not exercised). The tests I care most about — wrong key fails closed,
+nothing is created, the key does not leak, no plaintext on disk — all fail when the code
+under them breaks.
+
+### M1-S1 — store core: closure evidence (orchestrator)
+
+`go build ./...`, `go vet ./...`, `gofmt -l .` clean; `go test -race ./...` ok
+(`internal/store` included, 19 tests). Independently reproduced the four claims that
+matter, without using the builder's tests:
+
+```
+proof (scratch test, deleted afterwards):
+  app.db:      8192 bytes, plaintext marker present: false
+  app.db-wal:  absent (checkpointed)
+  backup:      8192 bytes, mode -rw-------
+```
+
+`healthcheck` with no database → `unhealthy: store: /tmp/live/app.db: no database
+configured`, exit 1. The exit-0 half needs the migration/first-run path, which is M1-S2 —
+not claimed yet.
+
+The store applies the key in a per-connection initialiser rather than after `sql.Open`,
+which is the difference between a pooled connection that is keyed and one that is not;
+there is a test (`TestEveryPooledConnectionIsKeyed`) and it fails if the initialiser is
+removed. Empty storage was 8 KiB of ciphertext with no marker in it, and the backup
+subcommand writes `0600` from a temp name.

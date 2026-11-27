@@ -68,7 +68,7 @@ func Open(dataDir string, key []byte) (*Store, error) { return open(dataDir, key
 // none, and otherwise behaves exactly like Open.
 //
 // It is deliberately not reachable from a normal open and there is no flag or
-// environment variable that chooses it. The migration step is its production
+// environment variable that chooses it. The migration step will be its production
 // caller; until that lands it exists for first-run and for the encryption tests,
 // which must create real databases to test anything at all.
 func Create(dataDir string, key []byte) (*Store, error) { return open(dataDir, key, true) }
@@ -78,22 +78,19 @@ func open(dataDir string, key []byte, create bool) (*Store, error) {
 		return nil, fmt.Errorf("store: key must be %d bytes, got %d", keySize, len(key))
 	}
 
+	// An existing file must be a decryptable database; only a file that is not
+	// there at all may be created, and only on the Create path.
 	path := filepath.Join(dataDir, dbFileName)
 	mode := "rw"
-	if create {
-		mode = "rwc"
-	} else {
-		_, err := os.Stat(path)
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			return nil, fmt.Errorf("store: %s: %w", path, health.ErrNoDatabase)
-		case err != nil:
-			return nil, fmt.Errorf("store: stat %s: %w", path, err)
+	if err := requireDatabaseFile(path); err != nil {
+		if !create || !errors.Is(err, health.ErrNoDatabase) {
+			return nil, err
 		}
+		mode = "rwc"
 	}
 
 	s := &Store{hexKey: hex.EncodeToString(key), guard: newKeyGuard(key)}
-	db, err := driver.Open(dsn(path, mode), initConn(key))
+	db, err := driver.Open(dsn(path, "vfs="+vfsName, "mode="+mode), initConn(key))
 	if err != nil {
 		return nil, s.guard.scrub(err)
 	}
@@ -101,6 +98,8 @@ func open(dataDir string, key []byte, create bool) (*Store, error) {
 
 	// Ping opens a connection, which runs the initialiser and so proves the key
 	// is applied; the count proves the pages decrypt and the schema is readable.
+	// Measured: without these a wrong key surfaces at the first unrelated query,
+	// because the driver opens its connections lazily.
 	if err := db.Ping(); err != nil {
 		db.Close()
 		return nil, s.guard.scrub(err)
@@ -110,6 +109,30 @@ func open(dataDir string, key []byte, create bool) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// headerSize is the fixed 100-byte SQLite database header. Anything shorter is
+// not a database, whatever the VFS is willing to pretend.
+const headerSize = 100
+
+// requireDatabaseFile reports a missing database and rejects a file with no
+// header. Measured: Adiantum treats a too-short file as empty so a PRAGMA key can
+// follow, and SQLite accepts that as a fresh database, so a 0-byte or truncated
+// file otherwise opens as usable. That is the S2 shape — an empty database
+// standing in for an undecryptable one — so it is refused by name, before a
+// connection is opened and can touch the file.
+func requireDatabaseFile(path string) error {
+	fi, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("store: %s: %w", path, health.ErrNoDatabase)
+	case err != nil:
+		return fmt.Errorf("store: stat %s: %w", path, err)
+	}
+	if fi.Size() < headerSize {
+		return fmt.Errorf("store: %s is %d bytes, too small to be a database (a torn file is not an empty one)", path, fi.Size())
+	}
+	return nil
 }
 
 // Close closes the pooled connections. Callers that care about a clean WAL
@@ -141,15 +164,16 @@ func dsn(path string, params ...string) string {
 // leave the rest writing through a key-less VFS.
 func initConn(key []byte) func(*sqlite3.Conn) error {
 	pragmas := []string{
-		// The key, as 64 hex digits. First: everything after it reads pages.
+		// The key, as 64 hex digits. It must be first: everything after it reads
+		// pages, and an unkeyed read of an encrypted file fails.
 		"PRAGMA hexkey='" + hex.EncodeToString(key) + "'",
-		// Before anything can spill to a temp file, so no database page is
-		// written to disk unencrypted. Adiantum encrypts temp files with random
-		// keys, which is safe but slow.
-		"PRAGMA temp_store=memory",
 		"PRAGMA foreign_keys=ON",
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA busy_timeout=5000",
+		// Before anything can spill to a temporary file, so no database page is
+		// ever written to disk unencrypted. Adiantum encrypts temp files with
+		// random keys, which is safe but slow.
+		"PRAGMA temp_store=memory",
 	}
 	return func(c *sqlite3.Conn) error {
 		for _, p := range pragmas {

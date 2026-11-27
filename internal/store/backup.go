@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
-	"path/filepath"
 )
 
-// backupMode is 0600, not the 0644 that VACUUM INTO writes by default. The
+// backupMode is 0600, not the 0644 that VACUUM INTO writes by default: the
 // destination holds the entire financial history.
 const backupMode = 0o600
 
@@ -23,33 +23,23 @@ const backupMode = 0o600
 //     only way to give a new database a key is a URI parameter. A VFS wrapper
 //     cannot substitute it here: upstream only consults its HBSH factory when a
 //     key was supplied by URI or PRAGMA.
-//  2. SQLite then echoes that URI verbatim in its error text, key included, so
-//     every error leaving here is scrubbed (S3).
-//  3. VACUUM INTO creates the file 0644. It is written to a temporary name in
-//     the destination directory, tightened to 0600, then renamed, so a partial
-//     copy can never sit where a good backup is expected.
+//  2. SQLite then echoes that URI verbatim in its error text — key included, for
+//     example when the destination directory does not exist — so every error
+//     leaving here is scrubbed (S3).
+//  3. VACUUM INTO creates the file 0644. It is written to a temporary name beside
+//     the destination, tightened to 0600, then renamed, so a partial copy never
+//     sits where a good backup is expected.
 func (s *Store) Backup(ctx context.Context, destPath string) error {
 	if destPath == "" {
 		return errors.New("store: backup destination is empty")
 	}
-	dir := filepath.Dir(destPath)
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("store: backup destination directory %s is not a directory", dir)
-	}
 
-	// The database/sql driver refuses to VACUUM INTO a file that already exists,
-	// so the temporary file is created and then removed to reserve a unique name.
-	f, err := os.CreateTemp(dir, "."+filepath.Base(destPath)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("store: create backup temp file: %w", err)
-	}
-	tmp := f.Name()
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("store: create backup temp file: %w", err)
-	}
-	if err := os.Remove(tmp); err != nil {
-		return fmt.Errorf("store: create backup temp file: %w", err)
+	// VACUUM INTO refuses an existing file, so a temporary left behind by a
+	// crashed run is cleared first. One backup runs at a time, so the name does
+	// not need to be unique.
+	tmp := destPath + ".tmp"
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return s.guard.scrub(fmt.Errorf("store: clear a stale backup temp file: %w", err))
 	}
 
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", dsn(tmp, "vfs="+vfsName, "hexkey="+s.hexKey)); err != nil {
@@ -58,11 +48,11 @@ func (s *Store) Backup(ctx context.Context, destPath string) error {
 	}
 	if err := os.Chmod(tmp, backupMode); err != nil {
 		os.Remove(tmp)
-		return fmt.Errorf("store: chmod backup: %w", err)
+		return fmt.Errorf("store: chmod the backup 0600: %w", err)
 	}
 	if err := os.Rename(tmp, destPath); err != nil {
 		os.Remove(tmp)
-		return fmt.Errorf("store: move backup into place: %w", err)
+		return fmt.Errorf("store: move the backup into place: %w", err)
 	}
 	return nil
 }

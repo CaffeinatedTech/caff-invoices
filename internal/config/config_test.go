@@ -1,6 +1,9 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"strings"
 	"testing"
 	"time"
@@ -614,5 +617,36 @@ func TestSecretsAreNotTrimmed(t *testing.T) {
 	keyEnv["CAFF_DB_KEY"] = "ab" + strings.Repeat("cd", 31) + "\n"
 	if _, err := LoadFrom(lookupFrom(keyEnv)); err != nil {
 		t.Errorf("a trailing newline made the key invalid: %v", err)
+	}
+}
+
+// TestKeyBytesDecodesBothForms pins the seam the store is handed. Config
+// validates the key as 64 hex characters or 44 base64 characters, so both must
+// decode to the same 32 bytes; a store given the wrong length refuses to open at
+// all, which would look like a wrong key in production.
+func TestKeyBytesDecodesBothForms(t *testing.T) {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	hexForm := hex.EncodeToString(raw)
+	b64Form := base64.StdEncoding.EncodeToString(raw)
+
+	for name, value := range map[string]string{"hex": hexForm, "base64": b64Form} {
+		t.Run(name, func(t *testing.T) {
+			env := validEnv()
+			env["CAFF_DB_KEY"] = value
+			cfg, err := LoadFrom(lookupFrom(env))
+			if err != nil {
+				t.Fatalf("LoadFrom() error = %v", err)
+			}
+			got, err := cfg.KeyBytes()
+			if err != nil {
+				t.Fatalf("KeyBytes() error = %v", err)
+			}
+			if !bytes.Equal(got, raw) {
+				t.Errorf("KeyBytes() = %x, want %x", got, raw)
+			}
+		})
 	}
 }

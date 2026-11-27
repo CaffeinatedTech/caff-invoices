@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"strings"
 	"testing"
+
+	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 )
 
 // requiredEnv is the smallest complete environment. Tests use it so a failure
@@ -143,5 +146,101 @@ func TestUnimplementedSubcommandsFailLoudly(t *testing.T) {
 				t.Errorf("stderr = %q, want it to name the milestone that implements it", stderr.String())
 			}
 		})
+	}
+}
+
+// TestRunHealthcheckSucceedsWithDatabase is the M1 flip of the M0 contract: with
+// a real encrypted database, one key and no HTTP server, `healthcheck` must exit
+// 0. The database is created through the store's own open path, because a
+// healthcheck that passes against a test-only database would prove nothing.
+func TestRunHealthcheckSucceedsWithDatabase(t *testing.T) {
+	dir := t.TempDir()
+	key, err := hex.DecodeString(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatalf("DecodeString() error = %v", err)
+	}
+	st, err := store.Create(dir, key)
+	if err != nil {
+		t.Fatalf("store.Create() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	requiredEnv(t)
+	t.Setenv("CAFF_DATA_DIR", dir)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"healthcheck"}, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr %q)", code, stderr.String())
+	}
+	if got := strings.TrimSpace(stdout.String()); got != "ok" {
+		t.Errorf("stdout = %q, want %q", got, "ok")
+	}
+}
+
+// TestRunHealthcheckFailsWithWrongKey is the other half: the key must be proven,
+// not assumed. A healthcheck that exits 0 whatever CAFF_DB_KEY says is worse
+// than none, because Coolify would deploy on it.
+func TestRunHealthcheckFailsWithWrongKey(t *testing.T) {
+	dir := t.TempDir()
+	right, err := hex.DecodeString(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatalf("DecodeString() error = %v", err)
+	}
+	st, err := store.Create(dir, right)
+	if err != nil {
+		t.Fatalf("store.Create() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	requiredEnv(t)
+	t.Setenv("CAFF_DATA_DIR", dir)
+	t.Setenv("CAFF_DB_KEY", strings.Repeat("cd", 32))
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"healthcheck"}, &stdout, &stderr)
+
+	if code == 0 {
+		t.Fatal("exit = 0 with the wrong key, want non-zero")
+	}
+	if !strings.Contains(stderr.String(), "unhealthy:") {
+		t.Errorf("stderr = %q, want it to say unhealthy", stderr.String())
+	}
+}
+
+// TestRunServeFailsWithAWrongKey pins that a bad key at boot is a startup error,
+// not a server that comes up and answers 503 forever. It needs no port: the
+// failure happens before the listener is created.
+func TestRunServeFailsWithAWrongKey(t *testing.T) {
+	dir := t.TempDir()
+	right, err := hex.DecodeString(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatalf("DecodeString() error = %v", err)
+	}
+	st, err := store.Create(dir, right)
+	if err != nil {
+		t.Fatalf("store.Create() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	requiredEnv(t)
+	t.Setenv("CAFF_DATA_DIR", dir)
+	t.Setenv("CAFF_DB_KEY", strings.Repeat("cd", 32))
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"serve"}, &stdout, &stderr)
+
+	if code == 0 {
+		t.Fatal("exit = 0 with the wrong key, want a startup failure")
+	}
+	if !strings.Contains(stderr.String(), "open database") {
+		t.Errorf("stderr = %q, want it to name the startup failure", stderr.String())
 	}
 }
