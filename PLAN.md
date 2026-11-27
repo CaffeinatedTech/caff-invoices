@@ -91,16 +91,19 @@ reproducible build. No features.
   permanent data loss" stated plainly.
 
 **Acceptance criteria**
-- `make vet fmt test` clean; `go test ./...` offline.
-- The binary builds for `linux/amd64` and `linux/arm64` with
+- [x] `make vet fmt test` clean; `go test ./...` offline.
+- [x] The binary builds for `linux/amd64` and `linux/arm64` with
   `CGO_ENABLED=0 GOOS=linux go build` — this is the local proof that the pure-Go
   stack (ADR-002) has no C toolchain dependency.
-- `go build ./... && ./caff-invoices healthcheck` exits non-zero without a DB and zero
-  once M1 lands (run against a temp data dir, not a container).
-- Start the server locally, `curl /healthz` returns JSON with an explicit status.
-- `CAFF_DB_KEY` missing → startup fails with a message naming it. No silent default.
-- Repo contains no secrets: `grep -ri` for a key/secret pattern finds nothing but
+- [x] `./caff-invoices healthcheck` exits non-zero without a DB; the exit-0 half needs
+  M1 and is not claimed here.
+- [x] Start the server locally, `curl /healthz` returns JSON with an explicit status.
+- [x] `CAFF_DB_KEY` missing → startup fails with a message naming it. No silent default.
+- [x] Repo contains no secrets: `grep -ri` for a key/secret pattern finds nothing but
   placeholders.
+- [!] The `Dockerfile`/`.dockerignore` criteria are **inspection-only and unverified**:
+  no daemon exists in this environment. Reviewed against checklist D and recorded in
+  `docs/runbooks/deployment.md` § D2; `PENDING OWNER`.
 
 **Docker is written but NOT executed in this plan.** No Docker daemon is available to
 the build agent. The `Dockerfile` and `.dockerignore` are deliverables and are
