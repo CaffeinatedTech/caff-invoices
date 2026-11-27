@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -672,5 +673,77 @@ func TestAccountTableIsCiphertextOnDisk(t *testing.T) {
 	}
 	if strings.Contains(string(data), marker) {
 		t.Error("the account username is readable in the database file: the row is not encrypted")
+	}
+}
+
+// TestConcurrentLoginsWithTheSameTOTPCodeAllowExactlyOne is the replay guard under
+// real concurrency, not as a sequence. Eight goroutines submit the same code at
+// the same instant; one password check and one code must yield exactly one
+// session. A read-then-write guard passes the sequential test in totp_test.go and
+// fails here, which is why this one exists.
+func TestConcurrentLoginsWithTheSameTOTPCodeAllowExactlyOne(t *testing.T) {
+	ctx := context.Background()
+	svc, db := testService(t)
+	createAccount(t, db, "owner", testPassword)
+
+	secret, err := NewTOTPSecret()
+	if err != nil {
+		t.Fatalf("NewTOTPSecret() error = %v", err)
+	}
+	now := time.Now()
+	step := TOTPStep(now)
+	if err := store.EnableTOTP(ctx, db, secret, step); err != nil {
+		t.Fatalf("EnableTOTP() error = %v", err)
+	}
+	code, err := TOTPCode(secret, step+1)
+	if err != nil {
+		t.Fatalf("TOTPCode() error = %v", err)
+	}
+
+	const racers = 8
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		ok    int
+		other error
+	)
+	start := make(chan struct{})
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := svc.Login(ctx, LoginRequest{
+				Username: "owner", Password: testPassword, TOTPCode: code,
+				ClientIP: "203.0.113.9",
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				ok++
+			case errors.Is(err, ErrBadCredentials):
+				// expected for every loser
+			default:
+				other = err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if other != nil {
+		t.Fatalf("unexpected error during the race: %v", other)
+	}
+	if ok != 1 {
+		t.Fatalf("%d of %d concurrent logins with the same TOTP code succeeded, want exactly 1", ok, racers)
+	}
+
+	var sessions int
+	if err := db.QueryRow(`SELECT count(*) FROM sessions`).Scan(&sessions); err != nil {
+		t.Fatalf("count sessions error = %v", err)
+	}
+	if sessions != 1 {
+		t.Errorf("sessions = %d after the race, want 1", sessions)
 	}
 }

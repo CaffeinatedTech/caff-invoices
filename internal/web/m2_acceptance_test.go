@@ -764,3 +764,73 @@ func doRaw(t *testing.T, env *testEnv, req *http.Request) *httptestResponse {
 	env.Handler().ServeHTTP(rec, req)
 	return rec
 }
+
+// TestMutatingMethodsAllRequireCSRF is the method-override defence: the CSRF check
+// is keyed on "not a safe method", not on "is POST", so PUT/DELETE/PATCH are guarded
+// too. A handler that only exists for POST still cannot be reached by another verb
+// without a token, and a safe method on a mutating path is a 405 from the mux rather
+// than a side effect.
+func TestMutatingMethodsAllRequireCSRF(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+
+	var before int
+	if err := env.db().QueryRow(`SELECT count(*) FROM sessions`).Scan(&before); err != nil {
+		t.Fatalf("count sessions error = %v", err)
+	}
+
+	for _, method := range []string{http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			rec := env.do(method, "/settings/sessions/1/revoke", url.Values{"_method": {"GET"}}, cookies)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("%s without a CSRF token = %d, want 403", method, rec.Code)
+			}
+		})
+	}
+
+	// A GET (or HEAD/OPTIONS) cannot reach a mutating route at all, so a link in an
+	// image tag is not a logout or a revoke (F1.6).
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+		t.Run(method, func(t *testing.T) {
+			rec := env.do(method, "/settings/sessions/1/revoke", nil, cookies)
+			if rec.Code == http.StatusForbidden || rec.Code == http.StatusSeeOther {
+				t.Errorf("%s on a mutating route = %d, want the mux's 405, not a mutation", method, rec.Code)
+			}
+		})
+	}
+
+	var after int
+	if err := env.db().QueryRow(`SELECT count(*) FROM sessions`).Scan(&after); err != nil {
+		t.Fatalf("count sessions error = %v", err)
+	}
+	if after != before {
+		t.Errorf("sessions went from %d to %d: a tokenless request mutated state", before, after)
+	}
+}
+
+// TestDeadSessionCookieIsCleared keeps the browser from presenting a cookie that can
+// never work again, which would cost a failing lookup on every request.
+func TestDeadSessionCookieIsCleared(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+
+	req := newLoginRequestFor(t, http.MethodGet, "/settings")
+	req.Header.Del("Content-Type")
+	req.Body = http.NoBody
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName(true), Value: "a-token-that-is-not-a-session"})
+	rec := doRaw(t, env, req)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303 for a dead cookie on a private route", rec.Code)
+	}
+	var cleared bool
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.SessionCookieName(true) && c.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Error("the dead session cookie was not expired on the response")
+	}
+}

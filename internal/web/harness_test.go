@@ -357,3 +357,14 @@ func newEnvWithLogger(t *testing.T, w io.Writer) *testEnv {
 type httptestResponse = httptest.ResponseRecorder
 
 func newRecorder() *httptest.ResponseRecorder { return httptest.NewRecorder() }
+
+// newLoginRequestFor builds a bare request with the same-origin default but no
+// form, for tests that need a request they can mutate before sending.
+func newLoginRequestFor(t *testing.T, method, path string) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(method, path, nil)
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Origin", testBaseURL)
+	req.RemoteAddr = "203.0.113.9:54321"
+	return req
+}
