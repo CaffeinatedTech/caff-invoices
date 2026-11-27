@@ -154,3 +154,24 @@ Milestone: pre-M0. Status: planning revised to match decisions; ready for M0.
 **Next**
 
 - M0 scaffold, then M1 encryption spike with the pure-Go path.
+
+**Follow-up decisions (same session):**
+
+- **S11 resolved: no file encryption.** Statement PDFs/CSVs are **transient** — deleted
+  after a successful import, kept only for an inspectable failure with an explicit
+  discard, swept at startup if orphaned (F12.8, ADR-011). Expense receipts are the
+  exception: business records, retained five years, plaintext in `/data/blobs/`. That
+  residual exposure is now stated plainly in S11 rather than implied.
+- **Reconciliation scope cut to matching** (ADR-010). The owner's accounts are personal:
+  most lines are groceries and rent. Removed from F7: the zero-variance rule, adjustment
+  records, bank-vs-book balance agreement, transfer reconciliation, and — most
+  importantly — **any "unreconciled" count presented as a task or progress bar**. Kept:
+  all three import integrity checks, which answer a different question (did we parse
+  completely?) and are the entire justification for ADR-004.
+- Why this is a better design, not merely a smaller one: the zero-variance rule was a
+  trap in a personal account (FX, tips and partial refunds make cent-exact matches
+  normal to fail), and a permanent red "37 unreconciled" badge is a badge that gets
+  ignored everywhere else in the app. The matching screen now foregrounds the 3 business
+  lines in 30 rather than completeness.
+- Recorded the two-date-format trap (Westpac `01/10/26`, Ubank `01 Oct 2026`) in
+  AGENTS.md so M9 does not write one parser assumption for both.

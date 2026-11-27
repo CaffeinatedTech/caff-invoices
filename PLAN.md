@@ -421,54 +421,69 @@ concurrent payment inserts, and whether deletion can corrupt the derived status.
 
 ---
 
-## Milestone 9 — Statements, parsing and reconciliation
+## Milestone 9 — Statements, parsing, income/expense matching
 
-**Goal:** upload a statement, prove it parsed completely, then match its lines to
-payments and expenses.
+**Goal:** upload a statement, prove it parsed completely, delete the file, then make the
+few business lines easy to match. **This is matching, not reconciliation (ADR-010).**
 
 **Deliverables**
 - `internal/banking`: a `Parser` interface and per-institution implementations.
-  Start with **Westpac AU PDF** (port the proven prototype in `prototype/`, which
-  already reconciles a real statement) and **CSV** for both institutions. Ubank PDF
-  next.
-- Parsing rules from `prototype/` and `research/bank-statement-parsing.md`: glyph
+  Start with **Westpac AU PDF** (port the proven prototype in `prototype/`, which already
+  reconciles a real statement) and **Ubank CSV** (verified sample: 32 rows, 0 drift, no
+  header/summary block). Storage of the source format + printed-vs-confirmed balances.
+- Parsing rules from `prototype/` and `research/bank-statement-parsing.md` §1-§7: glyph
   coordinates not character offsets; columns learned per page from the header; money
-  matched by right-aligned column edge; sign derived from the balance delta and then
+  matched by right-aligned column edge; sign derived from the balance delta then
   cross-checked; summary parsed by label; dated `STATEMENT OPENING BALANCE`/
-  `CLOSING BALANCE` rows skipped; decoy amounts inside descriptions ignored (the code
-  column filter, not a heuristic).
-- **Three integrity checks** (F7.3): movements vs closing−opening, per-column totals
-  vs the printed summary, running balance on every row. A failure quarantines the
-  document: rows are shown with the failing rows highlighted and **nothing is
+  `CLOSING BALANCE` rows skipped; decoy amounts inside descriptions ignored by column
+  position, not by heuristic. Two date formats (`01/10/26` and `01 Oct 2026`).
+- **Three integrity checks** (F7.3): movements vs closing−opening, per-column totals vs
+  the printed summary, running balance on every row. Plus the **CSV balance
+  confirmation** (F7.3a/ADR-008): the user confirms opening and closing; import is
+  refused on mismatch. A failure quarantines the document — rows shown, **nothing
   written**.
 - Idempotent import with the F7.4 dedupe key and an occurrence counter; overlapping
-  statements merge cleanly (F7.5), tested with the same month imported twice.
-- Reconciliation UI: unreconciled lines, suggested matches ranked by amount then date
-  proximity, **keyboard-first** (type amount, Enter matches, advances — Q2).
-  A variance must be zero or an explicit adjustment (F7.6).
-- Fixtures: the anonymised real Westpac statement (gitignored, and a redacted
-  committed variant if it can be produced) + synthetic fixtures covering multi-line
-  entries, page-break splits, decoy amounts, and negative closing balance.
+  statements merge cleanly (F7.5).
+- **Transient file handling (F12.8/ADR-011):** delete the file on successful import, keep
+  it only for a failed/quarantined import with an explicit discard, sweep orphans at
+  startup.
+- **The matching screen** — the most important UI in the project, and deliberately small:
+  - One list of statement lines, **business lines filtered to the top**, not a
+    completion queue.
+  - Per credit: match to an invoice payment (suggested by amount then date, reference
+    never required), split across several invoices, or mark not-business.
+  - Per debit: **create an expense in one action** (pre-filled), or mark not-business.
+  - **Bulk "not business"** — one keystroke, multi-select — because that is the common
+    case on a personal account.
+  - Keyboard-first: type an amount, Enter, advance (Q2).
+  - **No unreconciled counter as a task, no progress bar, no zero-variance rule, no
+    adjustment records** (ADR-010).
+- Fixtures: the real Westpac statement and Ubank CSV (gitignored) plus synthetic
+  committed fixtures covering multi-line entries, page-break splits, decoy amounts, and a
+  negative closing balance.
 
 **Acceptance criteria**
-- The real Westpac statement lints clean: 3 checks pass, transaction count matches,
-  reconciliation of opening/movements/closing exact.
-- **Sabotage tests:** corrupt a fixture's amount, delete a row, flip a sign, and
-  duplicate a row — each is rejected by the checks. (Documented honestly: a verbatim
-  duplicate printed by the bank is not detectable and gets a review flag.)
+- The real Westpac PDF and the real Ubank CSV both import clean with all applicable
+  checks passing; row counts and totals match.
+- **Sabotage tests:** corrupt an amount, delete an interior row, flip a sign, duplicate a
+  row — each rejected. **CSV-specific:** truncate the final row and confirm the balance
+  confirmation step catches it (the file alone cannot).
 - Importing the same file twice produces zero new transactions. Tested.
 - Overlapping statements (month N and N+1 sharing days) merge with no duplicates.
 - A statement that fails the check writes **zero** `bank_transactions` rows. Tested.
-- Reconciliation of a statement line to a partial payment is refused unless variance
-  is zero or an adjustment is recorded.
+- A successful import deletes the file from disk; a failed import keeps it and the
+  discard action removes it. Both tested against a temp directory.
+- Marking 20 lines not-business in bulk is one action and commits in a single
+  transaction.
+- Creating an expense from a debit pre-fills date, amount and description, and the
+  resulting expense is linked to that bank line. Tested.
+- **No code path presents an unreconciled count as a task** (a reviewer greps for it).
 
-**Review focus (adversarial, mandatory):** whether a failed parse can partially
-commit, whether an uploaded PDF can be a path/memory hazard (zip bomb, huge page
-count), the dedupe key's behaviour on genuine same-day same-amount repeats, and
-whether the suggested match can silently pick the wrong invoice when a customer pays
-two invoices with one transfer (many-to-many must be explicit, not guessed).
-
----
+**Review focus (adversarial, mandatory):** whether a failed parse can partially commit;
+whether the file is really gone after import (a test that stats the path); PDF upload
+hazards (zip bomb, huge page count); the dedupe key on genuine same-day same-amount
+repeats; whether a credit can be matched twice; and whether the UI has quietly grown a
+reconciliation-completeness notion.
 
 ## Milestone 10 — Expenses
 
@@ -480,7 +495,10 @@ two invoices with one transfer (many-to-many must be explicit, not guessed).
   attachment (opaque key, F6.4).
 - Handlers + templates: expense list with filters (FY, category, vendor), create/edit,
   attachment upload/download with `Content-Disposition: attachment` and nosniff (S10).
-- Receipt storage on the data volume, size-capped, magic-byte validated.
+- Receipt storage on the data volume, size-capped, magic-byte validated. **Receipts are
+  business records and are retained for the ATO five-year requirement** — unlike
+  statement files, they are never auto-deleted (F12.8/ADR-011), and they are plaintext
+  (S11).
 
 **Acceptance criteria**
 - GST default and override both tested; a GST-free expense keeps GST at zero.
@@ -564,9 +582,10 @@ whether catch-up can backfill a flood.
 **Deliverables**
 - Full adversarial review pass across auth, money, email, and parsing (`docs/reviews/`).
 - `govulncheck` clean; dependency list audited with a one-line justification each.
-- At-rest verification procedure executed: inspect the DB, WAL and any stored blobs
-  for a known plaintext marker and show it is absent (this is the S1/S2 proof, not a
-  claim).
+- At-rest verification executed, and stated **honestly**: the database and WAL contain
+  no plaintext marker (S2 proof); **and** the runbook/report records that expense
+  receipts in `/data/blobs/` are plaintext by decision (S11), and that no statement files
+  remain after import (F12.8). The proof must not imply more than it shows.
 - Restore drill repeated against the **real** backup path (StorJ), timed and recorded.
 - Log redaction test: run with debug logging through a login, an email send, and an
   invoice issue, then grep the log for every secret type.
@@ -689,6 +708,8 @@ All previously open questions are answered. Do not re-litigate them; they are in
 | 6 | GST | **Not registered.** Print `$0.00` GST with "GST not collected", heading "Invoice", ABN still shown, no "Tax invoice" | F5a |
 | 7 | Ubank | **CSV** (PDF not supplied). Parser cannot prove completeness on a CSV — see `research/bank-statement-parsing.md` §7 | F7.3, ADR-008 |
 | 8 | Backup retention | **Keep indefinitely**; manual cleanup by the owner. The script must never prune. | F12.5, ADR-009 |
+| 9 | File encryption (S11) | **None.** Statement files are **transient** (deleted after import); expense receipts are retained plaintext — accepted, documented | S11, F12.8, ADR-011 |
+| 10 | Reconciliation scope | **Matching only.** Personal accounts, most lines non-business. No unreconciled-count task, no zero-variance, no adjustments, no balance agreement | F7.6, ADR-010 |
 
 Two of these changed the plan in ways worth noting for the orchestrator:
 

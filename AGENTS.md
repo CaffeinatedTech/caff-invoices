@@ -46,6 +46,13 @@ a bug — say which.
     exact pinned tag.
 12. **`X-Forwarded-*` is trusted only when `TRUST_PROXY=true`.** Getting this wrong
     silently disables per-IP rate limiting.
+13. **Statement files are deleted after import** (F12.8). Never add a feature that keeps
+    them around "for convenience". Expense receipts are the opposite: retained for five
+    years and never auto-deleted.
+14. **Bank matching is not reconciliation** (ADR-010). These accounts are personal; most
+    lines are not business. Never add an unreconciled counter, a completion percentage,
+    a zero-variance rule, or an adjustment record. If a screen starts nagging the owner
+    about their groceries, it is wrong.
 
 ## Stack and conventions
 
@@ -247,6 +254,11 @@ naming the variable. Never a config file.
 - **Money totals in a statement are not always where the layout suggests** (Westpac
   prints a summary with `$`/`+`/`-` decorations *above* the table). Parse the summary
   by label.
+- **Two date formats.** Westpac PDF prints `01/10/26`; the Ubank CSV prints
+  `01 Oct 2026`. Do not assume one across institutions.
+- **A CSV is a row range, not a statement.** No header, no summary block, so a missing
+  first or last row is invisible. That is why the CSV import requires the user to
+  confirm opening/closing balances (ADR-008). Do not "simplify" that confirmation away.
 - **A dated `STATEMENT OPENING BALANCE` row is not a transaction.** Westpac prints one
   inside the table.
 - **Emails with only a body saying "see attached"** are the phishing template. This is

@@ -290,3 +290,73 @@
     that can destroy the last copy of a financial record.
   - Monitoring flips from "did the prune run" to "did the upload run", which is the
     question that actually matters.
+
+# ADR-010 — Income/expense matching, not account reconciliation
+
+- Status: accepted (2026-11-27)
+- Context: the owner's banks are **personal accounts**, not dedicated business
+  accounts. A typical month of the supplied Ubank export contains 25-30 transactions of
+  which perhaps 2-4 are business. The original F7 was written as accounting-grade
+  reconciliation: match every statement line, require zero variance, drive an
+  "unreconciled" list to empty.
+- Decision: the feature is **matching business income and business expenses**. It is
+  explicitly not reconciliation.
+  - In scope: link a credit to an invoice payment; create an expense from a debit in one
+    action; mark lines business/not-business in bulk.
+  - Out of scope: clearing every line, bank-vs-book balance agreement, transfer
+    reconciliation, variance/adjustment records, and any "statement is closed" concept.
+  - **The UI must not present an unreconciled count as a task or progress bar.** That
+    framing is actively wrong here — it would nag the owner about their groceries
+    forever, and a permanent red badge is a badge you learn to ignore, which destroys
+    its value everywhere else in the app.
+- Why this is better, not just smaller:
+  - A reconciliation UI optimised for clearing hundreds of lines is slower for the
+    actual job (find the 3 business lines in 30), because it foregrounds completeness
+    instead of relevance.
+  - **The zero-variance rule was a trap.** In a personal account a business expense
+    frequently differs from the receipt by cents (tips, FX, partial refunds). Requiring
+    an "adjustment record" to close a cent gap is bureaucracy that produces fudged data.
+    The honest actions are: fix the expense, or mark the line as not business.
+  - Dropping the balance-agreement claim removes a class of false confidence. The app
+    never says its numbers equal the bank's, because in a mixed personal account they
+    legitimately will not.
+- Consequences:
+  - The import integrity checks (F7.3) **stay exactly as they are**. Proving the *parse*
+    is complete is unaffected by whether every row is later categorised — these are
+    different questions and conflating them is what made the original design heavy.
+  - `reconciliations` becomes a light `bank_match` link (credit→payment,
+    debit→expense) plus a `business`/`not_business` classification on the transaction.
+    No adjustment table.
+  - Reports must not claim completeness either: the P&L is built from invoices and
+    expenses, never from a "fully reconciled bank" premise, so nothing in M11 depends on
+    matching coverage.
+
+# ADR-011 — Statement files are transient, not stored
+
+- Status: accepted (2026-11-27)
+- Context: S11 was open — files on the volume are plaintext while the DB is encrypted.
+  The owner declined per-file encryption and instead asked that statement files be kept
+  only as long as needed.
+- Decision: uploaded statement PDFs/CSVs are **deleted after use** (F12.8).
+  - On a successful import the file is deleted in the same operation that commits the
+    transactions.
+  - A failed or quarantined import keeps the file so the failure can be inspected, and
+    offers an explicit discard.
+  - A startup sweep removes orphaned statement files older than the grace period
+    (default 7 days).
+  - `statement_files` metadata persists (format, balances, row count, deletion time) so
+    provenance survives the file.
+- Scope boundary that must not blur: **expense receipts are not deleted.** They are
+  business records with a five-year ATO requirement, so they persist in `/data/blobs/`
+  as plaintext. See S11 — that is the real residual exposure, and it is accepted
+  deliberately rather than by oversight.
+- Consequences:
+  - Re-importing a statement means re-downloading it. That is cheap and the owner
+    accepted it.
+  - The transient-file design means the backup will normally contain **no** statement
+    files; if one is present, an import did not finish, which the runbook tells you to
+    investigate.
+  - It also means a parse bug discovered later cannot be re-run against the original
+    file. That is a genuine cost: the parsed rows are the durable record, so
+    `bank_transactions` must keep everything needed for a human to re-derive the
+    matching decision (description, amount, date, balance) — which it does.

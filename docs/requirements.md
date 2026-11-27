@@ -224,8 +224,12 @@ Recorded so they are not invented later:
   the primary path)** and **Ubank (CSV — no PDF supplied)**.
 - **F7.1a** Each stored statement records its source format and whether its opening and
   closing balances were **printed on the document** (PDF) or **confirmed by the user**
-  (CSV). See F7.3a. The reconciliation screen shows which, so the strength of the
-  assurance behind any reconciled period is visible rather than assumed.
+  (CSV). See F7.3a. The screen shows which, so the strength of the assurance behind an
+  imported period is visible rather than assumed.
+- **F7.1b** **These are personal accounts, not dedicated business accounts.** Most
+  transactions are not business transactions at all — groceries, rent, subscriptions,
+  personal transfers. The system is **not** an accounting package and must never imply
+  that unmatched lines are a problem to be cleared. See F7.6a.
 - **F7.2** The parser is per-institution, selected by a fingerprint of the document
   layout, never by a hardcoded column offset. Adding an institution is a new parser
   plus a committed fixture, not a config change.
@@ -245,16 +249,48 @@ Recorded so they are not invented later:
   occurrence counter for genuine same-day repeats.
 - **F7.5** Overlapping statements and re-issued statements merge without duplicates.
   An overlap is expected, not an error.
-- **F7.6** Reconciliation is a link between a bank transaction and either a payment or
-  an expense, with a variance of zero required. A non-zero variance requires an
-  explicit adjustment record, not a fudge.
-- **F7.7** The reconciliation view lists unreconciled statement lines with a suggested
-  match, ranked by amount and date proximity. Note that **many payments have no usable
-  reference** — often just a payer name and an amount — so suggestions must never rely
-  on the reference alone, and the UI must make manual matching fast (keyboard-first).
+
+#### F7.6 — Scope: matching, not reconciling
+
+The goal is **easy matching of business income and business expenses**, not a full
+reconciliation of the account. Explicitly in scope:
+
+- **F7.6.1** Link a bank **credit** to an existing invoice payment (one credit to one
+  invoice, or one credit split across several invoices).
+- **F7.6.2** Create an **expense** directly from a bank **debit** in a single action,
+  pre-filled with date, amount and description.
+- **F7.6.3** Mark any line (credit or debit) as **business** or **not business**, in bulk.
+  Marking as not-business is the normal case for most lines and must take one keystroke,
+  not a form.
+
+Explicitly out of scope, and the UI must not ask for them:
+
+- Reconciling every line until the list is empty. **There is no "unreconciled" count
+  presented as a task or a completion percentage** — that framing is wrong for a personal
+  account and would nag the owner about their groceries forever.
+- Matching a bank credit to a *payment that was never recorded*. If a credit is business
+  income, the flow is: create the payment (or the invoice's payment record) from the
+  credit, then it is matched. The system does not silently invent payments.
+- Account balances, bank-vs-book balance reconciliation, transfers-between-accounts
+  reconciliation, statement closure, or any "books balance to the bank" claim. **The app
+  does not assert that its figures equal the bank's balance**, and no report does.
+- Variance/adjustment records (the old zero-variance rule is deleted). If a credit
+  doesn't match an invoice exactly, the correct action is to fix the payment record or
+  mark the line as not-business — not to record a fudge.
+
+- **F7.7** Suggestions must be genuinely helpful and cheap to ignore: rank candidate
+  matches by amount then date proximity, and never block on the reference, because
+  **many payments carry no usable reference** — often just a payer name and an amount.
+  The matching list must be keyboard-operable (type amount, Enter, advance) since it is
+  the most-used screen.
 - **F7.8** Because payments are entered manually as they arrive (the current workflow),
-  **reconciliation is a matching exercise, not a discovery exercise.** The system must
-  not assume it is the only source of truth for what arrived.
+  **matching is confirmation, not discovery.** The system must never assume it is the
+  source of truth for what arrived, and must never treat an unmatched credit as missing
+  income.
+- **F7.9** **Statement files are transient.** The uploaded PDF/CSV is held only long
+  enough to parse and be reviewed, then deleted from the filesystem (F12.8). The parsed
+  transactions are the durable record. Re-downloading a statement to re-import it is
+  cheap; keeping personal financial exports on disk indefinitely is not.
 
 ### F8 — Reports
 
@@ -380,6 +416,22 @@ Recorded so they are not invented later:
   read-only root filesystem where practical, state on a mounted volume at `/data`.
 - **F12.7** Graceful shutdown: stop accepting, let in-flight requests finish, flush the
   email queue state, close the database cleanly.
+- **F12.8** **Uploaded statement files are deleted after use** (owner decision, F7.9).
+  Concretely:
+  - On a successful import, the file is deleted from the filesystem as part of the same
+    operation that commits the transactions. A partial or quarantined import keeps the
+    file only so the owner can inspect the failure, and offers an explicit "discard".
+  - A `statement_files` row records the import (source format, balances, row count,
+    when deleted) so the *provenance* survives even though the file does not.
+  - A startup sweep deletes any orphaned statement file older than a configurable grace
+    period (default 7 days), so a crash between upload and import does not leave
+    personal financial data on disk forever.
+  - **This is the mitigation for S11**: statement files are plaintext on the volume, so
+    they are short-lived by design rather than encrypted.
+  - Receipt attachments for expenses are **not** covered by this rule — they are
+    business records kept for the ATO five-year requirement and live in `/data/blobs/`.
+    The distinction is deliberate and documented: transient bank exports are deleted,
+    business records are retained.
 
 ## 6. Security requirements (non-functional, mandatory)
 
@@ -410,18 +462,21 @@ Recorded so they are not invented later:
 - **S10** Uploaded files (statement PDFs, receipts) are validated by content, stored
   under an opaque key, served with `Content-Disposition: attachment` and
   `X-Content-Type-Options: nosniff`, and never served from a path containing user input.
-- **S11** Statement PDFs/CSVs and receipt files are as sensitive as the database: they
-  contain names, BSBs, account numbers and spending. They are stored in `/data/blobs/`
-  **outside** the encrypted database, so they are **plaintext at rest on the volume**.
-  This is a deliberate, documented gap, not an oversight:
-  - It is recorded here and in `runbooks/backup-restore.md` so no one claims the backup
-    is encrypted when half of it is not.
-  - Blobs are never served without auth, never served inline, and never included in an
-    export by default.
-  - Upgrade path if it becomes unacceptable: encrypt blobs per-file with AES-GCM using a
-    key derived from `DB_KEY` (a small, contained change to the blob store only), or move
-    them into the encrypted DB as a BLOB column for small files. Decide before go-live,
-    and if deferred, say so in `PROGRESS.md`.
+- **S11** Files on the volume are **not** individually encrypted (owner decision). The
+  position is acceptance of residual risk plus **minimisation**, not encryption:
+  - **Statement PDFs/CSVs are transient** (F7.9/F12.8): deleted on successful import,
+    kept only while an import is being reviewed or has failed, and swept at startup if
+    orphaned. Statement files should almost never exist at rest.
+  - **Expense receipts are retained** for the ATO five-year record-keeping requirement
+    and are therefore **plaintext in `/data/blobs/` for years**. This is the real
+    residual exposure and it is stated plainly: the database is encrypted, these files
+    are not. A backup therefore contains both encrypted and plaintext data.
+  - Mitigations that do apply: `/data` is `0700` and owned by the runtime uid; blobs are
+    never served without auth, never served inline, and never bundled into an export by
+    default; the container runs read-only apart from `/data`.
+  - Upgrade path if the receipt exposure later becomes unacceptable: per-file AES-GCM
+    with a key derived from `DB_KEY`, or small files as a BLOB in the encrypted DB. Both
+    are contained changes to the blob store only.
 - **S12** Dependencies are minimised and pinned to exact tags. Every added dependency
   needs a one-line justification ("stdlib cannot do X"). `govulncheck` is run in CI and
   clean.

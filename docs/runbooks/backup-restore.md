@@ -14,17 +14,19 @@ existing SQLite projects (`staticsend/backup.sh`), so operational habits carry o
    connection and therefore produces a consistent, correctly-encrypted copy.
 3. **A backup that has never been restored is not a backup.** The restore drill is part
    of M1's acceptance, and is repeated in M13 against the real bucket.
-4. **Uploaded statement PDFs and receipts live next to the DB.** If they are stored
-   unencrypted on the volume, the backup inherits that, and the threat model in
-   `requirements.md` S11 must say so explicitly. Do not back up an encrypted DB and an
-   unencrypted set of PDFs and call the result "encrypted backups".
+4. **The backup contains plaintext files next to an encrypted database.** Expense
+   receipts are retained in `/data/blobs/` unencrypted (S11), so the archive is a mix.
+   Do not describe it as "an encrypted backup". Statement PDFs/CSVs should not be in the
+   archive at all because they are deleted after import (F12.8) — if one is present, the
+   import did not complete, which is worth investigating before trusting the backup.
 
 ## What is backed up
 
 | Path | What | Encryption |
 |---|---|---|
 | `/data/*.db` (+ `-wal`, `-shm`) | The database | Encrypted at rest (ADR-002) |
-| `/data/blobs/` | Statement PDFs, receipts | **Decide and document** (S11) |
+| `/data/blobs/` | **Expense receipts only** — retained 5+ years | **Plaintext** (S11, accepted) |
+| ~~statement PDFs/CSVs~~ | **Not backed up** — deleted after import (F12.8) | n/a |
 | `/data/certs/` (if any) | Nothing yet | — |
 
 ## Script outline (`scripts/backup.sh`)
