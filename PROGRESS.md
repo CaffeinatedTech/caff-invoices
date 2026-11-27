@@ -620,3 +620,33 @@ template is not null. Consequences, recorded so M12 does not re-open them:
   `recurring_templates`, which would contradict the F11 vocabulary M12 implements.
 - F11.4 in `requirements.md` and the schema list in `PLAN.md` are both corrected, so the
   spec and the schema now say the same thing.
+
+### M1-S2 decision 2: template line items, and quantity that is not a float
+
+The builder found a second hole in PLAN M1's table list, in the same corner: F11.1/F11.2
+require a recurring template to hold line items and prices that get snapshot-copied at
+generation, and no table held them.
+
+**Decision:** add `recurring_invoice_lines`, column-for-column identical to
+`invoice_lines`, FK `ON DELETE RESTRICT`. M12's snapshot then becomes one
+`INSERT ... SELECT`, and any drift between the two tables is visible by inspection.
+Rejected: making `invoice_lines` polymorphic with "exactly one of two nullable FKs"
+(every invoice query would then need `invoice_id IS NOT NULL`, and the one that forgets it
+silently adds template lines to a total — a money bug with a long fuse), and JSON in a TEXT
+column (money as an unverifiable string, against S9's posture).
+
+**And the consequential one: quantity is an integer, not a float.** F4.2 permits fractional
+quantities (hours). My build brief said "design this explicitly" and left the
+representation open, which was underspecified — the obvious reading (`float64` quantity) is
+a float in the money multiplication and a blocking finding under AGENTS.md non-negotiable 2.
+
+- Decided: `quantity_milli INTEGER` — thousandths (`1.5` → `1500`). `MulQty` computes in
+  pure `int64` and applies half-up rounding **once**, at the end.
+- A quantity needing a fourth decimal place is a **parse error**, not a rounded value.
+- Both line tables carry it, and both are constrained so SQLite's dynamic typing cannot
+  accept a float in an INTEGER money column.
+- `requirements.md` F4.2 and `PLAN.md`'s schema list are updated so the spec says this.
+- M3's builder was **steered mid-flight** with the same decision, and told to extend its
+  no-float source grep from `internal/money` to `internal/invoice` as well. That message
+  also forbids `strconv.ParseFloat` in the parser, which is exactly where a float would
+  sneak back in.

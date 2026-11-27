@@ -154,6 +154,13 @@ spike proves the mechanics work; it does not re-open the choice.
   - `payments.invoice_id` FK with `ON DELETE RESTRICT`.
   - `bank_transactions` unique on `(statement_id, seq)` **and** an index supporting the
     dedupe key `(bank_account_id, date, description_norm, amount_cents, occurrence)`.
+  - **Added (2026-11-27, during M1):** `recurring_invoice_lines`, mirroring `invoice_lines`,
+    because F11.1/F11.2 require template line items to exist and to be snapshot-copyable
+    and this list had nowhere to put them.
+  - **Quantity is not a float.** F4.2 allows fractional quantities (hours), and a `REAL`
+    quantity multiplied by a price puts a float into a money path, which AGENTS.md
+    non-negotiable 2 forbids. Quantity is an integer scaled by a documented factor
+    (`quantity_milli`, thousandths) on both line tables.
   - **Corrected (2026-11-27, during M1):** F11.1 makes `recurring_invoices` the *template*
     table, and a template has no `period_start`, so a unique key on that table cannot
     express F11.4. The uniqueness lives on the **generation**: `invoices` carries

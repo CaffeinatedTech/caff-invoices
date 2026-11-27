@@ -128,7 +128,10 @@ Recorded so they are not invented later:
   status, tax-invoice flag, currency (AUD), created/updated timestamps.
 - **F4.2** Line items: description, quantity, unit price, GST treatment
   (`gst` / `gst-free` / `input-taxed`), and a computed line total. Quantity may be
-  fractional (hours).
+  fractional (hours), and is stored as an **integer scaled by 1000** (`quantity_milli`:
+  `1.5` hours is `1500`), never as a float — a `REAL` quantity times a price is a float in
+  a money path, which F4.3 forbids. A quantity needing more than three decimal places is
+  rejected at the boundary rather than rounded silently.
 - **F4.3** Money is stored as **integer cents** in SQLite, never floats. All arithmetic
   happens in `int64` cents or `shopspring`-style decimal-free code we own. Rounding is
   half-up to the cent, applied at the documented point (per line, then summed) and
