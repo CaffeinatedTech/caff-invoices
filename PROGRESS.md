@@ -487,3 +487,59 @@ failed migration rolls the DDL *and* the version back to the previous value);
 `UPDATE ... RETURNING` allocates correctly under an immediate transaction;
 `ON DELETE RESTRICT` is enforced. Verified: rollback left `user_version` at 1 and the
 half-created table absent.
+
+### M0 — closure evidence and review outcome (orchestrator, verified myself)
+
+**Gate run by the orchestrator, not taken from the builder's report** (fresh clone in
+`/tmp/freshclone`, `GOPROXY=off`): `go build ./...` ok, `go vet ./...` ok,
+`gofmt -l .` empty, `go test ./...` ok, `go test -race ./...` ok, `make check` ok
+(96 tests at the time of the run; more since).
+
+```
+$ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/m0-amd64 ./cmd/caff-invoices
+$ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/m0-arm64 ./cmd/caff-invoices
+/tmp/m0-amd64: ELF 64-bit LSB executable, x86-64, statically linked
+/tmp/m0-arm64: ELF 64-bit LSB executable, ARM aarch64, statically linked
+$ ldd /tmp/m0-amd64   →  not a dynamic executable
+```
+
+Live HTTP, observed:
+
+```
+GET /healthz  → 503 {"status":"unhealthy","error":"no database configured: the encrypted store arrives in M1"}
+GET /         → 200, server-rendered, no JS required
+GET /nope     → 404
+```
+
+S7 headers present on 200, on 404 **and with a spoofed `Host`**: CSP (no
+`unsafe-inline`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: no-referrer`, `X-Request-Id` (server-generated; a client-supplied one
+is ignored), and HSTS only because `CAFF_BASE_URL` was https in that run.
+
+Config attacks (all fail closed, each naming its variable):
+`CAFF_SESSION_TTL=-1h`, `CAFF_INVOICE_START=-5`, `CAFF_INVOICE_START=0`,
+`CAFF_GST_REGISTERED=yes-please`, `CAFF_LISTEN_ADDR=:99999`,
+`CAFF_LISTEN_ADDR=http://evil`, `CAFF_BASE_URL=javascript:alert(1)`,
+`CAFF_BUSINESS_ABN=notanabn`, `CAFF_SMTP_FROM=a@b.com,c@d.com` — every one is a startup
+error naming the variable and quoting the *value* (never a secret). Missing
+`CAFF_DB_KEY` names it and says losing it is permanent data loss.
+
+HTTP surface attacks: `POST /` → 405; `HEAD /` → 200; `/healthz/` (trailing slash) → 404;
+`/static/../go.mod` → 307 then refused; `/static/%2e%2e/go.mod` → 404; `/static//app.css`
+→ 307; an 8 KB URL → 404. No filesystem path leaked in any body.
+
+**Review outcome.** Two reviews were dispatched because the first reviewer spiralled on
+minified assets and timed out without writing a report. The container/build review landed
+(`docs/reviews/M0-container-and-build.md`, 15 findings); every one is resolved in writing
+in its Resolution table. Real defects fixed: the embed published `static/README.md` and
+diverged between local and image builds; the README's `docker run` could never start;
+tzdata was absent from a distroless image that needs `Australia/Sydney`; `make check`
+omitted `go build`; `/out` was created implicitly; `go.mod` carried a patch directive
+that makes offline builds fetch toolchains; htmx shipped without its licence. Disproved
+with evidence: both base digests are multi-arch indexes, and both Tailwind checksums
+match the upstream release assets.
+
+**M0 is closed with one explicit gap.** The Dockerfile, `.dockerignore` and every
+registry/deploy claim are **unverified**: no daemon exists here and none was invoked. They
+are inspection-only, recorded as such in the review and in `docs/runbooks/deployment.md`
+§ D2, and remain `PENDING OWNER`.
