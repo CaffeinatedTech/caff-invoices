@@ -64,5 +64,15 @@ export CAFF_DB_KEY CAFF_DATA_DIR CAFF_LISTEN_ADDR CAFF_BASE_URL CAFF_TRUST_PROXY
 # is safe on every start, including a first run with no database at all.
 go run ./cmd/caff-invoices migrate
 
+# Bootstrap a dev account once, or the login page has nothing to sign in to. The
+# password is the same synthetic value every session (it is in the README and is
+# not a secret — it only ever unlocks a throwaway .dev/ database). bootstrap-admin
+# refuses when an account exists, which is exactly the once-only behaviour wanted
+# here, so its refusal is the normal path on every run after the first.
+CAFF_BOOTSTRAP_PASSWORD="${CAFF_DEV_PASSWORD:-correct horse battery staple}" \
+    go run ./cmd/caff-invoices bootstrap-admin >/dev/null 2>&1 \
+    || echo "dev: account already exists, signing in as owner" >&2
+
 echo "dev: serving ${CAFF_BASE_URL} on ${CAFF_LISTEN_ADDR} (data: ${CAFF_DATA_DIR})" >&2
+echo "dev: sign in at ${CAFF_BASE_URL}/login as owner / correct horse battery staple" >&2
 exec go run ./cmd/caff-invoices serve "$@"

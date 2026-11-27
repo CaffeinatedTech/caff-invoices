@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/CaffeinatedTech/caff-invoices/internal/auth"
 	"github.com/CaffeinatedTech/caff-invoices/internal/config"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 	"github.com/CaffeinatedTech/caff-invoices/internal/web"
@@ -56,7 +57,64 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	}
 	defer st.Close()
 
-	srv, err := web.New(web.Config{BaseURL: cfg.BaseURL, Version: version}, logger, st)
+	// Authentication is constructed before the HTTP layer, and the HTTP layer
+	// refuses to build without it (web.New). A server that could start with the gate
+	// absent is a server that will one day be started with it absent.
+	authSvc, err := auth.NewService(st.DB(), auth.Config{
+		Params: auth.Params{
+			MemoryKiB:   cfg.Argon2.MemoryKiB,
+			Time:        cfg.Argon2.Time,
+			Parallelism: cfg.Argon2.Parallelism,
+		},
+		TTLs: auth.SessionTTLs{
+			// The sliding window is the configured session lifetime; the absolute cap
+			// is twice it (F1.5). Two-to-one means an active user is never logged out
+			// and a stolen cookie dies within a bounded period.
+			Idle:     cfg.SessionTTL,
+			Absolute: 2 * cfg.SessionTTL,
+		},
+		Disable2FA:   cfg.Disable2FA,
+		BusinessName: cfg.Business.Name,
+		Logger:       logger,
+	})
+	if err != nil {
+		return fmt.Errorf("initialise authentication: %w", err)
+	}
+
+	// Startup sweeps (ADR-005, F1.8): expired sessions and old attempt rows are
+	// housekeeping, and doing it here means the table does not grow for ever on a
+	// tool nobody prunes. A failure is logged, not fatal: neither sweep affects the
+	// correctness of a request.
+	sweepAtStartup(ctx, st, logger)
+
+	var turnstile web.TurnstileVerifier
+	if cfg.Turnstile.SiteKey != "" {
+		// Reveal, not a cast: config.Secret exists so a credential cannot leak by
+		// accident, and `grep Reveal` is then the complete list of places one leaves
+		// the configuration object. This is one of them.
+		turnstile = web.NewTurnstile(cfg.Turnstile.Secret.Reveal())
+	}
+
+	srv, err := web.New(web.Deps{
+		Config: web.Config{
+			BaseURL:         cfg.BaseURL,
+			Version:         version,
+			TrustProxy:      cfg.TrustProxy,
+			BusinessName:    cfg.Business.Name,
+			SessionAbsolute: 2 * cfg.SessionTTL,
+			Turnstile: struct {
+				SiteKey string
+				Secret  string
+			}{SiteKey: cfg.Turnstile.SiteKey},
+		},
+		Logger:          logger,
+		Checker:         st,
+		Auth:            authSvc,
+		Store:           st,
+		SessionIdle:     cfg.SessionTTL,
+		SessionAbsolute: 2 * cfg.SessionTTL,
+		Turnstile:       turnstile,
+	})
 	if err != nil {
 		return err
 	}
@@ -108,4 +166,22 @@ func newLogger(stdout io.Writer, cfg config.Config) *slog.Logger {
 		logger.Warn("CAFF_DISABLE_2FA is set: two-factor authentication is off")
 	}
 	return logger
+}
+
+// sweepAtStartup removes rows that can never be useful again. It is deliberately
+// best-effort: a locked database at boot should not stop the server, and a sweep
+// that fails is retried on the next start.
+func sweepAtStartup(ctx context.Context, st *store.Store, logger *slog.Logger) {
+	sweepCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if n, err := store.SweepExpiredSessions(sweepCtx, st.DB()); err != nil {
+		logger.Warn("could not sweep expired sessions", "err", err)
+	} else if n > 0 {
+		logger.Info("swept expired sessions", "rows", n)
+	}
+	if n, err := store.SweepOldLoginAttempts(sweepCtx, st.DB(), time.Now().Add(-auth.AttemptWindow)); err != nil {
+		logger.Warn("could not sweep old login attempts", "err", err)
+	} else if n > 0 {
+		logger.Info("swept old login attempts", "rows", n)
+	}
 }

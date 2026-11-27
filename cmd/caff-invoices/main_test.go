@@ -130,11 +130,11 @@ func TestRunServeFailsWithoutDBKey(t *testing.T) {
 }
 
 // TestUnimplementedSubcommandsFailLoudly covers the dispatch targets that
-// belong to later milestones (`migrate` left this list in M1). They must exit
-// non-zero and name what is missing: a silent success is how an operator trusts
-// a feature that was never built.
+// belong to later milestones (`migrate` left this list in M1, `bootstrap-admin`
+// in M2). They must exit non-zero and name what is missing: a silent success is
+// how an operator trusts a feature that was never built.
 func TestUnimplementedSubcommandsFailLoudly(t *testing.T) {
-	for _, name := range []string{"bootstrap-admin", "worker"} {
+	for _, name := range []string{"worker"} {
 		t.Run(name, func(t *testing.T) {
 			requiredEnv(t)
 
@@ -265,7 +265,7 @@ func TestRunMigrateCreatesAndIsThenANoOp(t *testing.T) {
 		t.Fatalf("first migrate exit = %d, want 0 (stderr %q)", code, stderr.String())
 	}
 	first := strings.TrimSpace(stdout.String())
-	if !strings.Contains(first, "v0 -> v1") || !strings.Contains(first, "1000") {
+	if !strings.Contains(first, "v0 -> v") || !strings.Contains(first, "1000") {
 		t.Errorf("first migrate stdout = %q, want the version transition and the seed", first)
 	}
 

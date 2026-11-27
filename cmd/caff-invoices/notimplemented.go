@@ -19,22 +19,10 @@ var errNotImplemented = errors.New("not implemented")
 // command that silently does nothing is how an operator ends up trusting a
 // feature that was never built.
 //
-//   bootstrap-admin  -> M2 (auth, Argon2id)
-//   worker           -> M4 (scheduler: recurring invoices, email queue)
+//   worker           -> M12 (scheduler: recurring invoices, email queue)
 //
-// `migrate` was here until M1 and now lives in migrate.go.
-
-// cmdBootstrapAdmin creates the single account. Not implemented before M2.
-func cmdBootstrapAdmin(_ context.Context, args []string, _ io.Writer, stderr io.Writer) error {
-	fs := newFlagSet("bootstrap-admin", stderr)
-	if err := parseFlags(fs, args); err != nil {
-		return err
-	}
-	if _, err := config.Load(); err != nil {
-		return err
-	}
-	return fmt.Errorf("bootstrap-admin: %w (authentication lands in M2)", errNotImplemented)
-}
+// `migrate` was here until M1 (migrate.go) and `bootstrap-admin` until M2
+// (bootstrap.go).
 
 // cmdWorker runs the scheduler. Not implemented before M4.
 //
