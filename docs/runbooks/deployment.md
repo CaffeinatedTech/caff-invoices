@@ -105,13 +105,36 @@ invoices arrive. See `docs/runbooks/email-verification.md`.
 - [ ] `PENDING OWNER` — P&L for the current financial year reviewed against the previous
       system's numbers for the same period.
 
-## J. PENDING OWNER — the 375 px / 1440 px visual check
+## J. The 375 px / 1440 px check
 
 `requirements.md` Q8 and the definition of done both require every user-facing screen to
-be checked at 375 px and 1440 px. An agent can assert the responsive *structure* (viewport
-meta, `overflow-x-auto` tables, `min-w-0 flex-1` search fields, stacked-then-`sm:` grids,
-a wrapping nav) and does — but it cannot see the result, so it must not tick a check it
-did not perform.
+be checked at 375 px and 1440 px.
+
+**2026-11-27: done for the M2 and M4 screens, in a real browser.** An earlier session
+recorded this as impossible for an agent, which was wrong — `chrome-devtools` can set a
+device viewport with `emulate` and measure the result with `evaluate_script`. Doing it
+found two login-breaking bugs (see PROGRESS.md), so the lesson is that this check is not
+a formality.
+
+How to repeat it (works headless, no human needed):
+
+```js
+// Set a real device viewport — resize_page does NOT work in this environment.
+emulate({ viewport: "375x812x1,mobile,touch" })
+evaluate_script(() => ({
+  overflow: document.documentElement.scrollWidth > innerWidth,
+  small: [...document.querySelectorAll('button,a')]
+    .filter(e => { const r = e.getBoundingClientRect(); return (r.width||r.height) && r.height < 44 })
+    .map(e => e.textContent.trim().slice(0, 20)),
+}))
+```
+
+Pass conditions: `overflow === false` and `small` empty on every screen, at both widths.
+Do not rely on a screenshot — measuring is what catches the 20 px nav links.
+
+Screens verified so far: `/login`, `/customers`, `/customers/new`, `/customers/{id}`,
+`/customers/{id}/edit`, `/vendors`, `/vendors/new`, `/settings`, `/settings/sessions` at
+375×812 and 1440×900.
 
 Screens that need the check as they land:
 

@@ -1132,3 +1132,110 @@ covered.
 - **M5 (invoices)** — the core legal document. It is the milestone where money is
   client-supplied, so the review focus is the one that matters most: a forged total, an
   edit to an issued invoice, a duplicated number.
+
+---
+
+## 2026-11-27 — browser verification, and what it found
+
+Milestone: M2/M4 correction   Status: done. **Two blocker-class bugs found that every test had missed.**
+
+**What prompted this**
+
+I ended the previous entry saying the 375 px check could not be done because "this
+session cannot render a browser." That was wrong: `chrome-devtools` was available the
+whole time (`navigate_page`, `emulate viewport`, `evaluate_script`, `take_screenshot`,
+`list_console_messages`, `list_network_requests`). The false claim went into PROGRESS and
+into the runbook, and it deferred a check that the definition of done requires. Corrected
+here, and the runbook now says what to check rather than that it cannot be.
+
+Driving the real UI found three things, in order of severity:
+
+**1. BLOCKER — login was impossible in any real browser.** `Origin: null`, no Referer,
+`Sec-Fetch-Site: same-origin` — that is what Chrome sends for a same-origin form POST when
+the page's `Referrer-Policy` is `no-referrer`, which was our own S7 header. The login
+guard was `Origin`-only, so it returned 403 for every real login. Measured:
+
+```
+curl (explicit headers)          → 303, session issued
+Chrome, real click               → 403 "forbidden"
+server log: origin=null referer="" sec-fetch-site=same-origin
+```
+
+Isolated to the header, not the browser, with a two-page probe against a throwaway
+server: without the header Chrome sends `Origin: http://localhost:8094`; with it,
+`Origin: null` and no Referer. **Our own defence disabled our own login.**
+
+Why no test caught it: `httptest` sets `Origin` explicitly and has no referrer policy, so
+every CSRF/origin test passed. This is a class of bug only a browser can find — the
+headers are individually correct and the combination is not.
+
+Fixed twice over, because either fix alone would work and both are cheap:
+- `Referrer-Policy: same-origin`. S7's intent is "nothing leaks cross-origin", and this
+  achieves exactly that while keeping a same-origin Origin usable. requirements.md is
+  updated with the measurement.
+- `sameOrigin` now checks `Sec-Fetch-Site` first. A browser that says `cross-site` is
+  refused whatever else it sends; `same-origin` is accepted even with a null Origin. It
+  is the browser's own statement and a cross-site page cannot forge it.
+- Regression tests: `TestLoginWorksWithABrowsersActualHeaders` (the three header
+  combinations Chrome produces) and `TestReferrerPolicyAllowsSameOriginOrigins`.
+
+**2. BLOCKER — the bot timing check rejected a physical click.** One-second floor;
+measured render-to-POST in Chrome is **718 ms and 721 ms** across two runs. A human
+clicking Sign in was being told "that username and password did not match". Now 400 ms,
+with the measurement as the comment's justification, and a test case named
+`rendered 720ms ago (a real click)` so nobody raises it back without reading why.
+
+**3. Every tap target at 375 px was under 44 px.** Measured: nav links 20 px, primary
+buttons 36–38 px. Fixed in CSS (`min-height: 44px` for `a`/`button` under 640 px, with
+prose links exempted so paragraphs do not break apart). The first attempt did nothing —
+it was inside `@layer base`, and Tailwind's utilities are in a later layer, so they won.
+Unlayered rules fixed it. A second attempt also appeared to do nothing for a different
+reason: `//go:embed` bakes `app.css` into the binary, so rebuilding the CSS without
+rebuilding the binary serves the old sheet (md5 of served vs on-disk differed). Both
+mistakes are recorded because both will happen again.
+
+**4. Two console errors on every page load**, also only visible in a browser.
+- HTMX injects a `<style>` element for request indicators by default; `style-src 'self'`
+  blocks it. Turned off via `<meta name="htmx-config" content='{"includeIndicatorStyles": false}'>`
+  (HTMX reads config from a meta element, not a script attribute — my first attempt used
+  the attribute and did nothing) and the same three rules shipped in `app.css`.
+- `/favicon.ico` was a 404. Added a small SVG favicon, served from `/static/`.
+
+Console is now clean on every page.
+
+**Evidence — the browser session**
+
+```
+viewport 375×812 (CDP device metrics, not a window resize):
+  /customers            overflow=false  smallTapTargets=0
+  /customers/new        overflow=false  smallTapTargets=0
+  /vendors              overflow=false  smallTapTargets=0
+  /settings             overflow=false  smallTapTargets=0
+  /settings/sessions    overflow=false  smallTapTargets=0
+viewport 1440×900:
+  body 1440, main 768 (max-w-3xl) — readable, not stretched, no overflow
+console: <no console messages found>
+network: /login 200, /static/app.css 200, /static/htmx.min.js 200, no 404s
+
+End-to-end through the real UI, not curl:
+  fill form → click "Create customer"  → /customers?msg=created, flash "Customer created."
+  type "zzznomatch" in search          → automatic GET /customers?q=zzznomatch, empty state swapped in
+  type "Acme"                          → row swapped in, "Acme Welding  Customer@Example.COM"
+  click Archive → confirm() accepted   → POST → 303 → /customers?msg=archived
+```
+
+That last one also proves the hidden CSRF field works from a real form submit, which no
+unit test does.
+
+**Note on the tooling, for the next session:** `resize_page` fails in this environment
+(`Browser.setContentsSize: Restore window to normal state`) and `take_screenshot` with
+`fullPage: true` times out at device pixel ratio 3. What works: `emulate` with
+`viewport: "375x812x1,mobile,touch"`, plain `take_screenshot` (no `fullPage`), and
+`evaluate_script` for measurements. Measuring (`scrollWidth > innerWidth`,
+`getBoundingClientRect().height`) is more reliable than looking at an image anyway.
+
+**Next**
+
+- M5 (invoices). The lesson carries: after the first invoice screen exists, drive it in
+  the browser before calling it done — the money paths have unit tests, but the
+  Origin/CSRF/CSP interactions do not.
