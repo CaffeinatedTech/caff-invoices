@@ -142,7 +142,11 @@ Recorded so they are not invented later:
 - **F4.1** Fields: customer, invoice number, issue date, due date, line items, notes,
   status, tax-invoice flag, currency (AUD), created/updated timestamps.
 - **F4.2** Line items: description, quantity, unit price, GST treatment
-  (`gst` / `gst-free` / `input-taxed`), and a computed line total. Quantity may be
+  (`gst` / `gst-free` / `input-taxed`), and a computed line total. A unit price may not
+  be negative, a quantity must be greater than zero, and an unknown treatment is
+  refused on the read path as well as the write path. A single line total is capped at
+  `$10,000,000,000` so an absurd price is refused at the boundary rather than wrapping
+  a sum later. Quantity may be
   fractional (hours), and is stored as an **integer scaled by 1000** (`quantity_milli`:
   `1.5` hours is `1500`), never as a float — a `REAL` quantity times a price is a float in
   a money path, which F4.3 forbids. A quantity needing more than three decimal places is
@@ -161,6 +165,12 @@ Recorded so they are not invented later:
   atomically at the moment of issue (see F4.8).
 - **F4.7** Once issued, an invoice's amounts are immutable. Corrections are made by
   voiding and reissuing, not by editing. Editing an issued invoice is a bug.
+  - This is enforced by the database access path, not the interface: every write that
+    touches an invoice's header or lines states `issued_at IS NULL` in its `WHERE`
+    clause, so an edit to an issued invoice affects zero rows and is reported as a
+    refusal. A hidden button is not the guarantee.
+  - A draft may be deleted; an issued invoice may not. Deleting a draft is safe
+    precisely because no number was ever allocated for it (F4.6).
 - **F4.8** **Numbering.** Format is `INV-<calendar-year>-<seq>`, e.g. `INV-2026-0001`.
   The year is the **calendar year of the issue date**, not the financial year. `seq` is
   zero-padded to at least 4 digits.
@@ -169,6 +179,15 @@ Recorded so they are not invented later:
     alone guarantees uniqueness.
   - Allocation is a single transaction that increments the counter and returns the
     value. Two concurrent issues can never receive the same number.
+  - **A number is allocated inside the transaction that writes the invoice**, not
+    before it. A number burned by a failed issue is indistinguishable from a lost
+    invoice, so a failure rolls the counter back with the row and leaves no gap.
+  - **The issue confirmation may show the number that *will* be allocated** by reading
+    the counter without drawing from it, because reserving a number at confirmation
+    would burn one every time the owner changed their mind. The number shown is
+    therefore a preview: if something else issues in between (a second session, or the
+    scheduling worker in F11), the page is stale, and the correct behaviour is to
+    report the number that was actually allocated rather than to issue twice.
   - Numbers are never reused. A gap is acceptable: voided invoices keep their number.
   - **A starting number is configured** (`INVOICE_START`, default 1) so a business can
     cut over from another system without reusing historical numbers. The counter is
@@ -194,6 +213,9 @@ Recorded so they are not invented later:
     shows **`$0.00`** with the note **"GST not collected"**. It does not claim GST, does
     not say "Tax invoice", and does not compute 1/11.
   - Both modes must show the invoice number, issue date, due date and payment terms.
+  - **Payment details are printed only on an issued invoice.** A draft has no document
+    and has not been sent to anyone, so printing the BSB and account number on it
+    invites a payment against a page nobody ever saw.
 
 ### F5 — Payments
 
