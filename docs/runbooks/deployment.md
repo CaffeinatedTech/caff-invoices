@@ -114,3 +114,28 @@ In `PROGRESS.md`, at the end of M13:
    that proved each.
 3. A statement of which criteria were **not verifiable here**, and why — never a claim
    that they passed.
+
+## D2. Verified-by-inspection findings from the M0 review (2026-11-27)
+
+Recorded so the owner does not re-derive them, and so nothing here reads as tested.
+
+- **Both base-image digests are multi-arch index digests** (queried via the registry API
+  with an OCI accept header, not inferred): `golang:1.27.4-bookworm@sha256:ce59b414…`
+  and `distroless/static-debian12:nonroot@sha256:afa5c872…` each return
+  `application/vnd.oci.image.index.v1+json` listing `linux/amd64` and `linux/arm64`.
+  So the `buildx --platform linux/amd64,linux/arm64` path in § E is not blocked by the
+  pinning.
+- **Both Tailwind checksums in the Dockerfile match upstream.** Downloaded
+  `tailwindcss-linux-x64` and `tailwindcss-linux-arm64` from the v4.3.5 release and hashed
+  them: `e47695ce…` and `ffcd0d21…` as written. A wrong sum fails the build rather than
+  shipping a swapped binary.
+- **The runtime image embeds its own timezone database** (`import _ "time/tzdata"`), so
+  `Australia/Sydney` resolves without `/usr/share/zoneinfo` and without `TZ`. Verified in
+  the built binary. This is load-bearing for FY boundaries and `overdue`.
+- **CA roots are still an assumption.** A TLS send from `distroless/static-debian12` has
+  not been attempted; it is the § H proof, not something to take on trust.
+- **`/data` must be a named volume or a pre-chowned host directory.** A bind mount of a
+  root-owned directory discards the image's `chown 65532` and the app cannot create its
+  database. This is the § F item, restated because it is the likeliest first-run failure.
+- **State that the image has never been built.** Neither `docker build` nor `buildx` was
+  run here; § E items 1–7 remain untouched.

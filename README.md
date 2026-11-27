@@ -93,7 +93,7 @@ silent misconfiguration.
 | `CAFF_ACCOUNT_NO` | yes | 5–10 digits |
 | `CAFF_ACCOUNT_NAME` | yes | printed with the payment details |
 | `CAFF_PAYID` | no | alternative payment method, printed alongside the bank details |
-| `CAFF_INVOICE_TEMPLATE` | no | default `INV-{year}-{seq}`; only those two placeholders; `{year}` is the calendar year (ADR-007) |
+| `CAFF_INVOICE_TEMPLATE` | no | default `INV-{year}-{seq}`; `{seq}` is **mandatory**, `{year}` optional; `{year}` is the calendar year (ADR-007) |
 | `CAFF_INVOICE_START` | no | seed for the continuous sequence, default `1`, must be `>= 1`. **Must exceed the highest number issued by the previous system.** Seeded once; ignored after that. |
 | `CAFF_GST_REGISTERED` | no | default `false`. False prints `$0.00` GST, "GST not collected" and the heading "Invoice" (F5a) |
 | `CAFF_TURNSTILE_SITE_KEY` / `CAFF_TURNSTILE_SECRET` | both or neither | bot mitigation on the login form; off when unset |
@@ -160,13 +160,24 @@ Nothing above is a real credential; the values are synthetic.
 docker build -t caff-invoices:dev .
 docker run --rm -p 8080:8080 \
   -v caff-data:/data \
-  -e CAFF_DB_KEY=... \
+  --env-file ./caff.env \
   caff-invoices:dev
 ```
+
+`--env-file` rather than a `-e` chain on purpose: the container needs **eleven** required
+variables, not one, and a copy-pasteable snippet that only sets `CAFF_DB_KEY` produces a
+container that exits immediately with a list of "required but not set" errors. The file
+is the same set as the local section above plus `CAFF_DATA_DIR=/data` and
+`CAFF_LISTEN_ADDR=:8080` (both already defaulted by the image). Keep it out of git —
+`.gitignore` and `.dockerignore` both deny `.env*`.
 
 The runtime image is distroless/static: no shell, no package manager, non-root uid
 65532, state on `/data`. `HEALTHCHECK` calls `caff-invoices healthcheck`, which is a
 decrypting database read (F12.3), not a port probe.
+
+Use a **named volume** (`-v caff-data:/data`) or a host directory already chowned to
+uid 65532. A plain bind mount of a root-owned directory discards the image's `/data`
+ownership and the container then cannot create its database.
 
 **This image has never been built in this repository's build environment** — no Docker
 daemon was available. It is reviewed by inspection against checklist D in

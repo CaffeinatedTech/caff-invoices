@@ -26,10 +26,12 @@ RUN set -eu; \
     echo "${sum}  /usr/local/bin/tailwindcss" | sha256sum -c -; \
     chmod +x /usr/local/bin/tailwindcss
 
-# Dependency layer. There are no Go dependencies yet, so go.mod is the whole
-# layer; go.sum joins it in M1 with the first real dependency (a wildcard COPY
-# would fail the build today, since no go.sum exists).
-COPY go.mod ./
+# Dependency layer, kept separate so a source change does not re-download the
+# module graph. `COPY go.mod go.sum ./` is correct from M1 on, when the first
+# real dependency (ncruces/go-sqlite3, ADR-002) brings a go.sum; before that the
+# wildcard form would fail the build outright, which is why this line and the
+# dependency land together (PROGRESS.md M1).
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
@@ -41,6 +43,11 @@ ARG VERSION=dev
 # prove web/input.css compiles.
 RUN tailwindcss -i web/input.css -o web/static/app.css --minify
 
+# The output directory is created explicitly rather than left to `go build -o`
+# making its parent: that behaviour is real but undocumented, and this is the
+# only unexplained precondition in the stage.
+RUN mkdir -p /out/data && chown 65532:65532 /out/data
+
 # CGO_ENABLED=0 is the build-time proof of ADR-002: the whole stack is pure Go,
 # so there is no C toolchain, no musl static link, and no libc in the runtime
 # image. A CGO build would defeat the distroless static base.
@@ -49,8 +56,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
       -o /out/caff-invoices ./cmd/caff-invoices
 
 # The non-root runtime uid (65532 in the distroless nonroot image) must own
-# /data before the volume is mounted, or the database cannot be created.
-RUN mkdir -p /out/data && chown 65532:65532 /out/data
+# /data before the volume is mounted, or the database cannot be created. A
+# *named* volume inherits this ownership; a bind mount of a root-owned host
+# directory does not, which the deployment runbook calls out.
 
 # --- runtime stage -------------------------------------------------------------
 # distroless/static: no shell, no package manager, no libc beyond what a static

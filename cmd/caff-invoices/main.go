@@ -14,6 +14,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	// Embedded IANA timezone database. The runtime image is distroless/static,
+	// which may not ship /usr/share/zoneinfo, and every financial-year boundary
+	// and every `overdue` calculation needs Australia/Sydney specifically. A
+	// time.LoadLocation failure only in the container is the worst place to find
+	// this out. Cost: ~410 KB in a ~12 MB binary. Stdlib, no CGO.
+	_ "time/tzdata"
 )
 
 // version is overridden at build time with -ldflags "-X main.version=<value>".

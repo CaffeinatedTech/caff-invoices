@@ -21,7 +21,11 @@ import (
 //go:embed templates/layout.html templates/pages/*.html
 var templatesFS embed.FS
 
-//go:embed static
+// The embed names extensions rather than the whole directory: embedding `static`
+// also embeds static/README.md, which would then be publicly served at
+// /static/README.md. A provenance note is developer documentation, not an asset.
+//
+//go:embed static/*.js static/*.css
 var staticFS embed.FS
 
 // Renderer executes a page template inside the shared layout.

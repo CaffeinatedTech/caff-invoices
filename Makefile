@@ -11,7 +11,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 
 TAILWIND ?= tailwindcss
 
-.PHONY: build test vet fmt fmt-check css run clean check
+.PHONY: build test vet fmt fmt-check css run clean check vuln
 
 ## build: compile the single binary
 build:
@@ -35,6 +35,9 @@ fmt-check:
 	if [ -n "$$out" ]; then echo "not gofmt-clean:"; echo "$$out"; exit 1; fi
 
 ## css: rebuild web/static/app.css from web/input.css
+##   requires tailwindcss v4.3.5 — the version the Dockerfile pins and the
+##   version the committed app.css was generated with. A different version may
+##   produce a diff the image would never produce.
 css:
 	$(TAILWIND) -i web/input.css -o web/static/app.css --minify
 
@@ -42,8 +45,17 @@ css:
 run:
 	go run $(CMD) serve
 
-## check: everything CI must pass
-check: fmt-check vet test
+## check: everything CI must pass. Q6 names `go build ./...` explicitly, so it is
+## a dependency here rather than implicitly covered by `go test` compiling the
+## same packages — `make check` should express the documented command set.
+check: fmt-check vet build test
+
+## vuln: govulncheck over the module (S12). Needs the tool installed:
+##   go install golang.org/x/vuln/cmd/govulncheck@latest
+## There is no CI yet; M13 owns that decision. The command lives here so it has
+## one home rather than being retyped.
+vuln:
+	govulncheck ./...
 
 ## clean: remove build output
 clean:

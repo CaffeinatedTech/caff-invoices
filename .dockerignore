@@ -45,3 +45,6 @@ docs/
 __pycache__/
 *.pyc
 .venv/
+
+# Licence notices are not served as assets, but they are not markdown either.
+!web/static/*.LICENSE

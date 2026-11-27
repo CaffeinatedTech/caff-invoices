@@ -218,6 +218,21 @@ func TestStaticAssetsAreServed(t *testing.T) {
 	}
 }
 
+func TestStaticMigrationDocIsNotPublished(t *testing.T) {
+	// web/static/README.md is provenance documentation. It must not be served:
+	// the embed is narrowed to *.js and *.css for exactly this reason, and a
+	// regression that widened it to the whole directory would otherwise pass
+	// every other test in this file.
+	srv := newTestServer(t, health.NotConfigured{})
+	rec := httptest.NewRecorder()
+
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/README.md", nil))
+
+	if rec.Code == http.StatusOK {
+		t.Fatalf("static README is published (status %d); narrow the //go:embed pattern", rec.Code)
+	}
+}
+
 func TestStaticPathTraversalIsRefused(t *testing.T) {
 	srv := newTestServer(t, health.NotConfigured{})
 	rec := httptest.NewRecorder()
