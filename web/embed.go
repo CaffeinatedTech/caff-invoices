@@ -52,6 +52,15 @@ func NewRenderer() (*Renderer, error) {
 		return nil, fmt.Errorf("glob partial templates: %w", err)
 	}
 
+	funcs := template.FuncMap{
+		// dict lets a shared partial be called with named arguments from a template:
+		// {{template "empty" (dict "title" "…" "body" "…")}}. Without it every partial
+		// needs a struct, which pushes view-model types into the web package for each
+		// one. It errors on an odd argument count so a typo fails loudly at render
+		// rather than producing a partial with a missing field.
+		"dict": templateDict,
+	}
+
 	pages := make(map[string]*template.Template, len(names))
 	for _, name := range names {
 		// Every page gets the layout and every partial: a page can use any shared
@@ -59,7 +68,7 @@ func NewRenderer() (*Renderer, error) {
 		// fails at parse time rather than at render time in front of a user.
 		files := append([]string{"templates/layout.html"}, partials...)
 		files = append(files, name)
-		tmpl, err := template.New(path.Base(name)).ParseFS(templatesFS, files...)
+		tmpl, err := template.New(path.Base(name)).Funcs(funcs).ParseFS(templatesFS, files...)
 		if err != nil {
 			return nil, fmt.Errorf("parse %s: %w", name, err)
 		}
@@ -91,4 +100,46 @@ func Static() (fs.FS, error) {
 		return nil, fmt.Errorf("sub static: %w", err)
 	}
 	return sub, nil
+}
+
+// RenderPartial executes one named template (a "define" block) on its own, without
+// the layout, for an HTMX response that swaps into an element rather than replacing
+// the page. The name is a template name, not a file name.
+func (r *Renderer) RenderPartial(w io.Writer, name string, data any) error {
+	// Partials live in every page's set identically, so any page's set resolves the
+	// name; using a named page keeps the lookup deterministic instead of relying on
+	// map iteration order.
+	for _, tmpl := range r.pages {
+		if tmpl.Lookup(name) == nil {
+			continue
+		}
+		var buf strings.Builder
+		if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
+			return fmt.Errorf("render partial %s: %w", name, err)
+		}
+		_, err := io.WriteString(w, buf.String())
+		return err
+	}
+	return fmt.Errorf("unknown partial template %q", name)
+}
+
+// templateDict builds a map from alternating string keys and values, for the
+// data-passing form of {{template}}. html/template treats a map with string keys as
+// a field-per-key value, so a partial can read .title etc.
+func templateDict(kv ...any) (map[string]any, error) {
+	if len(kv)%2 != 0 {
+		return nil, fmt.Errorf("dict needs an even number of arguments, got %d", len(kv))
+	}
+	m := make(map[string]any, len(kv)/2)
+	for i := 0; i < len(kv); i += 2 {
+		key, ok := kv[i].(string)
+		if !ok {
+			return nil, fmt.Errorf("dict key %d is not a string", i/2)
+		}
+		if _, dup := m[key]; dup {
+			return nil, fmt.Errorf("dict has a duplicate key %q", key)
+		}
+		m[key] = kv[i+1]
+	}
+	return m, nil
 }

@@ -145,6 +145,25 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 
 	mux.HandleFunc("GET /{$}", s.handleHome)
 
+	mux.HandleFunc("GET /customers", s.handleCustomersList)
+	mux.HandleFunc("GET /customers/new", s.handleCustomerNew)
+	mux.HandleFunc("POST /customers", s.handleCustomerCreate)
+	mux.HandleFunc("GET /customers/{id}", s.handleCustomerDetail)
+	mux.HandleFunc("GET /customers/{id}/edit", s.handleCustomerEdit)
+	mux.HandleFunc("POST /customers/{id}", s.handleCustomerUpdate)
+	mux.HandleFunc("POST /customers/{id}/archive", s.handleCustomerArchive)
+	mux.HandleFunc("POST /customers/{id}/restore", s.handleCustomerRestore)
+	mux.HandleFunc("POST /customers/{id}/delete", s.handleCustomerDelete)
+
+	mux.HandleFunc("GET /vendors", s.handleVendorsList)
+	mux.HandleFunc("GET /vendors/new", s.handleVendorNew)
+	mux.HandleFunc("POST /vendors", s.handleVendorCreate)
+	mux.HandleFunc("GET /vendors/{id}/edit", s.handleVendorEdit)
+	mux.HandleFunc("POST /vendors/{id}", s.handleVendorUpdate)
+	mux.HandleFunc("POST /vendors/{id}/archive", s.handleVendorArchive)
+	mux.HandleFunc("POST /vendors/{id}/restore", s.handleVendorRestore)
+	mux.HandleFunc("POST /vendors/{id}/delete", s.handleVendorDelete)
+
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("GET /settings/sessions", s.handleSessions)
 	mux.HandleFunc("POST /settings/sessions/{id}/revoke", s.handleRevokeSession)

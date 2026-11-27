@@ -1,0 +1,64 @@
+{{define "content" -}}
+<div class="flex flex-wrap items-center justify-between gap-3">
+  <h1 class="text-2xl font-semibold tracking-tight">Vendors</h1>
+  <a href="/vendors/new"
+     class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">New vendor</a>
+</div>
+<p class="mt-1 text-sm text-slate-600">Who you buy from. Vendors appear on expenses.</p>
+
+{{template "flash" .}}
+
+<form method="get" action="/vendors" class="mt-6 flex flex-wrap items-end gap-3">
+  <div class="min-w-0 flex-1">
+    <label for="q" class="block text-sm font-medium">Search</label>
+    <input id="q" name="q" type="search" value="{{.Search}}" placeholder="Name or email"
+           hx-get="/vendors" hx-trigger="input changed delay:300ms, search"
+           hx-target="#vendor-results" hx-select="#vendor-results" hx-swap="outerHTML"
+           hx-include="[name='archived']"
+           class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+  </div>
+  <label class="flex items-center gap-2 text-sm">
+    <input type="checkbox" name="archived" value="1" {{if .IncludeArchived}}checked{{end}}
+           hx-get="/vendors" hx-trigger="change" hx-target="#vendor-results"
+           hx-select="#vendor-results" hx-swap="outerHTML" hx-include="[name='q']">
+    Show archived
+  </label>
+  <button type="submit"
+          class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">Search</button>
+</form>
+
+{{template "vendor_rows" .}}
+{{- end}}
+
+{{define "vendor_rows" -}}
+<div id="vendor-results">
+{{if .Vendors}}
+<div class="mt-4 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+  <table class="min-w-full text-sm">
+    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr><th class="px-4 py-2 font-medium">Name</th><th class="px-4 py-2 font-medium">Email</th><th class="px-4 py-2 font-medium">Phone</th><th class="px-4 py-2"><span class="sr-only">Actions</span></th></tr>
+    </thead>
+    <tbody class="divide-y divide-slate-100">
+      {{range .Vendors}}
+      <tr class="hover:bg-slate-50">
+        <td class="px-4 py-2">
+          {{.Name}}
+          {{if .Archived}}<span class="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-600">archived</span>{{end}}
+        </td>
+        <td class="px-4 py-2 text-slate-600">{{if .EmailDisplay}}{{.EmailDisplay}}{{else}}—{{end}}</td>
+        <td class="px-4 py-2 text-slate-600">{{if .Phone}}{{.Phone}}{{else}}—{{end}}</td>
+        <td class="px-4 py-2 text-right">
+          <a class="text-xs text-slate-600 underline underline-offset-4" href="/vendors/{{.ID}}/edit">Edit</a>
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{else if .Search}}
+{{template "empty" (dict "title" "No vendors match that search" "body" "Try a shorter search, or clear it." "actionHref" "/vendors" "actionLabel" "Clear search")}}
+{{else}}
+{{template "empty" (dict "title" "No vendors yet" "body" "A vendor needs only a name. They appear on expenses, never on invoices." "actionHref" "/vendors/new" "actionLabel" "Add your first vendor")}}
+{{end}}
+</div>
+{{- end}}

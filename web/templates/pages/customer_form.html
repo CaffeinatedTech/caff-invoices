@@ -1,0 +1,51 @@
+{{define "content" -}}
+<div class="mx-auto w-full max-w-2xl">
+  <div class="flex items-center justify-between gap-3">
+    <h1 class="text-2xl font-semibold tracking-tight">{{if .IsEdit}}Edit customer{{else}}New customer{{end}}</h1>
+    <a class="text-sm text-slate-600 underline underline-offset-4" href="/customers">Back to customers</a>
+  </div>
+
+  {{if .Duplicates}}
+  <div class="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+    <p class="font-medium">A customer with this name already exists.</p>
+    <ul class="mt-1 list-inside list-disc">
+      {{range .Duplicates}}<li><a class="underline" href="/customers/{{.ID}}">{{.Name}}</a>{{if .EmailDisplay}} — {{.EmailDisplay}}{{end}}</li>{{end}}
+    </ul>
+    <p class="mt-1 text-xs">This is a warning, not a block: you can still save if it really is a different customer.</p>
+  </div>
+  {{end}}
+
+  <form method="post" action="{{if .IsEdit}}/customers/{{.ID}}{{else}}/customers{{end}}" class="mt-4">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+
+    {{template "field" (dict "name" "name" "label" "Name" "value" .Input.Name "error" (index .Errors "name") "required" true "hint" "The only required field.")}}
+    {{template "field" (dict "name" "contact_name" "label" "Contact name" "value" .Input.ContactName "error" (index .Errors "contact_name"))}}
+    {{template "field" (dict "name" "email" "label" "Email" "type" "email" "value" .Input.Email "error" (index .Errors "email") "autocomplete" "off" "hint" "Printed on invoices and used to send them.")}}
+    {{template "field" (dict "name" "phone" "label" "Phone" "type" "tel" "value" .Input.Phone "error" (index .Errors "phone"))}}
+    {{template "field" (dict "name" "abn" "label" "ABN" "value" .Input.ABN "error" (index .Errors "abn") "hint" "11 digits. Optional — a customer need not be a business.")}}
+
+    <fieldset class="mt-6">
+      <legend class="text-sm font-medium">Address</legend>
+      {{template "field" (dict "name" "address_line1" "label" "Address line 1" "value" .Input.AddressLine1 "error" (index .Errors "address_line1"))}}
+      {{template "field" (dict "name" "address_line2" "label" "Address line 2" "value" .Input.AddressLine2 "error" (index .Errors "address_line2"))}}
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        {{template "field" (dict "name" "suburb" "label" "Suburb" "value" .Input.Suburb "error" (index .Errors "suburb"))}}
+        {{template "field" (dict "name" "state" "label" "State" "value" .Input.State "error" (index .Errors "state"))}}
+        {{template "field" (dict "name" "postcode" "label" "Postcode" "value" .Input.Postcode "error" (index .Errors "postcode"))}}
+      </div>
+      {{template "field" (dict "name" "country" "label" "Country" "value" .Input.Country "error" (index .Errors "country") "hint" "Two-letter code, default AU.")}}
+    </fieldset>
+
+    {{template "field" (dict "name" "payment_terms_days" "label" "Payment terms (days)" "type" "number" "value" (printf "%d" .Input.PaymentTermsDays) "error" (index .Errors "payment_terms_days") "hint" "Used to work out the due date of a new invoice. Default 14.")}}
+    {{template "field" (dict "name" "notes" "label" "Notes" "type" "textarea" "value" .Input.Notes "error" (index .Errors "notes") "rows" 4)}}
+
+    <div class="mt-6 flex items-center gap-3">
+      <button type="submit"
+              class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+        {{if .IsEdit}}Save changes{{else}}Create customer{{end}}
+      </button>
+      <a class="text-sm text-slate-600 underline underline-offset-4" href="/customers">Cancel</a>
+    </div>
+  </form>
+</div>
+{{- end}}

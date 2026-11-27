@@ -1,0 +1,24 @@
+{{define "content" -}}
+<div class="mx-auto w-full max-w-xl">
+  <div class="flex items-center justify-between gap-3">
+    <h1 class="text-2xl font-semibold tracking-tight">{{if .IsEdit}}Edit vendor{{else}}New vendor{{end}}</h1>
+    <a class="text-sm text-slate-600 underline underline-offset-4" href="/vendors">Back to vendors</a>
+  </div>
+
+  <form method="post" action="{{if .IsEdit}}/vendors/{{.ID}}{{else}}/vendors{{end}}" class="mt-4">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    {{template "field" (dict "name" "name" "label" "Name" "value" .Input.Name "error" (index .Errors "name") "required" true)}}
+    {{template "field" (dict "name" "email" "label" "Email" "type" "email" "value" .Input.Email "error" (index .Errors "email") "autocomplete" "off")}}
+    {{template "field" (dict "name" "phone" "label" "Phone" "type" "tel" "value" .Input.Phone "error" (index .Errors "phone"))}}
+    {{template "field" (dict "name" "abn" "label" "ABN" "value" .Input.ABN "error" (index .Errors "abn") "hint" "11 digits. Optional.")}}
+    {{template "field" (dict "name" "notes" "label" "Notes" "type" "textarea" "value" .Input.Notes "error" (index .Errors "notes") "rows" 3)}}
+    <div class="mt-6 flex items-center gap-3">
+      <button type="submit"
+              class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+        {{if .IsEdit}}Save changes{{else}}Create vendor{{end}}
+      </button>
+      <a class="text-sm text-slate-600 underline underline-offset-4" href="/vendors">Cancel</a>
+    </div>
+  </form>
+</div>
+{{- end}}
