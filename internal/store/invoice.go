@@ -777,25 +777,6 @@ func matchesStatus(inv Invoice, status string) bool {
 	return string(inv.Status) == status
 }
 
-// CountInvoicesByStatus returns the number of invoices in each derived status,
-// for the list's filter counts. It reuses ListInvoices so the counts cannot
-// disagree with the list.
-func CountInvoicesByStatus(ctx context.Context, db *sql.DB, gstRegistered bool) (map[string]int, error) {
-	all, err := ListInvoices(ctx, db, ListInvoicesOptions{}, gstRegistered)
-	if err != nil {
-		return nil, err
-	}
-	counts := make(map[string]int, len(invoiceStatuses))
-	for _, inv := range all {
-		counts[string(inv.Status)]++
-		if inv.Overdue {
-			counts["overdue"]++
-		}
-	}
-	counts["all"] = len(all)
-	return counts, nil
-}
-
 // formatDate renders a calendar date column: ISO-8601, in Sydney, so the date
 // stored is the date the document shows.
 func formatDate(t time.Time) string {
