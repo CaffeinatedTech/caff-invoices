@@ -141,7 +141,7 @@ func (e *testEnv) login() []*http.Cookie {
 	form := url.Values{
 		"username":    {"owner"},
 		"password":    {testPassword},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}
 	rec := e.do(http.MethodPost, "/login", form, nil)
 	if rec.Code != http.StatusSeeOther {
@@ -367,4 +367,47 @@ func newLoginRequestFor(t *testing.T, method, path string) *http.Request {
 	req.Header.Set("Origin", testBaseURL)
 	req.RemoteAddr = "203.0.113.9:54321"
 	return req
+}
+
+// newTestServerWithTurnstile builds a server with a Turnstile site key configured,
+// for the CSP and widget tests.
+func newTestServerWithTurnstile(t *testing.T, siteKey string) *Server {
+	t.Helper()
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	st, err := store.Create(dir, key)
+	if err != nil {
+		t.Fatalf("store.Create() error = %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := store.Migrate(context.Background(), st.DB(), store.Options{InvoiceStart: 1}); err != nil {
+		t.Fatalf("Migrate() error = %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc, err := auth.NewService(st.DB(), auth.Config{
+		Params: testParams,
+		TTLs:   auth.SessionTTLs{Idle: time.Hour, Absolute: 2 * time.Hour},
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("auth.NewService() error = %v", err)
+	}
+	cfg := Config{BaseURL: testBaseURL, Version: "test"}
+	cfg.Turnstile.SiteKey = siteKey
+	srv, err := New(Deps{
+		Config:          cfg,
+		Logger:          logger,
+		Checker:         health.NotConfigured{},
+		Auth:            svc,
+		Store:           st,
+		SessionIdle:     time.Hour,
+		SessionAbsolute: 2 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return srv
 }

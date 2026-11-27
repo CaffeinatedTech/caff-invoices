@@ -14,6 +14,13 @@ import (
 // contentSecurityPolicy is the S7 policy: no inline script, no inline style,
 // no remote anything. HTMX is served from /static, and the templates carry no
 // inline handlers, so 'self' is sufficient and 'unsafe-inline' never appears.
+//
+// The one exception is Cloudflare Turnstile, and it is an exception only when the
+// operator has configured it: the widget is a remote script plus an iframe, and a
+// `script-src 'self'` policy would block it so completely that a login could never
+// pass. Rather than weaken the policy for everyone, the Turnstile origins are added
+// only when a site key is configured (turnstileCSP). A deployment without Turnstile
+// — the default — keeps the strictest policy.
 const contentSecurityPolicy = "default-src 'self'; " +
 	"script-src 'self'; " +
 	"style-src 'self'; " +
@@ -48,9 +55,19 @@ func middlewareChain(next http.Handler, cfg Config, logger *slog.Logger) http.Ha
 // only when the configured base URL is https.
 func securityHeaders(next http.Handler, cfg Config) http.Handler {
 	hsts := strings.HasPrefix(cfg.BaseURL, "https://")
+	csp := contentSecurityPolicy
+	if cfg.Turnstile.SiteKey != "" {
+		// Override the three directives Turnstile needs, leaving every other
+		// directive — and especially frame-ancestors 'none' — exactly as it was.
+		csp = strings.NewReplacer(
+			"script-src 'self';", "script-src 'self' https://challenges.cloudflare.com;",
+			"connect-src 'self';", "connect-src 'self' https://challenges.cloudflare.com;",
+		).Replace(contentSecurityPolicy) +
+			"; frame-src https://challenges.cloudflare.com"
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("Content-Security-Policy", contentSecurityPolicy)
+		h.Set("Content-Security-Policy", csp)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")

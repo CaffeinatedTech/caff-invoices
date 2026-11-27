@@ -1,0 +1,256 @@
+package web
+
+// Unit tests for the small functions whose whole job is a security decision. Each
+// was previously only exercised indirectly through a handler test, which passes
+// while leaving the one input that matters untested: an attacker-controlled header,
+// or a path the mux normalises differently from isPublic.
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+// TestClientIP is the S8 test the review focus names directly: rate-limit bypass
+// via X-Forwarded-For when the proxy is not trusted.
+func TestClientIP(t *testing.T) {
+	tests := []struct {
+		name       string
+		remoteAddr string
+		headers    map[string]string
+		trustProxy bool
+		want       string
+	}{
+		{
+			name:       "no proxy: forwarded header is ignored",
+			remoteAddr: "203.0.113.9:1234",
+			headers:    map[string]string{"X-Forwarded-For": "1.2.3.4"},
+			trustProxy: false,
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "no proxy: X-Real-IP is ignored",
+			remoteAddr: "203.0.113.9:1234",
+			headers:    map[string]string{"X-Real-IP": "1.2.3.4"},
+			trustProxy: false,
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "no proxy: both ignored",
+			remoteAddr: "203.0.113.9:1234",
+			headers: map[string]string{
+				"X-Forwarded-For": "1.2.3.4, 5.6.7.8",
+				"X-Real-IP":       "9.9.9.9",
+			},
+			trustProxy: false,
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "proxy: rightmost forwarded entry wins over client-supplied",
+			remoteAddr: "10.0.0.1:1234",
+			// The client sent 1.2.3.4; the proxy appended the real peer 203.0.113.9.
+			headers:    map[string]string{"X-Forwarded-For": "1.2.3.4, 203.0.113.9"},
+			trustProxy: true,
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "proxy: a client-supplied entry to the left is not used",
+			remoteAddr: "10.0.0.1:1234",
+			headers:    map[string]string{"X-Forwarded-For": "203.0.113.9, 10.0.0.1"},
+			trustProxy: true,
+			want:       "10.0.0.1",
+		},
+		{
+			name:       "proxy: falls back to X-Real-IP",
+			remoteAddr: "10.0.0.1:1234",
+			headers:    map[string]string{"X-Real-IP": "203.0.113.9"},
+			trustProxy: true,
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "proxy: garbage forwarded header falls back to the peer",
+			remoteAddr: "10.0.0.1:1234",
+			headers:    map[string]string{"X-Forwarded-For": "not-an-ip"},
+			trustProxy: true,
+			want:       "10.0.0.1",
+		},
+		{
+			name:       "proxy: no headers uses the peer",
+			remoteAddr: "10.0.0.1:1234",
+			trustProxy: true,
+			want:       "10.0.0.1",
+		},
+		{
+			name:       "ipv6 peer has its port stripped",
+			remoteAddr: "[2001:db8::1]:1234",
+			trustProxy: false,
+			want:       "2001:db8::1",
+		},
+		{
+			name:       "ipv6 in X-Forwarded-For",
+			remoteAddr: "10.0.0.1:1234",
+			headers:    map[string]string{"X-Forwarded-For": "2001:db8::2"},
+			trustProxy: true,
+			want:       "2001:db8::2",
+		},
+		{
+			name:       "empty RemoteAddr is not an empty key",
+			remoteAddr: "",
+			trustProxy: false,
+			want:       "unknown",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.RemoteAddr = tc.remoteAddr
+			for k, v := range tc.headers {
+				r.Header.Set(k, v)
+			}
+			if got := clientIP(r, tc.trustProxy); got != tc.want {
+				t.Errorf("clientIP() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSameOrigin(t *testing.T) {
+	const base = "https://invoices.example.com"
+	tests := []struct {
+		name    string
+		origin  string
+		referer string
+		want    bool
+	}{
+		{"exact origin", "https://invoices.example.com", "", true},
+		{"origin with a trailing slash", "https://invoices.example.com/", "", true},
+		{"origin case-insensitive host", "https://INVOICES.example.com", "", true},
+		{"cross origin", "https://evil.example.com", "", false},
+		{"origin on a different port", "https://invoices.example.com:8443", "", false},
+		{"scheme downgrade", "http://invoices.example.com", "", false},
+		{"no origin, same-origin referer", "", "https://invoices.example.com/invoices/5", true},
+		{"no origin, cross referer", "", "https://evil.example.com/x", false},
+		{"origin wins over referer", "https://evil.example.com", "https://invoices.example.com/", false},
+		{"neither", "", "", false},
+		{"null origin", "null", "", false},
+		{"referer with no scheme", "", "invoices.example.com/x", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/login", nil)
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			if tc.referer != "" {
+				r.Header.Set("Referer", tc.referer)
+			}
+			if got := sameOrigin(r, base); got != tc.want {
+				t.Errorf("sameOrigin(origin=%q, referer=%q) = %v, want %v", tc.origin, tc.referer, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTooFast(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name       string
+		renderedAt string
+		want       bool
+	}{
+		{"missing", "", true},
+		{"unparseable", "yesterday", true},
+		{"rendered now", now.Format(time.RFC3339Nano), true},
+		{"rendered 500ms ago", now.Add(-500 * time.Millisecond).Format(time.RFC3339Nano), true},
+		{"rendered 5s ago", now.Add(-5 * time.Second).Format(time.RFC3339Nano), false},
+		{"rendered in the future", now.Add(time.Hour).Format(time.RFC3339Nano), true},
+		{"rendered a day ago", now.Add(-25 * time.Hour).Format(time.RFC3339Nano), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tooFast(tc.renderedAt, now); got != tc.want {
+				t.Errorf("tooFast(%q) = %v, want %v", tc.renderedAt, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHoneypotFilled(t *testing.T) {
+	tests := map[string]bool{
+		"":                     false,
+		"   ":                  false,
+		"https://spam.example": true,
+		"a":                    true,
+	}
+	for value, want := range tests {
+		r := httptest.NewRequest(http.MethodPost, "/login", nil)
+		r.PostForm = map[string][]string{honeypotField: {value}}
+		if got := honeypotFilled(r); got != want {
+			t.Errorf("honeypotFilled(%q) = %v, want %v", value, got, want)
+		}
+	}
+}
+
+// TestIsCleanPath is the allow-list's second line: isPublic calls it before any
+// prefix match, so a path the mux would normalise cannot be matched as public.
+func TestIsCleanPath(t *testing.T) {
+	clean := []string{"/", "/login", "/static/app.css", "/settings/sessions/123/revoke", "/a/b/c"}
+	dirty := []string{"", "login", "//", "/./x", "/../x", "/a/../b", "/a//b", `/a\b`, "/a/./b"}
+	for _, p := range clean {
+		if !isCleanPath(p) {
+			t.Errorf("isCleanPath(%q) = false, want true", p)
+		}
+	}
+	for _, p := range dirty {
+		if isCleanPath(p) {
+			t.Errorf("isCleanPath(%q) = true, want false", p)
+		}
+	}
+}
+
+// TestIsPublicMatchesOnlyTheAllowList pins the list itself: each entry is public, and
+// a representative private path is not. The complementary half — that the middleware
+// enforces it — is in m2_acceptance_test.go.
+func TestIsPublicMatchesOnlyTheAllowList(t *testing.T) {
+	public := []struct{ method, path string }{
+		{http.MethodGet, "/healthz"},
+		{http.MethodGet, "/login"},
+		{http.MethodPost, "/login"},
+		{http.MethodGet, "/static/app.css"},
+		{http.MethodGet, "/static/htmx.min.js"},
+		{http.MethodGet, "/favicon.ico"},
+	}
+	for _, p := range public {
+		r := httptest.NewRequest(p.method, p.path, nil)
+		if !isPublic(r) {
+			t.Errorf("isPublic(%s %s) = false, want true", p.method, p.path)
+		}
+	}
+
+	private := []struct{ method, path string }{
+		{http.MethodGet, "/"},
+		{http.MethodGet, "/settings"},
+		{http.MethodGet, "/settings/sessions"},
+		{http.MethodPost, "/logout"},
+		{http.MethodGet, "/logout"},
+		{http.MethodPost, "/settings/password"},
+		{http.MethodGet, "/invoices"},
+		{http.MethodGet, "/static/../settings"},
+		{http.MethodGet, "/login/../settings"},
+		{http.MethodGet, "/LOGIN"},
+		{http.MethodGet, "/login/"},
+	}
+	for _, p := range private {
+		r := httptest.NewRequest(p.method, p.path, nil)
+		if isPublic(r) {
+			t.Errorf("isPublic(%s %s) = true, want false", p.method, p.path)
+		}
+	}
+
+	// A method not on the list is not public even on a public path shape.
+	r := httptest.NewRequest(http.MethodDelete, "/healthz", nil)
+	if isPublic(r) {
+		t.Error("DELETE /healthz is public, want false")
+	}
+}

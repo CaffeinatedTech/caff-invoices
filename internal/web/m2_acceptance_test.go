@@ -260,7 +260,7 @@ func TestCrossOriginLoginIsRefused(t *testing.T) {
 	form := url.Values{
 		"username":    {"owner"},
 		"password":    {testPassword},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}
 
 	t.Run("evil origin", func(t *testing.T) {
@@ -319,7 +319,7 @@ func TestLockoutThroughTheForm(t *testing.T) {
 		rec := env.do(http.MethodPost, "/login", url.Values{
 			"username":    {"owner"},
 			"password":    {"wrong password number " + itoa(i)},
-			"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+			"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 		}, nil)
 		if rec.Code == http.StatusSeeOther {
 			t.Fatalf("attempt %d with a wrong password succeeded", i)
@@ -329,7 +329,7 @@ func TestLockoutThroughTheForm(t *testing.T) {
 	rec := env.do(http.MethodPost, "/login", url.Values{
 		"username":    {"owner"},
 		"password":    {testPassword},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}, nil)
 	if rec.Code == http.StatusSeeOther {
 		t.Fatal("the correct password was accepted during a lockout")
@@ -366,7 +366,7 @@ func TestNoSessionForNoAccount(t *testing.T) {
 	post := env.do(http.MethodPost, "/login", url.Values{
 		"username":    {"owner"},
 		"password":    {testPassword},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}, nil)
 	if post.Code == http.StatusSeeOther {
 		t.Fatal("a login succeeded on an instance with no account")
@@ -388,7 +388,7 @@ func TestNoSecretsInLogs(t *testing.T) {
 	env.do(http.MethodPost, "/login", url.Values{
 		"username":    {"owner"},
 		"password":    {"the-wrong-password-marker"},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}, nil)
 
 	cookies := env.login()
@@ -423,7 +423,7 @@ func TestHoneypotIsSilentlyRefused(t *testing.T) {
 		"username":    {"owner"},
 		"password":    {testPassword},
 		"website":     {"https://spam.example.com"},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}, nil)
 
 	if rec.Code == http.StatusSeeOther {
@@ -444,10 +444,10 @@ func TestTooFastIsRefused(t *testing.T) {
 	env.createAccount()
 
 	for name, renderedAt := range map[string]string{
-		"now":     time.Now().Format(time.RFC3339),
+		"now":     time.Now().Format(time.RFC3339Nano),
 		"missing": "",
 		"junk":    "not-a-time",
-		"future":  time.Now().Add(time.Hour).Format(time.RFC3339),
+		"future":  time.Now().Add(time.Hour).Format(time.RFC3339Nano),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := env.do(http.MethodPost, "/login", url.Values{
@@ -472,7 +472,7 @@ func TestTurnstileIsEnforcedWhenConfigured(t *testing.T) {
 	rec := env.do(http.MethodPost, "/login", url.Values{
 		"username":              {"owner"},
 		"password":              {testPassword},
-		"rendered_at":           {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at":           {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 		"cf-turnstile-response": {"a-token"},
 	}, nil)
 	if rec.Code == http.StatusSeeOther {
@@ -487,7 +487,7 @@ func TestTurnstileIsEnforcedWhenConfigured(t *testing.T) {
 	if rec := env.do(http.MethodPost, "/login", url.Values{
 		"username":              {"owner"},
 		"password":              {testPassword},
-		"rendered_at":           {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at":           {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 		"cf-turnstile-response": {"a-token"},
 	}, nil); rec.Code != http.StatusSeeOther {
 		t.Fatalf("status = %d, want 303 with a passing Turnstile check (%s)", rec.Code, rec.Body.String())
@@ -503,7 +503,7 @@ func TestCookieAttributes(t *testing.T) {
 	rec := env.do(http.MethodPost, "/login", url.Values{
 		"username":    {"owner"},
 		"password":    {testPassword},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}, nil)
 
 	cookies := rec.Result().Cookies()
@@ -538,7 +538,7 @@ func TestCookiesAreNotHostPrefixedOverHTTP(t *testing.T) {
 	rec := env.do(http.MethodPost, "/login", url.Values{
 		"username":    {"owner"},
 		"password":    {testPassword},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}, nil)
 	for _, c := range rec.Result().Cookies() {
 		if strings.HasPrefix(c.Name, "__Host-") {
@@ -581,7 +581,7 @@ func TestSessionListShowsAndRevokes(t *testing.T) {
 	second := env.do(http.MethodPost, "/login", url.Values{
 		"username":    {"owner"},
 		"password":    {testPassword},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}, nil)
 	if second.Code != http.StatusSeeOther {
 		t.Fatalf("second login status = %d", second.Code)
@@ -717,7 +717,7 @@ func TestTOTPEnrolmentThroughTheUI(t *testing.T) {
 		"username":    {"owner"},
 		"password":    {testPassword},
 		"totp_code":   {next},
-		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339)},
+		"rendered_at": {time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano)},
 	}, nil)
 	if withCode.Code != http.StatusSeeOther {
 		t.Fatalf("login with a TOTP code status = %d, want 303 (%s)", withCode.Code, withCode.Body.String())

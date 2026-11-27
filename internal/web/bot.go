@@ -49,7 +49,7 @@ func tooFast(renderedAt string, now time.Time) bool {
 	if renderedAt == "" {
 		return true
 	}
-	at, err := time.Parse(time.RFC3339, renderedAt)
+	at, err := time.Parse(time.RFC3339Nano, renderedAt)
 	if err != nil {
 		return true
 	}

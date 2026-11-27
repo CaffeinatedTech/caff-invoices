@@ -66,7 +66,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 // loginModel fills in the account-dependent parts of the login page.
 func (s *Server) loginModel(ctx context.Context, model loginPage) (loginPage, error) {
 	model.page = s.shellFromContext(ctx, "Sign in")
-	model.RenderedAt = time.Now().Format(time.RFC3339)
+	model.RenderedAt = time.Now().Format(time.RFC3339Nano)
 	if model.TurnstileSiteKey == "" {
 		model.TurnstileSiteKey = s.cfg.Turnstile.SiteKey
 	}

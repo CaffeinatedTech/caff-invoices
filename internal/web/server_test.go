@@ -294,3 +294,67 @@ func TestRecoverPanicDoesNotAppendToAPartialResponse(t *testing.T) {
 		t.Errorf("body had a 500 message appended to a partial page: %q", rec.Body.String())
 	}
 }
+
+// TestTurnstileCSPOnlyWhenConfigured is the bug a review found and no behaviour test
+// would have: the Turnstile widget is a remote script and an iframe, so with the
+// default `script-src 'self'` policy the browser blocks it and a login with Turnstile
+// enabled can NEVER pass. The policy is widened only when a site key is configured,
+// so the default deployment keeps the strict policy.
+func TestTurnstileCSPOnlyWhenConfigured(t *testing.T) {
+	t.Run("default policy blocks nothing remote", func(t *testing.T) {
+		srv := newTestServer(t, health.NotConfigured{})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
+
+		csp := rec.Header().Get("Content-Security-Policy")
+		if strings.Contains(csp, "cloudflare") {
+			t.Errorf("the default CSP permits Cloudflare with no Turnstile configured: %q", csp)
+		}
+		if !strings.Contains(csp, "script-src 'self';") {
+			t.Errorf("the default CSP is not the strict one: %q", csp)
+		}
+	})
+
+	t.Run("configured Turnstile is permitted and nothing else is loosened", func(t *testing.T) {
+		srv := newTestServerWithTurnstile(t, "1x00000000000000000000AA")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
+
+		csp := rec.Header().Get("Content-Security-Policy")
+		for _, want := range []string{
+			"script-src 'self' https://challenges.cloudflare.com;",
+			"connect-src 'self' https://challenges.cloudflare.com;",
+			"frame-src https://challenges.cloudflare.com",
+		} {
+			if !strings.Contains(csp, want) {
+				t.Errorf("CSP is missing %q when Turnstile is configured: %q", want, csp)
+			}
+		}
+		// The destructive-widening check: no 'unsafe-inline', and frame-ancestors is
+		// still 'none' (a Turnstile iframe is frame-src, not a relaxation of who may
+		// frame this page).
+		if strings.Contains(csp, "unsafe-inline") {
+			t.Errorf("enabling Turnstile introduced 'unsafe-inline': %q", csp)
+		}
+		if !strings.Contains(csp, "frame-ancestors 'none'") {
+			t.Errorf("enabling Turnstile weakened frame-ancestors: %q", csp)
+		}
+		if !strings.Contains(csp, "object-src 'none'") {
+			t.Errorf("enabling Turnstile weakened object-src: %q", csp)
+		}
+	})
+}
+
+// TestTurnstileWidgetAndCSPAgree keeps the template and the header from drifting:
+// if the template renders the widget, the header must permit it.
+func TestTurnstileWidgetAndCSPAgree(t *testing.T) {
+	srv := newTestServerWithTurnstile(t, "1x00000000000000000000AA")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
+
+	body := rec.Body.String()
+	csp := rec.Header().Get("Content-Security-Policy")
+	if strings.Contains(body, "challenges.cloudflare.com") && !strings.Contains(csp, "challenges.cloudflare.com") {
+		t.Error("the login page loads the Turnstile widget but the CSP forbids it: the widget cannot run")
+	}
+}
