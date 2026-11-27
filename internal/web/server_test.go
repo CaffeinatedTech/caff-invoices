@@ -15,17 +15,6 @@ import (
 	"github.com/CaffeinatedTech/caff-invoices/internal/health"
 )
 
-// newTestServer builds a server with a discard logger and the given checker.
-func newTestServer(t *testing.T, checker health.Checker) *Server {
-	t.Helper()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv, err := New(Config{BaseURL: "https://invoices.example.com", Version: "test"}, logger, checker)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	return srv
-}
-
 // failingChecker is a Checker that always fails, standing in for the store.
 type failingChecker struct{ err error }
 
@@ -98,10 +87,7 @@ func TestHealthzHidesCheckerErrorFromTheWire(t *testing.T) {
 	const reason = "file is not a database: /var/lib/private/invoices.db"
 	var logged bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logged, nil))
-	srv, err := New(Config{BaseURL: "https://invoices.example.com", Version: "test"}, logger, failingChecker{err: errors.New(reason)})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
+	srv := newTestServerWithLogger(t, failingChecker{err: errors.New(reason)}, logger)
 	rec := httptest.NewRecorder()
 
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -167,11 +153,7 @@ func TestSecurityHeaders(t *testing.T) {
 }
 
 func TestNoHSTSWithoutTLS(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv, err := New(Config{BaseURL: "http://localhost:8080"}, logger, health.NotConfigured{})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
+	srv := newTestServerWithURL(t, "http://localhost:8080")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 
@@ -203,10 +185,10 @@ func TestRequestIDHeader(t *testing.T) {
 }
 
 func TestHomePageRenders(t *testing.T) {
-	srv := newTestServer(t, health.NotConfigured{})
-	rec := httptest.NewRecorder()
-
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	rec := env.do(http.MethodGet, "/", nil, cookies)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
@@ -218,10 +200,12 @@ func TestHomePageRenders(t *testing.T) {
 		}
 	}
 	// Q1: the page content must be in the served HTML, not fetched by script.
-	// Asserting on the heading text is the honest check — it proves the server
-	// rendered it, not that some client-side code would have.
-	if !strings.Contains(body, "Scaffold only") {
+	if !strings.Contains(body, "Signed in") {
 		t.Error("page content is not server-rendered: heading absent from the response")
+	}
+	// The signed-in shell carries the CSRF token for hx-headers and the logout form.
+	if !strings.Contains(body, "X-CSRF-Token") {
+		t.Error("the shell does not carry the CSRF token for HTMX requests")
 	}
 }
 

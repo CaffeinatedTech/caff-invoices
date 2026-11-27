@@ -1,0 +1,78 @@
+{{define "content" -}}
+<div class="mx-auto w-full max-w-sm">
+  <h1 class="text-2xl font-semibold tracking-tight">Sign in</h1>
+
+  {{if .NotBootstrapped}}
+  <div class="mt-6 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+    <p class="font-medium">No account exists yet.</p>
+    <p class="mt-2">
+      Create the single account from the command line, then reload this page:
+    </p>
+    <pre class="mt-3 overflow-x-auto rounded bg-white p-3 text-xs"><code>caff-invoices bootstrap-admin</code></pre>
+    <p class="mt-3 text-xs">
+      The password is read from stdin or <code>CAFF_BOOTSTRAP_PASSWORD</code>, never
+      from the command line, so it does not land in your shell history.
+    </p>
+  </div>
+  {{else}}
+
+  {{if .Error}}
+  <p class="mt-4 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900" role="alert">
+    {{.Error}}
+  </p>
+  {{end}}
+
+  <form method="post" action="/login" class="mt-6 space-y-4">
+    <input type="hidden" name="rendered_at" value="{{.RenderedAt}}">
+
+    <div>
+      <label for="username" class="block text-sm font-medium">Username</label>
+      <input id="username" name="username" type="text" autocomplete="username"
+             value="{{.Username}}" required autofocus
+             class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+    </div>
+
+    <div>
+      <label for="password" class="block text-sm font-medium">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required
+             class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+    </div>
+
+    {{if .TOTPEnabled}}
+    <div>
+      <label for="totp_code" class="block text-sm font-medium">Authenticator code</label>
+      <input id="totp_code" name="totp_code" type="text" inputmode="numeric"
+             autocomplete="one-time-code" pattern="[0-9]*" maxlength="6"
+             class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+      <p class="mt-1 text-xs text-slate-500">
+        Six digits from your authenticator app. Lost it? Use one of your recovery
+        codes below instead.
+      </p>
+    </div>
+    <div>
+      <label for="recovery_code" class="block text-sm font-medium">Recovery code</label>
+      <input id="recovery_code" name="recovery_code" type="text" autocomplete="off"
+             class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+    </div>
+    {{end}}
+
+    {{/* The honeypot: hidden from sight and from assistive tech, and last in the
+         tab order only because it is hidden. A person never fills it. */}}
+    <div class="hidden" aria-hidden="true">
+      <label for="website">Website</label>
+      <input id="website" name="website" type="text" tabindex="-1" autocomplete="off">
+    </div>
+
+    {{if .TurnstileSiteKey}}
+    <div class="cf-turnstile" data-sitekey="{{.TurnstileSiteKey}}"></div>
+    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+    {{end}}
+
+    <button type="submit"
+            class="w-full rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+      Sign in
+    </button>
+  </form>
+  {{end}}
+</div>
+{{- end}}

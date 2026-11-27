@@ -650,3 +650,56 @@ func TestKeyBytesDecodesBothForms(t *testing.T) {
 		})
 	}
 }
+
+// TestArgon2Configuration covers F1.2's cost as configuration: defaults are
+// usable, weaker-than-minimum values fail startup rather than being accepted, and
+// absurd values are refused.
+func TestArgon2Configuration(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := LoadFrom(lookupFrom(validEnv()))
+		if err != nil {
+			t.Fatalf("LoadFrom() error = %v", err)
+		}
+		if cfg.Argon2.MemoryKiB < 19*1024 || cfg.Argon2.Time < 2 || cfg.Argon2.Parallelism < 1 {
+			t.Errorf("Argon2 defaults = %+v, want at least the RFC 9106 minimums", cfg.Argon2)
+		}
+	})
+
+	t.Run("override", func(t *testing.T) {
+		env := validEnv()
+		env["CAFF_ARGON2_MEMORY_KIB"] = "32768"
+		env["CAFF_ARGON2_TIME"] = "4"
+		env["CAFF_ARGON2_PARALLELISM"] = "3"
+		cfg, err := LoadFrom(lookupFrom(env))
+		if err != nil {
+			t.Fatalf("LoadFrom() error = %v", err)
+		}
+		if cfg.Argon2.MemoryKiB != 32768 || cfg.Argon2.Time != 4 || cfg.Argon2.Parallelism != 3 {
+			t.Errorf("Argon2 = %+v, want the configured values", cfg.Argon2)
+		}
+	})
+
+	t.Run("too weak is a startup error", func(t *testing.T) {
+		for _, tc := range []struct{ name, value string }{
+			{"CAFF_ARGON2_MEMORY_KIB", "1024"},
+			{"CAFF_ARGON2_TIME", "1"},
+			{"CAFF_ARGON2_PARALLELISM", "0"},
+		} {
+			env := validEnv()
+			env[tc.name] = tc.value
+			if _, err := LoadFrom(lookupFrom(env)); err == nil {
+				t.Errorf("%s = %s accepted, want a startup error", tc.name, tc.value)
+			} else if !strings.Contains(err.Error(), tc.name) {
+				t.Errorf("error = %v, want it to name %s", err, tc.name)
+			}
+		}
+	})
+
+	t.Run("absurd is refused", func(t *testing.T) {
+		env := validEnv()
+		env["CAFF_ARGON2_MEMORY_KIB"] = "999999999"
+		if _, err := LoadFrom(lookupFrom(env)); err == nil {
+			t.Error("an absurd memory cost was accepted")
+		}
+	})
+}

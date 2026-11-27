@@ -2,6 +2,7 @@
 package web
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -9,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CaffeinatedTech/caff-invoices/internal/auth"
 	"github.com/CaffeinatedTech/caff-invoices/internal/health"
+	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 	webassets "github.com/CaffeinatedTech/caff-invoices/web"
 )
 
@@ -18,10 +21,22 @@ import (
 // package cannot reach settings it has no business reading.
 type Config struct {
 	// BaseURL is the public origin, e.g. https://invoices.example.com. It
-	// decides whether HSTS is sent.
+	// decides whether cookies are Secure (and __Host- prefixed), whether HSTS is
+	// sent, and which Origin a login POST must come from.
 	BaseURL string
 	// Version is rendered in the page footer.
 	Version string
+	// TrustProxy gates X-Forwarded-* for rate limiting (S8).
+	TrustProxy bool
+	// BusinessName labels the TOTP URI and the shell.
+	BusinessName string
+	// Turnstile is the optional bot mitigation. Empty means off.
+	Turnstile struct {
+		SiteKey string
+		Secret  string
+	}
+	// SessionAbsolute is how long a session can live at all; it sizes the cookie.
+	SessionAbsolute time.Duration
 }
 
 // Server holds the dependencies the handlers need.
@@ -30,13 +45,45 @@ type Server struct {
 	logger  *slog.Logger
 	checker health.Checker
 	render  *webassets.Renderer
+	auth    *auth.Service
+	// st is the encrypted store. Handlers call the typed store helpers with
+	// st.DB() rather than writing SQL here, so every query in the app lives in one
+	// package (AGENTS.md: one package per aggregate, handwritten SQL, no ORM).
+	st        *store.Store
+	sessions  sessionTTLs
+	turnstile turnstileClient
+	// pending holds half-finished TOTP enrolments (see pending.go).
+	pending pendingStore
 	handler http.Handler
 }
 
-// New builds a Server and its routing table. Auth middleware is deliberately
-// absent: it arrives in M2, and one that lets everything through would be
-// worse than none.
-func New(cfg Config, logger *slog.Logger, checker health.Checker) (*Server, error) {
+// sessionTTLs is what the cookie sizing and the auth service agree on.
+type sessionTTLs struct {
+	Idle     time.Duration
+	Absolute time.Duration
+}
+
+// Deps is everything New needs. It is a struct rather than a long argument list so
+// a future dependency is added in one place.
+type Deps struct {
+	Config  Config
+	Logger  *slog.Logger
+	Checker health.Checker
+	// Auth is the authentication service. Nil is refused: a server without auth
+	// would have to skip the gate, and a gate that can be absent is not a gate.
+	Auth *auth.Service
+	// Store is the open encrypted database.
+	Store *store.Store
+	// SessionIdle and SessionAbsolute mirror the auth service's TTLs so the cookies
+	// and the rows agree.
+	SessionIdle     time.Duration
+	SessionAbsolute time.Duration
+	// Turnstile is optional; nil disables the check.
+	Turnstile turnstileClient
+}
+
+// New builds a Server and its routing table.
+func New(deps Deps) (*Server, error) {
 	renderer, err := webassets.NewRenderer()
 	if err != nil {
 		return nil, err
@@ -45,30 +92,69 @@ func New(cfg Config, logger *slog.Logger, checker health.Checker) (*Server, erro
 	if err != nil {
 		return nil, err
 	}
+	if deps.Auth == nil {
+		return nil, errNoAuth
+	}
+	if deps.Store == nil {
+		return nil, errNoStore
+	}
 
 	s := &Server{
-		cfg:     cfg,
-		logger:  logger,
-		checker: checker,
-		render:  renderer,
+		cfg:       deps.Config,
+		logger:    deps.Logger,
+		checker:   deps.Checker,
+		render:    renderer,
+		auth:      deps.Auth,
+		st:        deps.Store,
+		sessions:  sessionTTLs{Idle: deps.SessionIdle, Absolute: deps.SessionAbsolute},
+		turnstile: deps.Turnstile,
 	}
 	s.handler = s.routes(staticFS)
 	return s, nil
 }
 
+// errNoAuth and errNoStore are returned by New when it is asked to build a server
+// without the thing that makes it safe: a server without an auth service would
+// skip the gate, and one without a store cannot answer anything.
+var (
+	errNoAuth  = errors.New("web: New needs an auth service; a server without one would skip the authentication gate")
+	errNoStore = errors.New("web: New needs an open store")
+)
+
 // Handler returns the fully wrapped handler, ready for http.Server.
+//
+// Order, outside in:
+//
+//	securityHeaders → requestID → requestLogger → recoverPanic → auth → routes
+//
+// auth is inside the logger so a refused request is still logged, and inside
+// recoverPanic so a panic in the gate is a 500 rather than a dropped connection.
 func (s *Server) Handler() http.Handler {
 	return middlewareChain(s.handler, s.cfg, s.logger)
 }
 
-// routes builds the mux. Which routes are public is decided here and nowhere
-// else; at M0 that is /healthz, the placeholder page and the static assets.
+// routes builds the mux. Every route here goes through authMiddleware; which of
+// them are public is decided by publicRoutes in authmw.go and nowhere else.
 func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+
+	mux.HandleFunc("GET /login", s.handleLoginPage)
+	mux.HandleFunc("POST /login", s.handleLogin)
+	mux.HandleFunc("POST /logout", s.handleLogout)
+
 	mux.HandleFunc("GET /{$}", s.handleHome)
+
+	mux.HandleFunc("GET /settings", s.handleSettings)
+	mux.HandleFunc("GET /settings/sessions", s.handleSessions)
+	mux.HandleFunc("POST /settings/sessions/{id}/revoke", s.handleRevokeSession)
+	mux.HandleFunc("POST /settings/password", s.handleChangePassword)
+	mux.HandleFunc("POST /settings/2fa/enable", s.handleEnable2FA)
+	mux.HandleFunc("POST /settings/2fa/confirm", s.handleConfirm2FA)
+	mux.HandleFunc("POST /settings/2fa/disable", s.handleDisable2FA)
+
 	mux.HandleFunc("GET /static/{name}", staticHandler(staticFS))
-	return mux
+	return s.authMiddleware(mux)
 }
 
 // staticHandler serves one file from the embedded static directory.
@@ -99,27 +185,4 @@ func staticHandler(staticFS fs.FS) http.HandlerFunc {
 		}
 		http.ServeContent(w, r, name, time.Time{}, f.(io.ReadSeeker))
 	}
-}
-
-// homeData is the page model for home.html.
-type homeData struct {
-	Title   string
-	Version string
-}
-
-// handleHome renders the one page this milestone has. It is a full-page
-// render with no HTMX, so it works with JavaScript disabled (Q1).
-func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
-	// Render to a buffer first: a template error must not emit half a page
-	// with a 200 already on the wire.
-	var buf strings.Builder
-	data := homeData{Title: "Scaffold", Version: s.cfg.Version}
-	if err := s.render.Render(&buf, "home.html", data); err != nil {
-		s.logger.ErrorContext(r.Context(), "render home", "err", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(buf.String()))
 }

@@ -62,6 +62,10 @@ const (
 	envTurnstileSecret  = "CAFF_TURNSTILE_SECRET"
 
 	envDisable2FA = "CAFF_DISABLE_2FA"
+
+	envArgonMemory = "CAFF_ARGON2_MEMORY_KIB"
+	envArgonTime   = "CAFF_ARGON2_TIME"
+	envArgonPar    = "CAFF_ARGON2_PARALLELISM"
 )
 
 // Defaults for optional configuration.
@@ -96,6 +100,20 @@ type Config struct {
 	Turnstile Turnstile
 
 	Disable2FA bool
+
+	// Argon2 is the password-hashing cost (F1.2). It lives in configuration
+	// rather than in a constant because a hash records its own parameters and
+	// raising these is how an existing hash gets upgraded; the minimums are
+	// enforced here so a weaker value fails startup instead of being accepted
+	// quietly.
+	Argon2 Argon2
+}
+
+// Argon2 is the Argon2id cost configuration.
+type Argon2 struct {
+	MemoryKiB   uint32
+	Time        uint32
+	Parallelism uint8
 }
 
 // SMTP is the outbound mail configuration. An empty Host means mail is not
@@ -165,6 +183,12 @@ func (Secret) GoString() string { return "config.Secret([redacted])" }
 // LogValue implements slog.LogValuer.
 func (Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
+// Reveal returns the secret's value. It is deliberately ugly and deliberately
+// named so that every call site is a review target: this is the only way to get a
+// secret out of a config.Secret, so `grep Reveal` is the complete list of places a
+// credential leaves the configuration object.
+func (s Secret) Reveal() string { return string(s) }
+
 // KeyBytes decodes DBKey into the raw key the store needs. Load has already
 // validated it, so a failure here is a programming error, not operator input.
 func (c Config) KeyBytes() ([]byte, error) { return decodeKey(string(c.DBKey)) }
@@ -194,6 +218,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		GSTRegistered:   l.boolean(envGSTRegistered, false),
 		Turnstile:       l.turnstile(),
 		Disable2FA:      l.boolean(envDisable2FA, false),
+		Argon2:          l.argon2(),
 	}
 
 	if err := errors.Join(l.errs...); err != nil {
@@ -590,6 +615,53 @@ func (l *loader) invoiceStart() int64 {
 		return defaultInvoiceStart
 	}
 	return n
+}
+
+// argon2 reads the password-hashing cost. Defaults match internal/auth, and the
+// floors are duplicated deliberately: config cannot import auth (auth imports
+// config's neighbours, and a cycle here would be worse than a repeated constant
+// with a comment). The numbers are the RFC 9106 minimums.
+func (l *loader) argon2() Argon2 {
+	const (
+		minMemory = 19 * 1024
+		minTime   = 2
+		minPar    = 1
+	)
+	a := Argon2{MemoryKiB: 64 * 1024, Time: 3, Parallelism: 2}
+
+	if n, ok := l.integer(envArgonMemory); ok {
+		switch {
+		case n < minMemory:
+			l.failf(envArgonMemory, "must be at least %d KiB, got %d", minMemory, n)
+		case n > 4*1024*1024:
+			// A login has to fit in the container's memory alongside the
+			// database; a value this large is a typo, not a hardening step.
+			l.failf(envArgonMemory, "must be at most %d KiB, got %d", 4*1024*1024, n)
+		default:
+			a.MemoryKiB = uint32(n)
+		}
+	}
+	if n, ok := l.integer(envArgonTime); ok {
+		switch {
+		case n < minTime:
+			l.failf(envArgonTime, "must be at least %d, got %d", minTime, n)
+		case n > 32:
+			l.failf(envArgonTime, "must be at most 32, got %d", n)
+		default:
+			a.Time = uint32(n)
+		}
+	}
+	if n, ok := l.integer(envArgonPar); ok {
+		switch {
+		case n < minPar:
+			l.failf(envArgonPar, "must be at least %d, got %d", minPar, n)
+		case n > 64:
+			l.failf(envArgonPar, "must be at most 64, got %d", n)
+		default:
+			a.Parallelism = uint8(n)
+		}
+	}
+	return a
 }
 
 func (l *loader) turnstile() Turnstile {
