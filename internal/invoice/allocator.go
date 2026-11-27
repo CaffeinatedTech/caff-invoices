@@ -1,0 +1,132 @@
+package invoice
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// Sequencer is the one-method seam the invoice-number allocator reads through.
+//
+// It exists so the allocation logic in this package — the template, the padding,
+// the R prefix, the refusal to reuse a number — can be proven without a
+// database. internal/store implements it in M5 as a single transaction that
+// increments the counter and returns the new value (ADR-007); the concurrency
+// property is the sequencer's job, and M5 re-runs the same test against the real
+// implementation.
+//
+// The contract: each call returns a value strictly greater than every value it
+// has returned before, and once a value is returned it is never returned again.
+// A Sequencer that breaks this is a defect, not something the allocator can
+// repair — but the allocator does detect it (see Allocator.issued).
+type Sequencer interface {
+	NextSeq(ctx context.Context) (int64, error)
+}
+
+// Number is one allocated invoice number: the sequence value drawn, the rendered
+// string that goes on the document, and whether it is a recurring invoice.
+//
+// Both halves are kept because they answer different questions: uniqueness and
+// sort order come from Seq (F4.8 — string order breaks when the padding
+// widens), and Rendered is what the customer and the accountant read.
+type Number struct {
+	Seq       int64
+	Rendered  string
+	Recurring bool
+}
+
+// Allocator hands out invoice numbers: it draws a sequence value from the
+// Sequencer, renders it through the template, and prepends "R" for a recurring
+// invoice (F11.3).
+//
+// It is safe for concurrent use, and it is meant to be constructed once at
+// startup and shared: the process is the only place the set of issued numbers is
+// visible, so a per-request Allocator would start with an empty memory of them.
+//
+// It also remembers every number it has issued and refuses to hand out the same
+// rendered string twice, which catches the case no template validation can: a
+// Sequencer that repeats or regresses a value. The database's UNIQUE constraint
+// on the rendered number remains the final authority (F4.9); this turns the same
+// defect into an error at allocation, as a last line of defence for the one
+// mistake this entire design exists to prevent.
+//
+// The set is bounded by the invoices issued by this process — tens of strings
+// for this business — so it is not pruned. ponytail: if issuance ever became
+// long-running at volume, the ceiling is memory proportional to invoices issued
+// since start, and the upgrade is to keep only the last sequence value drawn and
+// compare against it.
+type Allocator struct {
+	sequencer Sequencer
+	template  string
+
+	mu     sync.Mutex
+	issued map[string]int64
+}
+
+// NewAllocator validates the template once, at startup, rather than at the
+// moment an invoice has to be issued and a customer is waiting.
+func NewAllocator(sequencer Sequencer, template string) (*Allocator, error) {
+	if sequencer == nil {
+		return nil, fmt.Errorf("invoice: allocator needs a Sequencer")
+	}
+	if err := ValidateTemplate(template); err != nil {
+		return nil, err
+	}
+	return &Allocator{
+		sequencer: sequencer,
+		template:  template,
+		issued:    make(map[string]int64),
+	}, nil
+}
+
+// Allocate draws the next sequence value and renders it for an invoice issued on
+// issueDate, in Sydney's calendar year — the year segment is the calendar year
+// of issue, not the financial year (F4.8).
+//
+// The sequence is drawn once per call and never rolled back: a voided invoice
+// keeps its number, and a caller that fails after this returns leaves a gap.
+// A gap is explicitly acceptable (F4.8); a reused number is not.
+func (a *Allocator) Allocate(ctx context.Context, issueDate time.Time, recurring bool) (Number, error) {
+	seq, err := a.sequencer.NextSeq(ctx)
+	if err != nil {
+		return Number{}, fmt.Errorf("invoice: allocate number: %w", err)
+	}
+	year, _, _ := issueDate.In(sydney).Date()
+
+	rendered, err := FormatNumber(a.template, year, seq)
+	if err != nil {
+		return Number{}, err
+	}
+	if recurring {
+		rendered = RecurringPrefix + rendered
+	}
+
+	if err := a.record(rendered, seq); err != nil {
+		return Number{}, err
+	}
+	return Number{Seq: seq, Rendered: rendered, Recurring: recurring}, nil
+}
+
+// record claims a rendered number, failing if it was already issued. The map is
+// keyed by the rendered string, which is exactly what the UNIQUE constraint
+// covers.
+func (a *Allocator) record(rendered string, seq int64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if prev, ok := a.issued[rendered]; ok {
+		return fmt.Errorf("invoice: number %q already issued for sequence %d (drawn %d); the Sequencer must never repeat a value",
+			rendered, prev, seq)
+	}
+	a.issued[rendered] = seq
+	return nil
+}
+
+// Issued returns how many numbers this allocator has handed out. It is used by
+// tests and by the issue handler to detect that nothing was allocated before a
+// document was written.
+func (a *Allocator) Issued() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.issued)
+}

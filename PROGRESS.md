@@ -650,3 +650,31 @@ a float in the money multiplication and a blocking finding under AGENTS.md non-n
   no-float source grep from `internal/money` to `internal/invoice` as well. That message
   also forbids `strconv.ParseFloat` in the parser, which is exactly where a float would
   sneak back in.
+
+### M3 — closure evidence (orchestrator, verified independently)
+
+`go build ./...`, `go vet ./...`, `gofmt -l .` clean; `go test -race ./...` ok.
+Independent checks, not the builder's report:
+
+- **GST boundary values recomputed by hand and asserted in a scratch test:**
+  GST(1c)=0, GST(5c)=0, GST(6c)=1, GST(11c)=1, GST(16c)=1, GST(17c)=2, GST(22c)=2,
+  GST($1.00)=9c, GST($10.00)=91c, GST($1100.00)=$100.00. All match.
+- **Credit symmetry:** `GSTOfInclusive(-n) == -GSTOfInclusive(n)` for n in 1..4999 — the
+  property that makes a credit note the exact reverse of its charge.
+- **Concurrency:** `TestAllocatorConcurrentGapless` under `-race` produced
+  `INV-2026-0001` .. `INV-2026-0050`, gapless, from 50 goroutines.
+- **No float in either package** by my own `grep -rnE 'float32|float64|ParseFloat|math\.Round'`
+  — the only hits are the comments that explain the ban.
+
+Mutation audit (`/tmp/mut3`, reverted, repo untouched):
+
+| Mutation | Caught? |
+|---|---|
+| Round half-up → truncate | **Yes** — three GST tests fail |
+| `MulQty` rounds half-**down** at exact .5 | **Yes** — `TestMulQty`, `TestMulQtyIsHalfUpNotBankers`, `TestMulQtyRoundsOnceAtTheEnd` |
+| Drop the `R` prefix in the allocator | **Yes** — `TestRecurringNumberCannotCollideWithAManualOne` |
+| `roundDivHalfUp` exact-.5 boundary changed (via `GSTOfInclusive`) | **No, and correctly so** — I worked out why rather than accepting it: `total/11` has remainder `total mod 11`, which is never 11/2, so a cent-scale GST computation **cannot** land on an exact half. The boundary is unreachable in that function; the reachable one is `MulQty`, which is tested and does fail when mutated. |
+
+That last row is the useful kind of survivor: it looked like a test gap and turned out to be
+a property of the divisor. Recorded because a future reader will wonder why there is no
+"GST exact half" test — the answer is that no such input exists.
