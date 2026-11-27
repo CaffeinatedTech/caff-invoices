@@ -24,6 +24,18 @@ func migratedStore(t *testing.T, dir string, key []byte, opts Options) *Store {
 	return st
 }
 
+// latestVersion is the newest embedded migration version, read from the same
+// embedded set the binary applies. Tests use it instead of hardcoding a number,
+// so adding a migration does not silently leave a stale assertion behind.
+func latestVersion(t *testing.T) int {
+	t.Helper()
+	ms, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations() error = %v", err)
+	}
+	return ms[len(ms)-1].version
+}
+
 // version reads PRAGMA user_version the way an operator would check it.
 func version(t *testing.T, db *sql.DB) int {
 	t.Helper()
@@ -49,18 +61,20 @@ func tableExists(t *testing.T, db *sql.DB, name string) bool {
 	return false
 }
 
-// TestMigrateFromEmptyReachesV1 is the M1 acceptance criterion: an empty
-// database reaches v1, every table in PLAN M1's list exists (with `bank_matches`
-// where PLAN's older text says `reconciliations`, and without `overdue`).
-func TestMigrateFromEmptyReachesV1(t *testing.T) {
+// TestMigrateFromEmptyReachesLatest is the M1 acceptance criterion (extended by
+// each milestone that adds a migration): an empty database reaches the newest
+// version, every table named in the schema exists (with `bank_matches` where
+// PLAN's older text says `reconciliations`, and without `overdue`).
+func TestMigrateFromEmptyReachesLatest(t *testing.T) {
 	st := migratedStore(t, t.TempDir(), testKey(t), Options{InvoiceStart: 1})
 	defer st.Close()
 
-	if got := version(t, st.DB()); got != 1 {
-		t.Fatalf("user_version = %d, want 1", got)
+	if got, want := version(t, st.DB()), latestVersion(t); got != want {
+		t.Fatalf("user_version = %d, want %d", got, want)
 	}
 
 	want := []string{
+		"account",
 		"audit_log",
 		"bank_accounts",
 		"bank_matches",
@@ -75,6 +89,7 @@ func TestMigrateFromEmptyReachesV1(t *testing.T) {
 		"invoices",
 		"login_attempts",
 		"payments",
+		"recovery_codes",
 		"recurring_invoice_lines",
 		"recurring_invoices",
 		"sessions",
@@ -90,7 +105,7 @@ func TestMigrateFromEmptyReachesV1(t *testing.T) {
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("tables = %v\nwant        %v", got, want)
 	}
-	// Logged so `go test -v -run TestMigrateFromEmptyReachesV1` is the
+	// Logged so `go test -v -run TestMigrateFromEmptyReachesLatest` is the
 	// sqlite3-free proof of the schema: the sqlite3 CLI cannot open an Adiantum
 	// database at all, so this is how the tables and the version are inspected.
 	t.Logf("PRAGMA user_version = %d", version(t, st.DB()))
@@ -111,14 +126,14 @@ func TestMigrateResultReportsWhatItDid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate() error = %v", err)
 	}
-	if res.FromVersion != 0 || res.ToVersion != 1 {
-		t.Errorf("versions = %d -> %d, want 0 -> 1", res.FromVersion, res.ToVersion)
+	if latest := latestVersion(t); res.FromVersion != 0 || res.ToVersion != latest {
+		t.Errorf("versions = %d -> %d, want 0 -> %d", res.FromVersion, res.ToVersion, latest)
 	}
 	if res.UpToDate() {
 		t.Error("UpToDate() = true, want false for a fresh database")
 	}
-	if got := strings.Join(res.Applied, ","); got != "0001_schema_v1.sql" {
-		t.Errorf("Applied = %q, want the one migration", got)
+	if len(res.Applied) == 0 || res.Applied[0] != "0001_schema_v1.sql" {
+		t.Errorf("Applied = %v, want it to start with the first migration", res.Applied)
 	}
 }
 
@@ -143,8 +158,8 @@ func TestMigrateIsANoOpWhenUpToDate(t *testing.T) {
 	if !res.UpToDate() {
 		t.Errorf("Applied = %v, want none on an up-to-date database", res.Applied)
 	}
-	if res.FromVersion != 1 || res.ToVersion != 1 {
-		t.Errorf("versions = %d -> %d, want 1 -> 1", res.FromVersion, res.ToVersion)
+	if latest := latestVersion(t); res.FromVersion != latest || res.ToVersion != latest {
+		t.Errorf("versions = %d -> %d, want %d -> %d", res.FromVersion, res.ToVersion, latest, latest)
 	}
 
 	var n int
@@ -202,7 +217,10 @@ func TestConcurrentMigrateAppliesOnce(t *testing.T) {
 	defer first.Close()
 
 	const racers = 4
-	applied := make([]int, racers)
+	// Counted as "racers that applied something", not "migrations applied": with
+	// more than one embedded migration, the winner legitimately applies several,
+	// and summing those would make this test fail for the wrong reason.
+	applied := make([]bool, racers)
 	errs := make([]error, racers)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -216,21 +234,23 @@ func TestConcurrentMigrateAppliesOnce(t *testing.T) {
 			<-start
 			res, err := Migrate(context.Background(), st.DB(), Options{InvoiceStart: 1000})
 			errs[i] = err
-			applied[i] = len(res.Applied)
+			applied[i] = !res.UpToDate()
 		}(i)
 	}
 	close(start)
 	wg.Wait()
 
-	total := 0
+	winners := 0
 	for i, err := range errs {
 		if err != nil {
 			t.Errorf("racer %d: Migrate() error = %v", i, err)
 		}
-		total += applied[i]
+		if applied[i] {
+			winners++
+		}
 	}
-	if total != 1 {
-		t.Errorf("migrations applied across %d racers = %d, want exactly 1", racers, total)
+	if winners != 1 {
+		t.Errorf("%d of %d racers applied a migration, want exactly 1", winners, racers)
 	}
 	if got := counter(t, first.DB()); got != 1000 {
 		t.Errorf("next_seq = %d, want one seed at 1000", got)
@@ -908,4 +928,59 @@ func insertRecurringTemplate(t *testing.T, db *sql.DB, customerID int64) int64 {
 		t.Fatalf("LastInsertId() error = %v", err)
 	}
 	return id
+}
+
+// TestSingleAccountIsEnforcedByTheDatabase is F1.1 as a constraint rather than a
+// convention: exactly one account can exist. A CHECK on the primary key is what
+// makes "one" true even if a future handler forgets to look first.
+func TestSingleAccountIsEnforcedByTheDatabase(t *testing.T) {
+	st := migratedStore(t, t.TempDir(), testKey(t), Options{InvoiceStart: 1})
+	defer st.Close()
+
+	const insert = `INSERT INTO account (id, username, password_hash, created_at, updated_at)
+	                VALUES (?, 'owner', '$argon2id$v=19$m=65536,t=3,p=2$c2FsdHNhbHQ$hash', '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z')`
+	if _, err := st.DB().Exec(insert, 1); err != nil {
+		t.Fatalf("inserting the first account error = %v", err)
+	}
+	if _, err := st.DB().Exec(insert, 2); err == nil {
+		t.Fatal("a second account was accepted, want id = 1 CHECK to refuse it")
+	}
+	if _, err := st.DB().Exec(insert, 1); err == nil {
+		t.Fatal("a duplicate id = 1 account was accepted, want the primary key to refuse it")
+	}
+}
+
+// TestHalfEnrolledTOTPIsRefused is F1.10's boundary: a secret without an enable
+// time (or the reverse) is a half-finished enrolment that would leave the login
+// page demanding a code that cannot be produced.
+func TestHalfEnrolledTOTPIsRefused(t *testing.T) {
+	st := migratedStore(t, t.TempDir(), testKey(t), Options{InvoiceStart: 1})
+	defer st.Close()
+
+	if _, err := st.DB().Exec(`INSERT INTO account (id, username, password_hash, totp_secret, created_at, updated_at)
+	                            VALUES (1, 'owner', 'x', 'JBSWY3DPEHPK3PXP', '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z')`); err == nil {
+		t.Error("a TOTP secret without an enable time was accepted, want the CHECK to refuse it")
+	}
+	if _, err := st.DB().Exec(`INSERT INTO account (id, username, password_hash, totp_enabled_at, created_at, updated_at)
+	                            VALUES (1, 'owner', 'x', '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z')`); err == nil {
+		t.Error("a TOTP enable time without a secret was accepted, want the CHECK to refuse it")
+	}
+}
+
+// TestRecoveryCodesAreHashedAndSingleUse is F1.10's storage rule: the column
+// holds a hash (64 hex characters), and a code can be consumed only once.
+func TestRecoveryCodesAreHashedAndSingleUse(t *testing.T) {
+	st := migratedStore(t, t.TempDir(), testKey(t), Options{InvoiceStart: 1})
+	defer st.Close()
+
+	const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if _, err := st.DB().Exec("INSERT INTO recovery_codes (code_hash, created_at) VALUES (?, '2026-11-27T00:00:00Z')", hash); err != nil {
+		t.Fatalf("insert a recovery code error = %v", err)
+	}
+	if _, err := st.DB().Exec("INSERT INTO recovery_codes (code_hash, created_at) VALUES (?, '2026-11-27T00:00:00Z')", hash); err == nil {
+		t.Error("the same recovery code hash was stored twice, want UNIQUE to refuse it")
+	}
+	if _, err := st.DB().Exec("INSERT INTO recovery_codes (code_hash, created_at) VALUES ('short', '2026-11-27T00:00:00Z')"); err == nil {
+		t.Error("a code hash that is not 64 characters was accepted, want the CHECK to refuse it")
+	}
 }

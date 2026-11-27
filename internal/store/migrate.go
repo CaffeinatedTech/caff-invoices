@@ -334,6 +334,23 @@ func seedInvoiceStart(ctx context.Context, tx execer, start int64) (int64, error
 // schema's header comment names it; this is where writes get it.
 const iso8601 = "2006-01-02T15:04:05Z"
 
+// formatTime renders a timestamp column value. Only UTC to the second: a column
+// that holds a zone or a fractional second sorts differently from the rest, and
+// nothing in this app needs either.
+func formatTime(t time.Time) string { return t.UTC().Format(iso8601) }
+
+// parseTime reads a timestamp column value back. A value that does not parse is
+// returned as the zero time rather than as an error: callers render these, and a
+// single malformed row must not make a whole list unreadable. The data is
+// written by formatTime, so this is a corruption-shaped case, not an input one.
+func parseTime(s string) time.Time {
+	t, err := time.Parse(iso8601, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
 // loadMigrations reads the embedded set and checks it: versions are 1..N with no
 // gaps and no duplicates, in the order SQLite will apply them. A numbering slip
 // is a schema that silently never runs, so it is a startup error.
