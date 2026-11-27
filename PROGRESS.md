@@ -597,3 +597,26 @@ subcommand writes `0600` from a temp name.
 No file is owned by both. The allocator is built against a one-method `Sequencer` seam so
 the 50-goroutine gapless test is provable now, and M5 supplies the SQL implementation and
 re-runs the same property against the real database.
+
+### M1-S2 decision: F11.4's uniqueness, and where it actually belongs
+
+The builder stopped and asked rather than guessing, which was right: PLAN M1 said
+"`recurring_invoices` unique on `(template_id, period_start)`", but F11.1 makes
+`recurring_invoices` the **template** table, and a template has no `period_start`. The
+constraint as written is unimplementable.
+
+**Decision:** the uniqueness belongs on the *generation*, not the template. `invoices`
+gains `recurring_template_id` and `period_start`, with a UNIQUE index on the pair where the
+template is not null. Consequences, recorded so M12 does not re-open them:
+
+- The index predicate is **not** narrowed to non-void invoices. A voided recurring invoice
+  keeps its period, so a scheduler re-run cannot silently regenerate a period that was
+  deliberately voided. The correction is a manual invoice, which carries no template link.
+  This is the conservative reading of F11.5 (catch up *missed* periods, never re-create a
+  period that already produced an invoice).
+- Rejected: a `recurring_generations` table, because it stores an `invoice_id` pointer
+  that can go stale when AGENTS.md says derive instead ("last generated invoice" is
+  `max(period_start)` per template), and rejected renaming the template table to
+  `recurring_templates`, which would contradict the F11 vocabulary M12 implements.
+- F11.4 in `requirements.md` and the schema list in `PLAN.md` are both corrected, so the
+  spec and the schema now say the same thing.

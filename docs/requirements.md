@@ -375,8 +375,16 @@ Explicitly out of scope, and the UI must not ask for them:
   `INV-2026-0042`, so the recurring invoice is `RINV-2026-0042`. The sequence advances
   normally, so the following manual invoice is `INV-2026-0043`.
 - **F11.4** Generation is idempotent per period. Running the scheduler twice for the
-  same period must never produce two invoices; the `(template_id, period_start)` pair
-  is unique.
+  same period must never produce two invoices. The guarantee is enforced on the
+  **generated invoice**, not on the template: the invoice row carries the template it came
+  from and the period it covers, and `(recurring_template_id, period_start)` is unique.
+  (A template has no period, so a unique key on the template table could not express this —
+  the earlier wording named the wrong table.)
+  - The uniqueness is **not** narrowed to non-void invoices. A voided recurring invoice
+    keeps its period, so the scheduler cannot silently regenerate a corrected period; the
+    correction is a manual invoice, which carries no template link. Correcting by
+    regeneration would reuse nothing but would produce two invoices for one period, which
+    is exactly what this rule forbids.
 - **F11.5** A missed run (container down on the 1st) catches up exactly once on the
   next start and never back-fills several periods silently. A long outage produces one
   "catch-up" invoice and an explicit warning listing the periods skipped.

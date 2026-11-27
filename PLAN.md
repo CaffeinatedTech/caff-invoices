@@ -147,14 +147,18 @@ spike proves the mechanics work; it does not re-open the choice.
   newer than the newest embedded migration.
 - Schema v1: `customers`, `vendors`, `invoices`, `invoice_lines`, `payments`,
   `expenses`, `bank_accounts`, `bank_statements`, `bank_transactions`,
-  `reconciliations`, `email_log`, `email_bounces`, `suppressions`,
+  `bank_matches` (ADR-010; PLAN previously said `reconciliations`), `email_log`, `email_bounces`, `suppressions`,
   `invoice_sequences`, `recurring_invoices`, `sessions`, `login_attempts`, `settings`,
   `audit_log`. Constraints carry the invariants from day one:
   - `invoice_sequences` primary key on `(prefix)` with the counter as the value.
   - `payments.invoice_id` FK with `ON DELETE RESTRICT`.
   - `bank_transactions` unique on `(statement_id, seq)` **and** an index supporting the
     dedupe key `(bank_account_id, date, description_norm, amount_cents, occurrence)`.
-  - `recurring_invoices` unique on `(template_id, period_start)` (F11.4).
+  - **Corrected (2026-11-27, during M1):** F11.1 makes `recurring_invoices` the *template*
+    table, and a template has no `period_start`, so a unique key on that table cannot
+    express F11.4. The uniqueness lives on the **generation**: `invoices` carries
+    `recurring_template_id` and `period_start`, with a UNIQUE index on the pair where the
+    template is not null. One period is generated once, ever. See F11.4.
   - `invoices.number` unique where not null.
 - `--healthcheck` does a decrypting read; exit code drives Docker/Coolify.
 - `runbooks/backup-restore.md` + `scripts/backup.sh`: `sqlite3 .backup` to staging,
