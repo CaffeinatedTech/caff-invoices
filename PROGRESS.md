@@ -586,3 +586,14 @@ which is the difference between a pooled connection that is keyed and one that i
 there is a test (`TestEveryPooledConnectionIsKeyed`) and it fails if the initialiser is
 removed. Empty storage was 8 KiB of ciphertext with no marker in it, and the backup
 subcommand writes `0600` from a temp name.
+
+### M1-S2 and M3 dispatched in parallel (separate worktrees, disjoint ownership)
+
+- **M1-S2** owns `internal/store/migrations/`, `internal/store/migrate.go`, the `migrate`
+  subcommand, and store tests.
+- **M3** owns `internal/money` and `internal/invoice` only — **no SQL, no store, no HTTP**,
+  because the SQL-backed sequencing lives in M5 where the store exists.
+
+No file is owned by both. The allocator is built against a one-method `Sequencer` seam so
+the 50-goroutine gapless test is provable now, and M5 supplies the SQL implementation and
+re-runs the same property against the real database.
