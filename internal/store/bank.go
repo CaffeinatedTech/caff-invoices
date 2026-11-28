@@ -65,6 +65,26 @@ type BankAccount struct {
 // Archived reports whether the account is archived.
 func (a BankAccount) Archived() bool { return !a.ArchivedAt.IsZero() }
 
+// MaskedAccountNo is what a screen shows: the last three digits, or nothing.
+//
+// The full number is never rendered (AGENTS.md non-negotiable 6). The owner knows
+// which account they are looking at from the name; the last three digits are enough to
+// tell two "Everyday account" rows apart, which is the only job the number has on an
+// administrative screen. The full value stays in the encrypted database because the PDF
+// and email legitimately print the *business's* payment details to a payer — a different
+// number in a different context, and the reason this is a display rule rather than a
+// storage one.
+func (a BankAccount) MaskedAccountNo() string {
+	s := strings.TrimSpace(a.AccountNo)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 3 {
+		return strings.Repeat("·", len(s))
+	}
+	return "·" + s[len(s)-3:]
+}
+
 // BankAccountInput is the writable shape.
 type BankAccountInput struct {
 	Institution string

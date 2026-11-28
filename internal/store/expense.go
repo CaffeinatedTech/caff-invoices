@@ -118,6 +118,9 @@ type ExpenseInput struct {
 	Notes       string
 	// Receipt is the attachment to store, if one was uploaded.
 	Receipt *ReceiptUpload
+	// MatchTransactionID links the new expense to a bank debit in the same action
+	// (F7.6.2). Zero means "not created from a statement line".
+	MatchTransactionID int64
 	// KeepReceiptKey retains an existing attachment on an edit. A nil Receipt with a
 	// non-empty KeepReceiptKey keeps the current one; a nil Receipt with an empty
 	// key on an existing expense removes it only if RemoveReceipt is set, which is a

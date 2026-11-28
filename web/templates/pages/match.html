@@ -73,6 +73,14 @@
             </td>
             <td class="px-2 py-2 text-right tabular-nums {{if .Credit}}text-emerald-700{{end}}">{{.Amount}}</td>
           </tr>
+          {{if or .Matches .CanMatch .CanExpense}}
+          <tr class="bg-slate-50/60">
+            <td></td>
+            <td colspan="4" class="px-2 pb-3">
+              {{template "line_actions" (dict "row" . "csrf" $.CSRF)}}
+            </td>
+          </tr>
+          {{end}}
           {{end}}
         </tbody>
       </table>
@@ -127,6 +135,14 @@
             </td>
             <td class="px-2 py-2 text-right tabular-nums {{if .Credit}}text-emerald-700{{end}}">{{.Amount}}</td>
           </tr>
+          {{if or .Matches .CanMatch .CanExpense}}
+          <tr class="bg-slate-50/60">
+            <td></td>
+            <td colspan="4" class="px-2 pb-3">
+              {{template "line_actions" (dict "row" . "csrf" $.CSRF)}}
+            </td>
+          </tr>
+          {{end}}
           {{end}}
         </tbody>
       </table>
@@ -142,4 +158,87 @@
   {{template "empty" (dict "title" "No other lines to show" "body" "Import a statement, or clear the filter to see everything again." "actionHref" "/statements" "actionLabel" "Import a statement")}}
   {{end}}
 </section>
+{{- end}}
+
+{{/* One line's actions: what it is already matched to, what could match it, and — for a
+     debit — the one-action expense. Everything here is a real form with its own CSRF
+     token, so it works with JavaScript off and every action is a POST that changes state.
+     The whole block is absent when a line has nothing to do, which is most of them: the
+     list is not a task queue (ADR-010). */}}
+{{define "line_actions" -}}
+{{$row := .row}}
+<div class="mt-1 space-y-2">
+  {{if $row.Matches}}
+  <ul class="space-y-1">
+    {{range $row.Matches}}
+    <li class="flex flex-wrap items-center gap-2 text-xs text-slate-700">
+      <span class="rounded bg-sky-100 px-2 py-0.5 text-sky-900">Matched</span>
+      <span class="tabular-nums">{{.Amount}}</span>
+      <span>{{.Description}}</span>
+      <form method="post" action="/statements/match/unmatch" class="inline">
+        <input type="hidden" name="csrf_token" value="{{$.csrf}}">
+        <input type="hidden" name="match" value="{{.ID}}">
+        <button type="submit" class="underline underline-offset-4 text-slate-600 hover:text-slate-900">
+          Un-match
+        </button>
+      </form>
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+
+  {{if $row.CanExpense}}
+  <p class="text-xs text-slate-600">
+    Money out. Record it as an expense, pre-filled from this line:
+    <a class="ml-1 rounded border border-slate-300 px-2 py-1 text-xs text-slate-700 hover:bg-white"
+       href="/expenses/new?from_transaction={{$row.ID}}">Record an expense from this line</a>
+  </p>
+  {{end}}
+
+  {{if $row.CanMatch}}
+  <div class="text-xs text-slate-600">
+    <p class="tabular-nums">{{$row.Remaining}} of this credit is unmatched.</p>
+    {{if $row.Suggested}}
+    <ul class="mt-1 space-y-1">
+      {{range $row.Suggested}}
+      <li class="flex flex-wrap items-center gap-2">
+        {{if .Exact}}<span class="rounded bg-emerald-100 px-2 py-0.5 text-emerald-900">Exact amount</span>{{end}}
+        <span class="font-medium">Invoice {{.InvoiceNumber}}</span>
+        <span>{{.CustomerName}}</span>
+        <span class="tabular-nums text-slate-500">{{.Amount}} on {{.PaidOn}}</span>
+        <form method="post" action="/statements/match/payment" class="inline">
+          <input type="hidden" name="csrf_token" value="{{$.csrf}}">
+          <input type="hidden" name="line" value="{{$row.ID}}">
+          <input type="hidden" name="payment" value="{{.PaymentID}}">
+          <input type="hidden" name="amount" value="{{.Amount}}">
+          <button type="submit" class="rounded border border-slate-300 px-2 py-1 hover:bg-white">
+            Match
+          </button>
+        </form>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    <form method="post" action="/statements/match/payment" class="mt-2 flex flex-wrap items-end gap-2">
+      <input type="hidden" name="csrf_token" value="{{$.csrf}}">
+      <input type="hidden" name="line" value="{{$row.ID}}">
+      <div>
+        <label for="amt_{{$row.ID}}" class="block text-xs text-slate-600">Another amount</label>
+        <input id="amt_{{$row.ID}}" name="amount" type="text" inputmode="decimal"
+               value="{{$row.SuggestedAmount}}"
+               class="mt-0.5 w-28 rounded border border-slate-300 px-2 py-1 text-xs tabular-nums">
+      </div>
+      <div>
+        <label for="pay_{{$row.ID}}" class="block text-xs text-slate-600">Against payment</label>
+        <input id="pay_{{$row.ID}}" name="payment" type="text" inputmode="numeric"
+               placeholder="payment id"
+               class="mt-0.5 w-28 rounded border border-slate-300 px-2 py-1 text-xs tabular-nums">
+      </div>
+      <button type="submit" class="rounded border border-slate-300 px-2 py-1 text-xs hover:bg-white">
+        Match
+      </button>
+    </form>
+  </div>
+  {{end}}
+</div>
 {{- end}}

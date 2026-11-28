@@ -1,0 +1,133 @@
+{{define "content" -}}
+<div class="flex flex-wrap items-end justify-between gap-3">
+  <div>
+    <h1 class="text-2xl font-semibold tracking-tight">{{if .IsEdit}}Edit expense{{else}}Record an expense{{end}}</h1>
+    {{if .MatchTransactionID}}
+    <p class="mt-1 text-sm text-slate-600">
+      From the bank line <span class="font-medium">{{.MatchDescription}}</span> on
+      {{.MatchDate}}, {{.MatchAmount}}. Saving records the expense and matches it to that
+      line in one step.
+    </p>
+    {{else}}
+    <p class="mt-1 text-sm text-slate-600">
+      Amounts are GST-inclusive. {{if .GSTRegistered}}GST defaults to one eleventh and can be changed.{{else}}This business is not registered for GST, so no GST is recorded.{{end}}
+    </p>
+    {{end}}
+  </div>
+  <p class="text-sm text-slate-600">
+    <a class="underline underline-offset-4" href="/expenses">All expenses</a>
+  </p>
+</div>
+
+{{template "flash" .}}
+
+<form method="post"
+      action="{{if .IsEdit}}/expenses/{{.ID}}{{else}}/expenses{{end}}"
+      enctype="multipart/form-data" class="mt-6 max-w-3xl">
+  <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+  {{if .MatchTransactionID}}<input type="hidden" name="match_transaction" value="{{.MatchTransactionID}}">{{end}}
+  {{if .Form.ReceiptKey}}<input type="hidden" name="receipt_key" value="{{.Form.ReceiptKey}}">{{end}}
+
+  <div class="rounded-lg border border-slate-200 bg-white p-5">
+    {{template "field" (dict "name" "description" "label" "Description" "value" .Form.Description "error" (index .Errors "description") "required" true "hint" "What was bought. This is what you will recognise in the P&L in five years.")}}
+
+    <div class="grid gap-4 sm:grid-cols-3">
+      <div>
+        <label for="f_spent_on" class="mt-3 block text-sm font-medium">Date<span class="text-red-700" aria-hidden="true"> *</span></label>
+        <input id="f_spent_on" name="spent_on" type="date" required value="{{.Form.SpentOn}}"
+               {{if index .Errors "spent_on"}}aria-invalid="true" aria-describedby="f_spent_on_err"{{end}}
+               class="mt-1 block w-full rounded-md border px-3 py-2 text-sm tabular-nums {{if index .Errors "spent_on"}}border-red-500{{else}}border-slate-300{{end}}">
+        {{with index .Errors "spent_on"}}<p id="f_spent_on_err" class="mt-1 text-sm text-red-700" role="alert">{{.}}</p>{{end}}
+      </div>
+      <div>
+        <label for="f_amount" class="mt-3 block text-sm font-medium">Amount (inc GST)<span class="text-red-700" aria-hidden="true"> *</span></label>
+        <input id="f_amount" name="amount" type="text" inputmode="decimal" required value="{{.Form.Amount}}"
+               {{if index .Errors "amount"}}aria-invalid="true" aria-describedby="f_amount_err"{{end}}
+               class="mt-1 block w-full rounded-md border px-3 py-2 text-sm tabular-nums {{if index .Errors "amount"}}border-red-500{{else}}border-slate-300{{end}}"
+               placeholder="129.95">
+        {{with index .Errors "amount"}}<p id="f_amount_err" class="mt-1 text-sm text-red-700" role="alert">{{.}}</p>{{end}}
+      </div>
+      <div>
+        {{if .GSTRegistered}}
+        <label for="f_gst" class="mt-3 block text-sm font-medium">GST</label>
+        <input id="f_gst" name="gst" type="text" inputmode="decimal" value="{{.Form.GST}}"
+               {{if index .Errors "gst"}}aria-invalid="true" aria-describedby="f_gst_err"{{end}}
+               class="mt-1 block w-full rounded-md border px-3 py-2 text-sm tabular-nums {{if index .Errors "gst"}}border-red-500{{else}}border-slate-300{{end}}"
+               placeholder="{{.DefaultGST}}">
+        <p class="mt-1 text-xs text-slate-500">Leave blank for the default of one eleventh ({{.DefaultGST}}), or type the correct amount.</p>
+        {{with index .Errors "gst"}}<p id="f_gst_err" class="mt-1 text-sm text-red-700" role="alert">{{.}}</p>{{end}}
+        {{else}}
+        <label class="mt-3 block text-sm font-medium text-slate-500">GST</label>
+        <p class="mt-1 text-sm text-slate-600">GST not collected. This business is not registered for GST, so none is recorded.</p>
+        {{end}}
+      </div>
+    </div>
+
+    <div class="grid gap-4 sm:grid-cols-2">
+      <div>
+        <label for="f_category" class="mt-3 block text-sm font-medium">Category</label>
+        <input id="f_category" name="category" type="text" list="category-list" value="{{.Form.Category}}"
+               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+        <datalist id="category-list">
+          {{range .Categories}}<option value="{{.}}"></option>{{end}}
+        </datalist>
+        <p class="mt-1 text-xs text-slate-500">Pick one of these, or type your own.</p>
+      </div>
+      <div>
+        <label for="f_vendor" class="mt-3 block text-sm font-medium">Vendor <span class="font-normal text-slate-500">(optional)</span></label>
+        <select id="f_vendor" name="vendor"
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+          <option value="">—</option>
+          {{range .Vendors}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+        </select>
+        <p class="mt-1 text-xs text-slate-500"><a class="underline underline-offset-4" href="/vendors">Manage vendors</a></p>
+      </div>
+    </div>
+
+    <div class="grid gap-4 sm:grid-cols-2">
+      {{template "field" (dict "name" "reference" "label" "Reference" "value" .Form.Reference "error" (index .Errors "reference") "hint" "The supplier's invoice number, if there is one.")}}
+      <div>
+        <label for="f_receipt" class="mt-3 block text-sm font-medium">Receipt <span class="font-normal text-slate-500">(optional)</span></label>
+        <input id="f_receipt" name="receipt" type="file" accept="application/pdf,image/*"
+               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm file:mr-3 file:rounded file:border-0 file:bg-slate-100 file:px-3 file:py-1 file:text-sm">
+        <p class="mt-1 text-xs text-slate-500">A PDF or an image, up to 10 MB. Kept for five years.</p>
+        {{if .Form.ReceiptKey}}
+        <p class="mt-2 text-xs text-slate-600">
+          Attached: <a class="underline underline-offset-4" href="/receipts/{{.Form.ReceiptKey}}">open the receipt</a>.
+          <label class="ml-2 inline-flex items-center gap-1">
+            <input type="checkbox" name="remove_receipt" value="yes" class="h-4 w-4 rounded border border-slate-400">
+            Remove it
+          </label>
+        </p>
+        <p class="mt-1 text-xs text-slate-500">Uploading a new file replaces it. Leaving this blank keeps the current one.</p>
+        {{end}}
+        {{with index .Errors "receipt"}}<p class="mt-1 text-sm text-red-700" role="alert">{{.}}</p>{{end}}
+      </div>
+    </div>
+
+    {{template "field" (dict "name" "notes" "label" "Notes" "type" "textarea" "value" .Form.Notes "error" (index .Errors "notes"))}}
+  </div>
+
+  <div class="mt-4 flex flex-wrap gap-2">
+    <button type="submit"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+      {{if .IsEdit}}Save changes{{else if .MatchTransactionID}}Record and match{{else}}Record the expense{{end}}
+    </button>
+    <a class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100"
+       href="/expenses">Cancel</a>
+  </div>
+</form>
+
+{{if .IsEdit}}
+<div class="mt-6 max-w-3xl">
+  {{template "confirm_form" (dict "action" (printf "/expenses/%d/delete" .ID)
+                                 "label" "Delete this expense"
+                                 "csrf" .CSRF
+                                 "confirm" "Delete this expense? Its receipt is deleted too, and this cannot be undone."
+                                 "danger" true)}}
+  <p class="mt-2 text-xs text-slate-500">
+    An expense that is matched to a bank line cannot be deleted until it is un-matched.
+  </p>
+</div>
+{{end}}
+{{- end}}

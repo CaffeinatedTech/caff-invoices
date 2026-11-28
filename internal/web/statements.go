@@ -21,6 +21,7 @@ package web
 //     business is one commit and one keystroke's worth of interaction.
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -419,8 +420,29 @@ type transactionRow struct {
 	Credit      bool
 	Business    string // "", "Business", "Not business"
 	Matched     bool
+	// Remaining is how much of the line is still unallocated. It is shown only on a
+	// credit that can still be matched: it is information about one line, never a
+	// countdown for the screen (ADR-010).
+	Remaining string
+	// Matches are the links already made on this line, each with its own small form so
+	// a wrong match can be undone without leaving the screen.
+	Matches []matchRow
 	// Suggested is the best payment candidates for a credit line (F7.7).
 	Suggested []suggestedRow
+	// CanMatch is true for a credit that still has room for a payment.
+	CanMatch bool
+	// CanExpense is true for a debit: F7.6.2's one-action create-and-match.
+	CanExpense bool
+	// SuggestedAmount is the amount a match form pre-fills with: what is left of the line.
+	SuggestedAmount string
+}
+
+// matchRow is one existing link on a line, with the form that removes it.
+type matchRow struct {
+	ID          int64
+	Amount      string
+	Description string
+	CanUnmatch  bool
 }
 
 // suggestedRow is one candidate payment.
@@ -483,13 +505,26 @@ func (s *Server) handleMatch(w http.ResponseWriter, r *http.Request) {
 		default:
 			row.Business = "Not business"
 		}
-		// Business lines are surfaced to the top; suggest payments for an unclassified
-		// or business credit.
-		if row.Business == "Business" || (l.Business == nil && row.Credit) {
+		// Business lines are surfaced to the top. A line that is *already matched* goes
+		// with them regardless of classification: it is the one thing on this screen the
+		// owner has already decided about, and its un-match form has to be reachable
+		// (docs/reviews/M9-statements.md F4 — the handler existed with nothing to reach it).
+		if row.Business == "Business" || (l.Business == nil && row.Credit) || l.Matched {
 			model.Business = append(model.Business, row)
 		} else {
 			model.Others = append(model.Others, row)
 		}
+	}
+
+	// Fill the per-line detail: matches already made, and — for a credit with room left —
+	// the payments that could account for it (F7.7). The suggestion list is computed only
+	// for the lines shown, and a failure to compute one line's suggestions is logged and
+	// leaves that line usable rather than failing the screen.
+	for i := range model.Business {
+		s.fillLineDetail(ctx, &model.Business[i], model.CSRF)
+	}
+	for i := range model.Others {
+		s.fillLineDetail(ctx, &model.Others[i], model.CSRF)
 	}
 
 	switch q.Get("msg") {
@@ -506,6 +541,121 @@ func (s *Server) handleMatch(w http.ResponseWriter, r *http.Request) {
 		model.Error = e
 	}
 	s.renderPage(w, r, "match.html", http.StatusOK, model)
+}
+
+// fillLineDetail adds the links and suggestions one line needs to be actionable.
+//
+// This is the F4 fix: the store functions were all written and tested, and nothing on
+// any screen called them, so a match could be created only by a test and removed only by
+// a URL nobody could reach. Each failure here is per-line and logged, so one unreadable
+// suggestion query leaves the rest of the screen working.
+func (s *Server) fillLineDetail(ctx context.Context, row *transactionRow, csrf string) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	matches, err := store.MatchesForTransaction(ctx, s.st.DB(), row.ID)
+	if err != nil {
+		s.logger.WarnContext(ctx, "read a line's matches", "line", row.ID, "err", err)
+		return
+	}
+	var allocated money.Cents
+	for _, m := range matches {
+		desc := m.ExpenseDesc
+		if m.PaymentID > 0 {
+			desc = "Invoice " + m.InvoiceNumber
+			if m.CustomerName != "" {
+				desc += " — " + m.CustomerName
+			}
+		}
+		row.Matches = append(row.Matches, matchRow{
+			ID: m.ID, Amount: m.Amount.Format(), Description: desc, CanUnmatch: true,
+		})
+		allocated = allocated.Add(m.Amount)
+	}
+
+	line, err := store.GetBankTransaction(ctx, s.st.DB(), row.ID)
+	if err != nil {
+		s.logger.WarnContext(ctx, "read a line's amount", "line", row.ID, "err", err)
+		return
+	}
+	if line.Amount.IsNegative() {
+		// A debit's only action is "create an expense" (F7.6.2), offered once and only
+		// while nothing is linked yet. A second expense for one debit would double-count
+		// the spending, and the store refuses the allocation anyway.
+		row.CanExpense = len(matches) == 0
+		return
+	}
+	remaining := line.Amount.Sub(allocated)
+	if remaining.IsNegative() {
+		remaining = 0
+	}
+	row.Remaining = remaining.Format()
+	row.CanMatch = remaining.IsPositive()
+	row.SuggestedAmount = remaining.Format()
+	if !row.CanMatch {
+		return
+	}
+	// F7.7: rank by amount, then date proximity; the reference is never required.
+	candidates, err := store.PaymentMatchCandidates(ctx, s.st.DB(), row.ID, 5)
+	if err != nil {
+		// A validation error here means the line has no candidates to suggest, which is a
+		// normal state, not a failure worth logging as one.
+		var ve *store.ValidationError
+		if !errors.As(err, &ve) {
+			s.logger.WarnContext(ctx, "suggest payments for a line", "line", row.ID, "err", err)
+		}
+		return
+	}
+	for _, c := range candidates {
+		row.Suggested = append(row.Suggested, suggestedRow{
+			PaymentID:     c.ID,
+			InvoiceID:     c.InvoiceID,
+			InvoiceNumber: c.InvoiceNumber,
+			CustomerName:  c.CustomerName,
+			PaidOn:        c.PaidOn.Format("2 Jan 2006"),
+			Amount:        c.Amount.Format(),
+			Exact:         c.Amount == remaining,
+		})
+	}
+}
+
+// handleMatchPayment links a bank credit to an invoice payment (F7.6.1).
+//
+// The amount comes from the form and is re-validated by the store on both axes: it cannot
+// exceed what is left of the line, and it cannot exceed what is left of the payment. The
+// second check is F5 of the M9 review, and it is the reason this handler could not be
+// wired before that fix landed.
+func (s *Server) handleMatchPayment(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	lineID, ok := intFormValue(r, "line")
+	if !ok {
+		s.redirectMatch(w, r, "", "That is not a bank line.")
+		return
+	}
+	paymentID, ok := intFormValue(r, "payment")
+	if !ok {
+		s.redirectMatch(w, r, "", "Choose a payment to match.")
+		return
+	}
+	amount, err := formMoney(r, "amount")
+	if err != nil {
+		s.redirectMatch(w, r, "", err.Error())
+		return
+	}
+	if err := store.MatchToPayment(r.Context(), s.st.DB(), lineID, paymentID, amount); err != nil {
+		var ve *store.ValidationError
+		if errors.As(err, &ve) {
+			s.redirectMatch(w, r, "", ve.Message)
+			return
+		}
+		s.logger.ErrorContext(r.Context(), "match a payment to a line", "line", lineID, "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	s.redirectMatch(w, r, "matched", "")
 }
 
 // handleMarkBusiness classifies selected lines in bulk (F7.6.3).
@@ -675,4 +825,23 @@ func randomKey() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+// intFormValue reads a positive integer form field.
+func intFormValue(r *http.Request, field string) (int64, bool) {
+	v, err := strconv.ParseInt(strings.TrimSpace(r.FormValue(field)), 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// formMoney reads a money field, returning a message safe to show.
+func formMoney(r *http.Request, field string) (money.Cents, error) {
+	raw := strings.TrimSpace(r.FormValue(field))
+	c, err := money.Parse(raw)
+	if err != nil {
+		return 0, errors.New("Enter the amount as dollars and cents, for example 129.95.")
+	}
+	return c, nil
 }

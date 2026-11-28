@@ -263,9 +263,21 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /statements/quarantine/discard", s.handleStatementDiscard)
 	mux.HandleFunc("GET /statements/match", s.handleMatch)
 	mux.HandleFunc("POST /statements/match/business", s.handleMarkBusiness)
+	mux.HandleFunc("POST /statements/match/payment", s.handleMatchPayment)
 	mux.HandleFunc("POST /statements/match/unmatch", s.handleUnmatch)
 	mux.HandleFunc("GET /statements/accounts", s.handleBankAccounts)
 	mux.HandleFunc("POST /statements/accounts", s.handleBankAccountCreate)
+
+	// Expenses (M10, F6). The receipt download is a GET because it reads; everything
+	// that writes is a POST behind CSRF. `from_transaction` on the new form is how
+	// F7.6.2's one-action create-and-match flow starts.
+	mux.HandleFunc("GET /expenses", s.handleExpenses)
+	mux.HandleFunc("GET /expenses/new", s.handleExpenseNew)
+	mux.HandleFunc("POST /expenses", s.handleExpenseCreate)
+	mux.HandleFunc("GET /receipts/{key}", s.handleExpenseReceipt)
+	mux.HandleFunc("GET /expenses/{id}/edit", s.handleExpenseEdit)
+	mux.HandleFunc("POST /expenses/{id}", s.handleExpenseUpdate)
+	mux.HandleFunc("POST /expenses/{id}/delete", s.handleExpenseDelete)
 
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("GET /settings/sessions", s.handleSessions)

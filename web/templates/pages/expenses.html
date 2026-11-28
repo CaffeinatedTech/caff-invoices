@@ -1,0 +1,116 @@
+{{define "content" -}}
+<div class="flex flex-wrap items-end justify-between gap-3">
+  <div>
+    <h1 class="text-2xl font-semibold tracking-tight">Expenses</h1>
+    <p class="mt-1 text-sm text-slate-600">
+      What the business spent, with its GST. A receipt is kept for five years, as the
+      ATO requires; unlike a bank statement, it is never deleted automatically.
+    </p>
+  </div>
+  <p class="text-sm text-slate-600">
+    <a class="rounded-md bg-slate-900 px-4 py-2 font-medium text-white hover:bg-slate-800"
+       href="/expenses/new">Record an expense</a>
+  </p>
+</div>
+
+{{template "flash" .}}
+
+<form method="get" action="/expenses" class="mt-6 flex flex-wrap items-end gap-3">
+  <div class="min-w-0 flex-1">
+    <label for="q" class="block text-sm font-medium">Search</label>
+    <input id="q" name="q" type="search" value="{{.Search}}"
+           placeholder="Description, reference or vendor"
+           class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+  </div>
+  <div>
+    <label for="fy" class="block text-sm font-medium">Financial year</label>
+    <select id="fy" name="fy"
+            class="mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm">
+      {{range .FilterOptions}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+  </div>
+  <div>
+    <label for="category" class="block text-sm font-medium">Category</label>
+    <select id="category" name="category"
+            class="mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm">
+      {{range .CategoryOpts}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+  </div>
+  {{if .Vendors}}
+  <div>
+    <label for="vendor" class="block text-sm font-medium">Vendor</label>
+    <select id="vendor" name="vendor"
+            class="mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm">
+      <option value="">All vendors</option>
+      {{range .Vendors}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+  </div>
+  {{end}}
+  <button type="submit"
+          class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">
+    Filter
+  </button>
+</form>
+
+<div class="mt-6 grid gap-4 sm:grid-cols-3">
+  <div class="rounded-lg border border-slate-200 bg-white p-4">
+    <p class="text-xs uppercase tracking-wide text-slate-500">Expenses</p>
+    <p class="mt-1 text-xl font-semibold tabular-nums">{{.Totals.Amount.Format}}</p>
+    <p class="text-xs text-slate-500">{{.Totals.Count}} rows in this view</p>
+  </div>
+  <div class="rounded-lg border border-slate-200 bg-white p-4">
+    <p class="text-xs uppercase tracking-wide text-slate-500">GST</p>
+    <p class="mt-1 text-xl font-semibold tabular-nums">{{.Totals.GST.Format}}</p>
+    <p class="text-xs text-slate-500">
+      {{if .GSTRegistered}}The GST component of the amounts above.{{else}}GST not collected — this business is not registered.{{end}}
+    </p>
+  </div>
+  <div class="rounded-lg border border-slate-200 bg-white p-4">
+    <p class="text-xs uppercase tracking-wide text-slate-500">Largest category</p>
+    {{if .Categories}}
+    <p class="mt-1 text-xl font-semibold tabular-nums">{{(index .Categories 0).Amount.Format}}</p>
+    <p class="text-xs text-slate-500">{{(index .Categories 0).Category}}</p>
+    {{else}}
+    <p class="mt-1 text-xl font-semibold text-slate-400">—</p>
+    {{end}}
+  </div>
+</div>
+
+{{if .Expenses}}
+<div class="mt-6 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+  <table class="min-w-full text-sm">
+    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr>
+        <th class="whitespace-nowrap px-4 py-2 font-medium">Date</th>
+        <th class="px-4 py-2 font-medium">Description</th>
+        <th class="hidden px-4 py-2 font-medium md:table-cell">Category</th>
+        <th class="hidden px-4 py-2 font-medium lg:table-cell">Vendor</th>
+        <th class="px-4 py-2 text-right font-medium">GST</th>
+        <th class="px-4 py-2 text-right font-medium">Amount</th>
+        <th class="px-4 py-2"><span class="sr-only">Receipt</span></th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-100">
+      {{range .Expenses}}
+      <tr class="hover:bg-slate-50">
+        <td class="whitespace-nowrap px-4 py-2 tabular-nums text-slate-600">{{.Date}}</td>
+        <td class="px-4 py-2">
+          <a class="underline underline-offset-4" href="/expenses/{{.ID}}/edit">{{.Description}}</a>
+        </td>
+        <td class="hidden px-4 py-2 text-slate-600 md:table-cell">{{if .Category}}{{.Category}}{{else}}<span class="text-slate-400">—</span>{{end}}</td>
+        <td class="hidden px-4 py-2 text-slate-600 lg:table-cell">{{if .Vendor}}{{.Vendor}}{{else}}<span class="text-slate-400">—</span>{{end}}</td>
+        <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.GST}}</td>
+        <td class="px-4 py-2 text-right tabular-nums">{{.Amount}}</td>
+        <td class="px-4 py-2 text-right">
+          {{if .HasReceipt}}<a class="whitespace-nowrap text-xs underline underline-offset-4"
+             href="/receipts/{{.ReceiptKey}}">Receipt</a>{{end}}
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+{{template "empty" (dict "title" "No expenses in this view" "body" "Record an expense, or clear the filters to see everything again." "actionHref" "/expenses/new" "actionLabel" "Record an expense")}}
+{{end}}
+{{- end}}
