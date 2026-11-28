@@ -127,11 +127,20 @@ func (s *Server) renderAndStoreDocument(ctx context.Context, inv store.Invoice) 
 		Bytes:            data,
 	})
 	if errors.Is(err, store.ErrDocumentExists) {
-		// The identical rendering is already stored (a retried request). The
-		// stored copy is the one to use, and an error would invite the caller to
-		// treat a benign retry as a failure.
-		existing, _, err := store.CurrentDocument(ctx, s.st.DB(), inv.ID)
-		return existing, err
+		// The identical rendering is already stored. The stored copy is the one to use, and
+		// an error would invite a retried request to be treated as a failure.
+		//
+		// The sentinel is returned to the caller rather than swallowed (the independent M6
+		// review's F2). Swallowing it made `handleInvoiceRerender`'s ErrDocumentExists branch
+		// unreachable, so two no-op re-renders wrote two audit rows saying a document was
+		// rendered and told the user "nothing already emailed was replaced" — false for a
+		// request that rendered nothing. The audit log is what settles "what did we send
+		// when"; rows for renders that did not happen are worse than no rows.
+		existing, _, rerr := store.CurrentDocument(ctx, s.st.DB(), inv.ID)
+		if rerr != nil {
+			return store.InvoiceDocument{}, rerr
+		}
+		return existing, fmt.Errorf("%w: document v%d is already current", store.ErrDocumentExists, existing.Version)
 	}
 	return stored, err
 }

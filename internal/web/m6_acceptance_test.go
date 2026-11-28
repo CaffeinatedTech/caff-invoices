@@ -21,6 +21,12 @@ import (
 	"strings"
 	"testing"
 
+	"crypto/rand"
+	"io"
+	"log/slog"
+	"time"
+
+	"github.com/CaffeinatedTech/caff-invoices/internal/auth"
 	"github.com/CaffeinatedTech/caff-invoices/internal/pdf"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 )
@@ -394,9 +400,16 @@ func TestTheDetailPageShowsDistinctVersionsAfterAReRender(t *testing.T) {
 	}
 }
 
-// TestReRenderIsIdempotentAtTheCurrentVersion: asking to re-render when the
-// current document is already at this generator version must not draw a number,
-// write a row, or fail — it reports that nothing needed doing.
+// TestReRenderIsIdempotentAtTheCurrentVersion: asking to re-render when the current
+// document already is what the invoice produces must not write a row — and must say so.
+//
+// The first version of this test asserted `msg=rendered` and passed, because
+// `renderAndStoreDocument` swallowed ErrDocumentExists and the handler fell through to its
+// success path. The independent M6 review (F2) showed what that meant: two no-op re-renders
+// wrote two audit rows claiming a document was rendered, and the page said the previous
+// version was kept when nothing had been rendered at all. The test was asserting the bug.
+// It now asserts the truthful outcome: nothing written, `msg=unchanged`, and a
+// `document-render-skipped` audit row rather than a `document-rendered` one.
 func TestReRenderIsIdempotentAtTheCurrentVersion(t *testing.T) {
 	env := newEnv(t)
 	env.createAccount()
@@ -407,13 +420,14 @@ func TestReRenderIsIdempotentAtTheCurrentVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListDocuments() error = %v", err)
 	}
+	auditBefore := auditActionsFor(t, env, id)
 
 	rec := env.postC("/invoices/"+id64(id)+"/document", nil, cookies)
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("re-render: status = %d, want 303 (%s)", rec.Code, rec.Body.String())
 	}
-	if loc := rec.Header().Get("Location"); !strings.Contains(loc, "msg=rendered") {
-		t.Errorf("re-render redirected to %q, want msg=rendered", loc)
+	if loc := rec.Header().Get("Location"); !strings.Contains(loc, "msg=unchanged") {
+		t.Errorf("re-render redirected to %q, want msg=unchanged (nothing was rendered)", loc)
 	}
 
 	after, err := store.ListDocuments(context.Background(), env.store.DB(), id)
@@ -423,6 +437,57 @@ func TestReRenderIsIdempotentAtTheCurrentVersion(t *testing.T) {
 	if len(after) != len(before) {
 		t.Errorf("a no-op re-render wrote a document: %d rows before, %d after", len(before), len(after))
 	}
+
+	auditAfter := auditActionsFor(t, env, id)
+	if got := countAction(auditAfter, "document-rendered") - countAction(auditBefore, "document-rendered"); got != 0 {
+		t.Errorf("a no-op re-render wrote %d 'document-rendered' audit rows, want 0", got)
+	}
+	if got := countAction(auditAfter, "document-render-skipped") - countAction(auditBefore, "document-render-skipped"); got != 1 {
+		t.Errorf("a no-op re-render wrote %d 'document-render-skipped' audit rows, want 1", got)
+	}
+
+	// And the page must not claim a render happened.
+	rec = env.do(http.MethodGet, "/invoices/"+id64(id)+"?msg=unchanged", nil, cookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET = %d", rec.Code)
+	}
+	page := rec.Body.String()
+	if strings.Contains(page, "Document rendered. The previous version is kept") {
+		t.Error("the page claims a document was rendered when nothing was written")
+	}
+	if !strings.Contains(page, "already what the invoice produces now") {
+		t.Error("the page does not explain that nothing needed rendering")
+	}
+}
+
+// auditActionsFor returns the audit actions recorded for an invoice.
+func auditActionsFor(t *testing.T, env *testEnv, invoiceID int64) []string {
+	t.Helper()
+	rows, err := env.store.DB().Query(
+		`SELECT action FROM audit_log WHERE entity = 'invoice' AND entity_id = ? ORDER BY id`, invoiceID)
+	if err != nil {
+		t.Fatalf("read audit_log: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			t.Fatalf("scan audit_log: %v", err)
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func countAction(actions []string, want string) int {
+	n := 0
+	for _, a := range actions {
+		if a == want {
+			n++
+		}
+	}
+	return n
 }
 
 // TestNewRoutesRequireAuthAndCSRF is the M2 gate applied to M6's two routes.
@@ -489,4 +554,170 @@ func pdfText(t *testing.T, data []byte) string {
 		t.Fatalf("pdftotext: %v", err)
 	}
 	return string(out)
+}
+
+// TestAVoidedInvoiceCannotBeRenderedAgainTheReviewFoundThis pins the independent M6 review's
+// blocker. Voiding keeps the document the invoice was issued with — it is the evidence of
+// what the customer received — and a re-render must never attach a *newer* one. The reviewer
+// voided an invoice, flipped CAFF_GST_REGISTERED and re-rendered: version 2 appeared as the
+// current document, headed "Tax invoice", downloadable from a withdrawn invoice.
+func TestAVoidedInvoiceCannotBeRenderedAgain(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	id, _ := issueThroughTheForm(t, env, cookies, "Acme Pty Ltd")
+
+	before, err := store.ListDocuments(context.Background(), env.store.DB(), id)
+	if err != nil {
+		t.Fatalf("ListDocuments() error = %v", err)
+	}
+	if len(before) != 1 {
+		t.Fatalf("issued invoice has %d documents, want 1", len(before))
+	}
+
+	rec := env.postC("/invoices/"+id64(id)+"/void", url.Values{"void_reason": {"wrong amount"}}, cookies)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("void: status = %d", rec.Code)
+	}
+
+	rec = env.postC("/invoices/"+id64(id)+"/document", nil, cookies)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("re-render of a voided invoice: status = %d", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); !strings.Contains(loc, "err=voided") {
+		t.Errorf("re-render of a voided invoice redirected to %q, want err=voided", loc)
+	}
+
+	after, err := store.ListDocuments(context.Background(), env.store.DB(), id)
+	if err != nil {
+		t.Fatalf("ListDocuments() error = %v", err)
+	}
+	if len(after) != 1 {
+		t.Errorf("a voided invoice acquired a second document: %d rows, want 1", len(after))
+	}
+
+	// The document still downloads — it is the record of what was sent — and it is the
+	// original bytes.
+	doc, data, err := store.CurrentDocument(context.Background(), env.store.DB(), id)
+	if err != nil {
+		t.Fatalf("CurrentDocument() error = %v", err)
+	}
+	if doc.Version != 1 {
+		t.Errorf("current document version = %d, want 1", doc.Version)
+	}
+	_, original, err := store.DocumentAtVersion(context.Background(), env.store.DB(), id, 1)
+	if err != nil {
+		t.Fatalf("DocumentAtVersion() error = %v", err)
+	}
+	if string(data) != string(original) {
+		t.Error("the voided invoice's document changed")
+	}
+}
+
+// TestStoreRefusesADocumentForAVoidedInvoice is the same rule as a database condition, which
+// is where the file's own header says invariants belong. The handler guard is the sentence; a
+// direct store call must be refused too.
+func TestStoreRefusesADocumentForAVoidedInvoice(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	id, _ := issueThroughTheForm(t, env, cookies, "Acme Pty Ltd")
+	if rec := env.postC("/invoices/"+id64(id)+"/void", url.Values{"void_reason": {"cancelled"}}, cookies); rec.Code != http.StatusSeeOther {
+		t.Fatalf("void: status = %d", rec.Code)
+	}
+
+	_, err := store.StoreDocument(context.Background(), env.store.DB(), store.DocumentInput{
+		InvoiceID:        id,
+		GeneratorVersion: 2,
+		Filename:         "2026-0001-Acme-Pty-Ltd-INV.pdf",
+		Bytes:            []byte("%PDF-1.4\n% a different document\n%%EOF\n"),
+	})
+	if !errors.Is(err, store.ErrInvoiceVoided) {
+		t.Fatalf("StoreDocument() for a voided invoice error = %v, want ErrInvoiceVoided", err)
+	}
+}
+
+// TestFlippingConfigBackMakesTheEarlierDocumentCurrentAgain pins the review's N2: when a
+// configuration change is reverted, the app renders the earlier bytes again, so "current" must
+// point at them or the page and any email would disagree about the document to use.
+func TestFlippingConfigBackMakesTheEarlierDocumentCurrentAgain(t *testing.T) {
+	// One env, two servers over the same store, with the registration flipped between them:
+	// the closest a test in one process can get to the reviewer's two-server drill.
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	st, err := store.Create(dir, key)
+	if err != nil {
+		t.Fatalf("store.Create() error = %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := store.Migrate(context.Background(), st.DB(), store.Options{InvoiceStart: 1}); err != nil {
+		t.Fatalf("Migrate() error = %v", err)
+	}
+
+	envUnregistered := newEnvWithStore(t, st, func(d *Deps) { d.Config.GSTRegistered = false })
+	envUnregistered.createAccount()
+	cookies := envUnregistered.login()
+	id, _ := issueThroughTheForm(t, envUnregistered, cookies, "Acme Pty Ltd")
+
+	v1, _, err := store.CurrentDocument(context.Background(), st.DB(), id)
+	if err != nil {
+		t.Fatalf("CurrentDocument() error = %v", err)
+	}
+
+	// Register: the render produces different bytes, so v2 becomes current.
+	envRegistered := &testEnv{Server: newServerOver(t, st, true), t: t, store: st}
+	if rec := envRegistered.postC("/invoices/"+id64(id)+"/document", nil, cookies); rec.Code != http.StatusSeeOther {
+		t.Fatalf("re-render after registering: status = %d", rec.Code)
+	}
+	v2, _, err := store.CurrentDocument(context.Background(), st.DB(), id)
+	if err != nil {
+		t.Fatalf("CurrentDocument() error = %v", err)
+	}
+	if v2.Version != 2 {
+		t.Fatalf("after registering, current version = %d, want 2", v2.Version)
+	}
+
+	// Unregister: the render produces v1's bytes again. Nothing new is stored, and v1 must be
+	// current again, because it is what the app now renders.
+	if rec := envUnregistered.postC("/invoices/"+id64(id)+"/document", nil, cookies); rec.Code != http.StatusSeeOther {
+		t.Fatalf("re-render after unregistering: status = %d", rec.Code)
+	}
+	now, _, err := store.CurrentDocument(context.Background(), st.DB(), id)
+	if err != nil {
+		t.Fatalf("CurrentDocument() error = %v", err)
+	}
+	if now.ID != v1.ID {
+		t.Errorf("after unregistering, current document is v%d, want v%d (the bytes the app renders now)",
+			now.Version, v1.Version)
+	}
+}
+
+// newServerOver builds a server over an existing store with a given registration flag.
+func newServerOver(t *testing.T, st *store.Store, gst bool) *Server {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc, err := auth.NewService(st.DB(), auth.Config{
+		Params: testParams,
+		TTLs:   auth.SessionTTLs{Idle: time.Hour, Absolute: 2 * time.Hour},
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("auth.NewService() error = %v", err)
+	}
+	srv, err := New(Deps{
+		Config: Config{
+			BaseURL: testBaseURL, Version: "test", BusinessName: "Acme Welding",
+			SessionAbsolute: 2 * time.Hour, GSTRegistered: gst,
+		},
+		Logger: logger, Checker: st, Auth: svc, Store: st,
+		SessionIdle: time.Hour, SessionAbsolute: 2 * time.Hour,
+		Sequencer: store.NewSequencer(st.DB()),
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return srv
 }

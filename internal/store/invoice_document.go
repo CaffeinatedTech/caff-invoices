@@ -7,10 +7,11 @@ package store
 // was emailed, and a reissue renders a new version that keeps the old one. Three
 // rules follow, and each is a database condition rather than a handler's care:
 //
-//  1. (invoice_id, generator_version) is UNIQUE, so the same layout cannot
-//     produce two rows for one invoice — a re-render is either a no-op or, with a
-//     bumped version, a new row. It cannot be an overwrite of bytes a customer
-//     already has.
+//  1. (invoice_id, content_hash) is UNIQUE, so identical bytes are one row: a
+//     re-render that produces the same document is a no-op rather than a duplicate,
+//     and one that produces different bytes appends a version. It can never be an
+//     overwrite of bytes a customer already has. The identity was originally the
+//     generator version, which the migration header explains was wrong.
 //  2. A partial UNIQUE index keeps at most one `is_current` row per invoice, so
 //     "the document we sent" is singular. Superseding one document unmarks the
 //     previous row in the same transaction that inserts its replacement.
@@ -44,15 +45,19 @@ type InvoiceDocument struct {
 	CreatedAt        time.Time
 }
 
-// ErrDocumentExists means the exact same rendering is already stored for this
-// invoice. It is not a failure the caller must fix: the correct response to "the
-// document already exists" is to use the stored one, because a second copy of
-// identical bytes is just another row with no new information.
-var ErrDocumentExists = errors.New("store: this invoice already has a document for this generator version")
+// ErrDocumentExists means these exact bytes are already stored for this invoice. It is
+// not a failure the caller must fix: the correct response is to use the stored one,
+// because a second copy of identical bytes is another row with no new information.
+var ErrDocumentExists = errors.New("store: this invoice already has this exact document")
 
 // ErrInvoiceNotIssued means a document was offered for a draft. F9.1's document
 // belongs to an issued invoice; a draft has no number to print on it.
 var ErrInvoiceNotIssued = errors.New("store: a draft has no document; issue the invoice first")
+
+// ErrInvoiceVoided means a document was offered for a voided invoice. The document it was
+// issued with stays — it is the record of what the customer received — and the correction
+// for a withdrawn invoice is a new invoice, never a re-render of the old one.
+var ErrInvoiceVoided = errors.New("store: that invoice is voided; void and reissue is the correction, not a re-render")
 
 // DocumentInput is what the renderer produced, handed to the store for storage.
 type DocumentInput struct {
@@ -99,11 +104,27 @@ func StoreDocument(ctx context.Context, db *sql.DB, in DocumentInput) (InvoiceDo
 		IsCurrent:        true,
 	}
 
+	// existingID is set when this exact content is already stored. It is decided inside the
+	// transaction and reported *after* the commit, because returning ErrDocumentExists from
+	// inside would roll the transaction back — and the N2 re-mark below is a write that must
+	// survive. (Measured: with the sentinel returned from inside, the re-mark was silently
+	// undone and "current" stayed on the superseded version.)
+	var existingID int64
+
 	err := inTx(ctx, db, func(ex execer) error {
-		// The invoice must be issued: an issued row has a number (the schema's
-		// CHECK couples those two facts).
-		var number sql.NullString
-		err := ex.QueryRowContext(ctx, `SELECT number FROM invoices WHERE id = ?`, in.InvoiceID).Scan(&number)
+		// The invoice must be issued and not voided. Both are read here rather than
+		// trusted from the caller's earlier read, because a handler is not the place an
+		// invariant lives (this file says so at the top, and the independent M6 review
+		// found the handler-only guard was insufficient: a voided invoice could be
+		// re-rendered into a *new current* document, even a "Tax invoice", and the voided
+		// invoice's page then offered it for download).
+		//
+		// `number` is non-empty exactly when issued (the schema's CHECK couples those two
+		// facts), and `voided_at` is the withdrawal. Reading both in the same query as the
+		// insert's transaction means no window exists in which an invoice is voided after
+		// the check and before the write.
+		var number, voidedAt sql.NullString
+		err := ex.QueryRowContext(ctx, `SELECT number, voided_at FROM invoices WHERE id = ?`, in.InvoiceID).Scan(&number, &voidedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -113,18 +134,44 @@ func StoreDocument(ctx context.Context, db *sql.DB, in DocumentInput) (InvoiceDo
 		if !number.Valid || number.String == "" {
 			return ErrInvoiceNotIssued
 		}
+		if voidedAt.Valid {
+			// A voided invoice keeps the document it was issued with, which is the evidence
+			// of what was sent; it must never acquire a *newer* one, because the correction
+			// for a withdrawn invoice is a new invoice with a new number (AGENTS.md 3).
+			return ErrInvoiceVoided
+		}
 
 		// If these exact bytes are already stored for this invoice, there is
 		// nothing to write. Checking before the supersede keeps a benign retry
 		// from unmarking and re-marking the current document, which would be a
 		// write with no information in it (and a fresh rendered_at on a document
 		// that did not change).
-		var existingID, existingVersion int64
+		//
+		// The review's N2: this row may be an *earlier* version that is not currently
+		// marked current — a config flipped one way, re-rendered, then flipped back. The app
+		// now renders these bytes, so "current" must mean these bytes, otherwise the invoice
+		// page and any email would disagree about which document is the one to use. Re-marking
+		// writes no new version (the bytes are still one row) and moves the current flag,
+		// which is exactly the state the owner asked for by pressing Re-render.
+		var foundID, foundVersion int64
+		var foundCurrent int
 		err = ex.QueryRowContext(ctx,
-			`SELECT id, version FROM invoice_documents WHERE invoice_id = ? AND content_hash = ?`,
-			in.InvoiceID, doc.SHA256).Scan(&existingID, &existingVersion)
+			`SELECT id, version, is_current FROM invoice_documents WHERE invoice_id = ? AND content_hash = ?`,
+			in.InvoiceID, doc.SHA256).Scan(&foundID, &foundVersion, &foundCurrent)
 		if err == nil {
-			return ErrDocumentExists
+			existingID = foundID
+			if foundCurrent == 0 {
+				if _, uerr := ex.ExecContext(ctx,
+					`UPDATE invoice_documents SET is_current = 0 WHERE invoice_id = ? AND is_current = 1`,
+					in.InvoiceID); uerr != nil {
+					return fmt.Errorf("store: supersede the current document: %w", uerr)
+				}
+				if _, uerr := ex.ExecContext(ctx,
+					`UPDATE invoice_documents SET is_current = 1 WHERE id = ?`, foundID); uerr != nil {
+					return fmt.Errorf("store: re-mark the earlier document current: %w", uerr)
+				}
+			}
+			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("store: check for an existing document: %w", err)
@@ -173,6 +220,16 @@ func StoreDocument(ctx context.Context, db *sql.DB, in DocumentInput) (InvoiceDo
 	})
 	if err != nil {
 		return InvoiceDocument{}, err
+	}
+	if existingID != 0 {
+		// These bytes were already stored (and, if they were superseded, are now current
+		// again). The transaction is committed, so the caller's ErrDocumentExists means
+		// "nothing new was written" and not "nothing happened".
+		stored, _, rerr := DocumentAtVersion(ctx, db, in.InvoiceID, 0)
+		if rerr != nil {
+			return InvoiceDocument{}, rerr
+		}
+		return stored, fmt.Errorf("%w: document v%d is already stored", ErrDocumentExists, stored.Version)
 	}
 	doc.RenderedAt = time.Now()
 	doc.CreatedAt = doc.RenderedAt
