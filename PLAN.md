@@ -678,9 +678,11 @@ few business lines easy to match. **This is matching, not reconciliation (ADR-01
   (`TestBulkNotBusinessIsOneCommit`, `TestBulkNotBusinessIsOneAction`).
 - [x] **No code path presents an unreconciled count as a task** — `TestMatchingScreenHasNoReconciliationCounter`
   and `TestNoReconciliationCompletenessColumn` (a schema scan for any `reconcil|unmatched|percent|…` column).
-- [~] Creating an expense from a debit — **deferred to M10**, which owns `expenses`. The
-  link table (`bank_matches`) and `MatchToExpense` exist and are tested against a
-  hand-inserted expense; the one-action create-and-link flow needs M10's expense store.
+- [x] Creating an expense from a debit — **delivered in M10** (`26f3b6f`): the matching
+  screen offers "record an expense from this line", the form pre-fills date, amount and
+  description, and saving links it in one action (F7.6.2). `TestADebitOffersTheOneActionExpense`
+  and `TestRecordingAnExpenseThroughTheForm` (which asserts the link row). A credit is
+  refused, so the two halves of F7.6 stay apart (`TestACreditCannotBecomeAnExpense`).
 
 **Review focus (adversarial, mandatory):** whether a failed parse can partially commit;
 whether the file is really gone after import (a test that stats the path); PDF upload
@@ -729,13 +731,39 @@ reconciliation-completeness notion.
   (S11).
 
 **Acceptance criteria**
-- GST default and override both tested; a GST-free expense keeps GST at zero.
-- Uploading a non-PDF/non-image is refused by magic bytes, not by extension.
-- Receipts are not servable without auth and never inline-rendered.
-- Expenses filter correctly across the FY boundary.
+- [x] GST default and override both tested; a GST-free expense keeps GST at zero.
+  `TestGSTDefaultsToEleventhWhenRegistered` (five amounts incl. the 1-cent and 6-cent
+  rounding boundaries), `TestGSTIsZeroWhenNotRegistered`, `TestAnExplicitGSTAlwaysWins`
+  (explicit zero under both flag settings), `TestGSTFollowsTheRegistrationFlagAtTheScreen`
+  (through the form). The default calls `money.GSTOfInclusive`, so there is still one
+  rounding rule in the app.
+- [x] Uploading a non-PDF/non-image is refused by magic bytes, not by extension.
+  `TestANonPDFReceiptIsRefusedByItsBytes` (a shell script named `invoice.pdf`, through the
+  real multipart handler) and `TestAnEmptyOrUnsupportedReceiptIsRefused`.
+- [x] Receipts are not servable without auth and never inline-rendered.
+  `TestAReceiptNeedsAuth`, `TestAReceiptIsStoredAndServedAsAnAttachment` (asserts
+  `Content-Disposition: attachment`, `nosniff`, and byte-for-byte equality),
+  `TestATraversalKeyIsNotAReceipt` (five hostile keys).
+- [x] Expenses filter correctly across the FY boundary.
+  `TestExpensesFilterAcrossTheFYBoundary` (30 June in FY2025-26, 1 July in FY2026-27) and
+  `TestAnExpenseListFiltersByFYAndCategory` at the screen.
+- [x] **Additional, from the M9 review's F4/F5/F6** (all fixed rather than deferred):
+  one payment cannot be claimed by two credit lines, the matching screen's suggestions
+  and un-match form are reachable, and the account number is masked rather than rendered.
+- [x] Receipts are never expired by the app, and an edit that omits the file keeps it:
+  `TestEditingWithoutAnUploadKeepsTheReceipt`, `TestRemovingAReceiptIsDeliberate`,
+  `TestAReplacedReceiptDropsTheOldFile`, `TestAFailedCreateLeavesNoReceiptFile`
+  (the orphaning rule — an orphan would be permanent, given no expiry exists).
 
 **Review focus:** upload handling, path traversal in the opaque key, and whether
 attachments are excluded from anything that might leak them.
+
+**Status: done and gate-clean, except the mandatory adversarial review, which is the
+next action.** No dependency of M11 is missing: the P&L needs `expenses` with GST and
+categories, which now exists and is tested at the FY boundary.
+
+- [ ] Review executed: `docs/reviews/M10-expenses.md`. Not yet run — M10 touches uploads
+  and money, so it is in the mandatory set (PLAN §0, item 5) and blocks M11.
 
 ---
 

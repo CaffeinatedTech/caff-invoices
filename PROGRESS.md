@@ -2234,3 +2234,104 @@ test tying them together.
 - **M10 (expenses)**: expense CRUD with GST default/override, opaque receipt blobs under
   `<data>/blobs/` retained for the ATO five years, the list with FY/category/vendor
   filters, and the one-action debit→expense flow that closes F7.6.2 and F7.6.1.
+
+---
+
+## 2026-11-29 — M9 review closed, M10 built (and it closed two M9 blockers on the way)
+
+### The M9 review landed, and it was harsh in the right places
+
+`docs/reviews/M9-statements.md` came back **BLOCKED** with six findings. Three were mine
+to fix immediately (F1 the page-count hang, F2 the filter panic, F3 the sweep that swept
+nothing — all closed in `75a6214`; see the entry above). The other three were real and
+about *delivery*, not the parser:
+
+- **F4 — the matching screen had no matching.** `MatchToPayment`, `MatchToExpense` and
+  `PaymentMatchCandidates` were written, guarded and tested, and nothing routed to them.
+  `suggestedRow` was declared and never populated; no template posted to
+  `/statements/match/unmatch`, so the one handler that removed a match was dead too. My
+  own PLANNING had marked only F7.6.2 as deferred, which was wrong: F7.6.1 and F7.7 were
+  ticked and undelivered. The review was right to call it a blocker and right to say the
+  store layer was "good work sitting behind no door".
+- **F5 — one payment claimable by two credits.** The partial unique index stops one
+  payment on one *line* twice; nothing stopped $500 being claimed by two $500 deposits,
+  i.e. $1,000 of matched income against one receipt. Unreachable only because F4 left it
+  routeless — so fixing F4 without fixing this would have shipped a double-count.
+- **F6 — the accounts screen rendered the full account number**, against AGENTS.md 6.
+
+Fixed F5 first (in the store, `7627216`), then F6 and F4 with M10's screens (`26f3b6f`),
+in the order the review recommended.
+
+### M10 — expenses
+
+- **Store** (`internal/store/expense.go`): GST is an *amount*, defaulting to
+  `money.GSTOfInclusive` when registered and to zero when not (F6.2) — the flag exists
+  because an unregistered business cannot claim a credit, and recording one would make
+  the P&L lie. `ExpenseInput.GST` is a pointer so "explicitly GST-free" and "not entered"
+  stay different facts. Schema CHECKs refuse negative amounts and GST larger than the
+  amount, so a future caller that forgets to validate still cannot record nonsense.
+  Categories are a suggested list plus free text (F6.1) — no migration to add one.
+- **Receipts** (`internal/store/blob.go`, schema v5): key is 16 random bytes as hex; the
+  uploaded filename is a *label* and never a path segment — not sanitised, not based,
+  never joined. Type comes from the bytes. Writes go temp-file-then-rename so a reader
+  never sees a partial receipt, and a blob whose transaction rolls back is removed —
+  because receipts are never expired by the app (F12.8/ADR-011), so an orphan would be
+  permanent.
+- **Screens**: list with FY/category/vendor filters and header totals from the same query
+  as the rows; create/edit where the GST field is *absent* when unregistered, with a line
+  explaining why; uploads validated by magic bytes; downloads as attachments with nosniff
+  under a name derived from the key; delete refused with a message when matched.
+- **F4/F7.6.2 wiring**: each line renders its matches with their own un-match form, its
+  ranked suggestions (exact amount marked) with one-click Match, a free-form fallback,
+  and — for a debit — "record an expense from this line", which pre-fills the form and
+  links on save. `TestRecordingAnExpenseThroughTheForm` proves the link row exists.
+
+### Evidence
+
+- `go build ./...`, `go vet ./...`, `gofmt -l .` clean; `go test ./... -count=1` all `ok`
+  offline (`internal/web` ~21 s); `make css-check` 175/175.
+- 11 new acceptance tests through the real server (gate, CSRF, multipart, templates):
+  expense creation, GST both ways, receipt upload/download/auth/traversal, FY+category
+  filters, matched-expense delete refusal, payment match + un-match, the F5 double-claim
+  refusal, account masking, debit→expense pre-fill, credit→expense refusal.
+- **Mutation-verified the review's survivors in a scratch copy** (never the repo): M03,
+  M04, M07 and M13 each now fail a named test that passed before. M03/M04 needed a
+  document where the movements check *stays quiet* so the column totals are the only
+  check that can fire — that is the case the check exists for and nothing had tested.
+- The widened float scan (N1) covers 92 files instead of ~30 and passes, which is the
+  claim the old comment made falsely.
+
+### Surprises worth recording
+
+- **The project's own gates caught two of my defects**, not me: the CSP test refused an
+  inline `onsubmit` on the delete button (the shared `confirm_form` with `data-confirm`
+  is the idiom, and it works without JS), and `css-check` refused a class I invented plus
+  15 missing Tailwind utilities — a page that would have shipped correctly marked up and
+  unstyled.
+- **The nav never linked to Expenses, or to any M9 statement screen.** Three milestones
+  of working screens were reachable only by typing a URL. Added.
+- **`ParseMultipartForm` rejects a urlencoded body**, so a form without a file returned
+  422 for the shape of its body rather than its content. Both encodings are parsed now.
+- **Go's mux refuses ambiguous route patterns**: `/expenses/receipts/{key}` and
+  `/expenses/{id}/edit` both match `/expenses/receipts/edit`. Receipts moved to
+  `/receipts/{key}`.
+- **`web.SweepQuarantine` appended one entry per file *discovered*, not per path
+  removed** — a test I wrote with the wrong expectation, corrected after reading the
+  function rather than the comment.
+
+### Deferred / open
+
+- **M10's mandatory adversarial review has not run** (`docs/reviews/M10-expenses.md`).
+  M10 touches uploads and money, so it is in the mandatory set and blocks M11. Focus:
+  upload handling, path traversal in the opaque key, whether attachments leak, the GST
+  default's rounding, and whether an edit can destroy a five-year business record.
+- **M08's column-tolerance boundary** is carried as named debt in the review's resolution
+  table: the "can never reach the wrong column" claim still rests on derivation, not a
+  fixture.
+- **F7.6.1's split-across-invoices** is possible through the free-form form (one credit,
+  several matches) but has no guided UI; the suggestion list offers whole payments only.
+
+**Next**
+
+- **Run `docs/reviews/M10-expenses.md`**, fix or accept in writing, then **M11 (reports)**,
+  which now has everything it needs: issued invoices, payments, and expenses with GST.

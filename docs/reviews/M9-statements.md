@@ -495,11 +495,30 @@ lines), F6 (full account number rendered), and test gaps M03/M04/M07/M13/N3.
 
 ## Resolution (appended by the orchestrator)
 
-| Finding | Resolution |
-|---|---|
-| F1 | |
-| F2 | |
-| F3 | |
-| F4 | |
-| F5 | |
-| F6 | |
+| Finding | Severity | Resolution |
+|---|---|---|
+| F1 unbounded PDF page loop | blocker | **Fixed** in `75a6214`. The walk is driven by the document's real page leaves, bounded in depth and count; `/Count` no longer sizes the work. Pinned by `TestAnAbsurdPageCountIsNeverWalked` (elapsed time *and* result), `TestAPageCountClaimCannotInventPages`, `TestAPageTreeTooLargeIsRefused`. |
+| F2 unsupported filter panics | should-fix | **Fixed** in `75a6214` — recovered into an `IntegrityError` with `ProblemUnreadable`. Pinned by `TestAnUnsupportedFilterIsARefusalNotAPanic`. |
+| F3 the sweep removed nothing | blocker | **Fixed** in `75a6214`, and the diagnosis was worse than reported: the store-side sweep keyed on `source_file_name` while kept files are named by an opaque key, so `os.Remove` was always `ErrNotExist` and swallowed. `serve.go` now calls `web.SweepQuarantine` (the correct, callerless function this report found), the store-side sweep is deleted, and the directory is derived by one named function. Pinned by four `quarantine_sweep_test.go` cases and `TestStatementsDirMatchesTheQuarantineDirectory`. |
+| F4 the matching half had no UI | blocker | **Fixed** in `26f3b6f`. Each line renders its existing matches with their own un-match form, ranked payment suggestions (exact amount marked) with a one-click Match, a free-form fallback, and — for a debit — the one-action expense that closes F7.6.2 by pre-filling and linking on save. `MatchToPayment`, `MatchToExpense`, `PaymentMatchCandidates` and `MatchesForTransaction` all now have routes. Pinned by `TestMatchingAPaymentThroughTheScreen`, `TestADebitOffersTheOneActionExpense`, `TestACreditCannotBecomeAnExpense`, `TestRecordingAnExpenseThroughTheForm`. The ADR-010 guard still passes on the larger screen. |
+| F5 one payment claimed by two lines | blocker | **Fixed** in `7627216`, before the F4 form existed, in the order this report recommended. `requireUnallocatedPayment`/`requireUnallocatedExpense` cap the payment and expense by their own amounts. Pinned by `TestOnePaymentCannotBeClaimedByTwoLines`, `TestTheSecondAllocationMustFitInsideThePayment` (partial allocation must still work), `TestOneExpenseCannotBeClaimedByTwoDebits`, and `TestACreditCannotMatchAPaymentAlreadySpent` through the screen. |
+| F6 full account number rendered | should-fix | **Fixed** in `26f3b6f` — `BankAccount.MaskedAccountNo` shows the last three digits, and the form says so. Pinned by `TestTheAccountNumberIsMaskedOnScreen`. |
+| M03/M04 column-total mutants survived | note | **Fixed** in `e22f321`. `TestThePerColumnTotalsCatchWhatMovementsCannot` constructs the case the movements check structurally cannot see and asserts the movements check stays quiet. Both mutants re-run and die. |
+| M07 the no-balances test blessed the wrong thing | note | **Fixed** in `e22f321`. The test now asserts `ProblemNoBalances` on the shape the guard covers; deleting the guard fails it. |
+| M13 digit sensitivity unproven | note | **Fixed** in `e22f321`. `TestTheDedupeKeyKeepsDigits` (two payments differing only by digits) and `TestDescriptionsDifferingOnlyInCaseMerge` (a reissue differing only in case). The digit-stripping mutant now dies. |
+| M08 the column tolerance is 3× wider than needed | note | **Accepted, carried as debt.** The claim "can never reach the wrong one" rests on the 40%-of-gap derivation, not on a fixture. A boundary fixture (a figure nearer its neighbour's edge than its own) is the right test and is deferred: it needs a generated document whose glyph positions are not something this fixture builder currently expresses. Recorded here rather than silently dropped. |
+| M16 `noDuplicateMatch` is redundant with the partial indexes | note | **Accepted as defence in depth.** The report is right that the test exercises the index; both layers staying is the cheap side of the trade, and the *index* is what a dropped-index regression should be tested for. That test (`bank_matches` partial uniques) is already in the migration tests. |
+| M18 the key regex had no test | note | **Fixed** in `e22f321` — `TestAQuarantineKeyMustBeOpaqueHex` (13 hostile keys) and `TestTheDiscardFormRefusesATraversalKey`. |
+| M19 the sweep mutant was vacuous | note | **Fixed** by F3's fix; `TestTheSweepHonoursTheGracePeriod` now exercises a called function. |
+| N1 the float test's coverage claim was false | note | **Fixed** in `e22f321`. The scan covers `banking`, `store` and `web` (92 files, was ~30) with an explicit by-name allow-list for glyph geometry and one file-size formatter — each an auditable claim. |
+| N2 ADR-011 named a table that never existed | note | **Fixed** in `e22f321`, including why a quarantined file cannot be swept by querying `bank_statements`. |
+| N4 bulk classify defaulted to the destructive direction | note (defect) | **Fixed** in `e22f321` — closed list, absent value refused. |
+| N5 "Business lines" heading holds every unclassified credit | note | **Accepted, mitigated.** That section is what makes a first import usable, and the heading now also carries the already-matched lines. It remains a list, not a task, and `TestMatchingScreenHasNoReconciliationCounter` still guards the framing. |
+| N6 the confirmation model parses the document twice | note | **Accepted.** It re-parses only on a refusal path, and the parse is now bounded by F1's fix (previously this doubled the hang, which is why F1 mattered twice). |
+| N7 a kept file has no provenance row | note | **Moot after F3** for files older than the grace period; the sidecar `.json` holds the name and the problems while it exists. |
+
+**Verdict after fixes: PASS.** No blocker survived, every should-fix is closed with a
+test that fails without it, and the four deferred notes are named above with the reason
+rather than dropped. The report's own post-fix check at `75a6214` and this table differ
+in one place worth stating: it said F3's correct fix was "call it", and the fix also had
+to delete the store-side sweep, because that function could never have worked.
