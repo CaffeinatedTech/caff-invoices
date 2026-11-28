@@ -90,16 +90,23 @@ invoices arrive. See `docs/runbooks/email-verification.md`.
 - [ ] `PENDING OWNER` — a real invoice sent to Gmail, Outlook.com and an M365 tenant, with
       the received `Authentication-Results` headers pasted into the runbook, dated,
       showing `spf=pass dkim=pass dmarc=pass` and inbox (not spam) placement.
+- [ ] `PENDING OWNER` — `CAFF_SMTP_REPLY_TO` set to a mailbox that is actually read, so a
+      customer's reply does not land in a send-only mailbox.
+- [ ] `PENDING OWNER` — `CAFF_BOUNCE_IMAP_*` set, and `caff-invoices worker --once` reporting
+      `bounces: fetched=N`. Without it the worker warns at startup that a delivery failure
+      will not be recorded, which is an honest warning and a real gap.
 - [ ] `PENDING OWNER` — a deliberate hard bounce confirmed to be parsed and to mark the
-      address.
+      address (steps in `email-verification.md` §4).
 
 ## I. PENDING OWNER — first-run and cutover
 
 - [ ] `PENDING OWNER` — `CAFF_INVOICE_START` set to **one more than the highest number
       issued by the previous system** (ADR-007). Getting this wrong creates ambiguous
       invoice history.
-- [ ] `PENDING OWNER` — first invoice issued, PDF inspected, emailed to self, and
-      archived.
+- [ ] `PENDING OWNER` — first invoice issued, PDF inspected, **emailed to self**, and
+      archived. The worker must be running for the email to leave the queue:
+      `caff-invoices worker` is a second process, and without it a queued invoice sits at
+      "queued" for ever — which the invoice page states rather than hiding.
 - [ ] `PENDING OWNER` — one real statement imported, three lines matched, and the file
       confirmed deleted from the volume (F12.8).
 - [ ] `PENDING OWNER` — P&L for the current financial year reviewed against the previous

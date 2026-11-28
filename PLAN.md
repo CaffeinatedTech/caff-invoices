@@ -495,6 +495,8 @@ is normative and this milestone implements it in full.
   Three variants: initial, re-send, reminder. Each with a distinct subject.
 - Queue: persisted `email_log` rows, states `queued → sending → sent/failed`, bounded
   retries, **no resend once SMTP accepted** (F10.7). Worker drains the queue.
+  *(Landed in M7: `internal/store/email.go`, `internal/mail/sender.go`,
+  `internal/worker`; `caff-invoices worker` runs the loop and `--once` runs a drill pass.)*
 - Fake transport for tests that captures the built message; tests assert the headers
   and the presence of a plain-text alternative (this is how a regression that drops
   either gets caught).
@@ -505,25 +507,63 @@ is normative and this milestone implements it in full.
   visible warning in the UI when it is unconfigured (rather than silent failure).
 
 **Acceptance criteria**
-- A captured test message contains: `Message-ID`, `Date`, `MIME-Version`,
+- [x] A captured test message contains: `Message-ID`, `Date`, `MIME-Version`,
   `multipart/alternative` with both parts, one `application/pdf` part with the
   expected filename, and **no** tracking pixel and no link.
-- Queue idempotency: processing a `sending` row after a simulated crash does not
+  `TestCapturedMessageCarriesEveryHeaderF10Names`, `TestBothAlternativePartsArePresent`,
+  `TestBodyIsNotThePhishingTemplate` (a table of prohibited features plus a word count that
+  fails for "please see attached"), `TestAttachmentIsNotTruncated`,
+  `TestTheSignatureDoesNotRepeatTheBusinessName`.
+- [x] Queue idempotency: processing a `sending` row after a simulated crash does not
   double-send if the acceptance was recorded; it does resend if it was not. Both
-  branches tested.
-- A hard-bounce fixture marks the address and blocks the next send with an inline
-  message; overriding is possible but explicit.
-- Real send to Gmail + Outlook/365 test accounts, with the received
+  branches tested. `TestACrashAfterAcceptanceDoesNotResend` (transport sees **zero**
+  messages on the second drain) and `TestACrashWithNoAcceptanceResends` (one message,
+  same `Message-ID`), plus the store-level
+  `TestRecoveryTreatsAnAcceptanceAsSentEvenWithNoSentAt`.
+- [x] A hard-bounce fixture marks the address and blocks the next send with an inline
+  message; overriding is possible but explicit. `TestHardBounceIsClassifiedHardAndNamesTheMessage`
+  (committed DSN fixture), `TestPollRecordsAHardBounceAndMarksTheAddress`,
+  `TestAHardBounceOnRecordIsOverridableNotSilent` (the error carries the server's own
+  diagnostic), and at the screen `TestAHardBounceWarnsAndNeedsTheOverride`.
+  The address is **not** suppressed: `TestAHardBounceStopsTheRetryButDoesNotSuppressTheCustomer`.
+- [!] Real send to Gmail + Outlook/365 test accounts, with the received
   `Authentication-Results` headers pasted into `docs/runbooks/email-verification.md`,
   dated, showing `spf=pass`, `dkim=pass`, `dmarc=pass`, and inbox (not spam)
-  placement. **This is the milestone's actual proof.**
-- Over-size attachment fails loudly rather than truncating.
+  placement. **This is the milestone's actual proof — and it is `PENDING OWNER`.** No
+  account, no DNS control and no sending domain exist in this environment. What was done
+  instead, and is recorded in `PROGRESS.md`: a real STARTTLS SMTP delivery to a local sink
+  over TLS 1.3 with real AUTH, whose received message was parsed back and whose attached
+  PDF was byte-identical (`sha256` compared) to the stored document. That proves the
+  transport and the MIME shape; it does not prove authentication or inbox placement, and
+  it is not claimed to.
+- [x] Over-size attachment fails loudly rather than truncating. `TestOversizeMessageFailsLoudly`
+  (`ErrTooLarge` naming the built size and the limit).
+
+**Additional criteria this milestone added (see `PROGRESS.md`):**
+- [x] A suppressed address is refused at the send path, not only hidden in the UI
+  (`TestASuppressedAddressIsRefusedBeforeQueueing`, `TestASuppressedAddressIsRefusedAtTheScreen`),
+  and the refusal leaves **zero** queue rows.
+- [x] An unconfigured SMTP block refuses to queue, rather than writing a row the worker can
+  never send — a bug the live drill found (`TestQueueSendRefusesAnUnconfiguredSMTPBlock`).
+- [x] A preview is readable before the mail server is configured and can never be sent
+  (`TestAPreviewWorksWithNoMailboxAndCannotBeSent`, `TestAnUnconfiguredServerRefusesToQueueAndStillPreviews`).
+- [x] The attachment is the **pinned** stored document: a re-render after a send was queued
+  does not change what goes out (`TestThePinnedDocumentIsWhatIsSent`).
 
 **Review focus (adversarial, mandatory):** header injection via customer name/subject,
 recipient spoofing, double-send after crash, whether a bounce can be forged into
 marking a real invoice undelivered (per `brygen-2`'s lesson: prefer polling our own
 logged state over trusting an inbound webhook), and whether the plain-text part can be
 silently dropped.
+
+- [x] Review executed: `docs/reviews/M7-email.md`, a fresh adversarial session. It could not
+  break the message builder (it dropped the plain-text part two ways, reintroduced a tracking
+  pixel and a phishing link, and injected CRLF through the name, `From`, `Message-ID` and
+  filename — the suite caught every one). It found a **blocker** (a suppression added after
+  queueing, or during a retry backoff, was ignored — F10.10 calls that control absolute), plus
+  two should-fix findings (a DSN naming a different recipient failed the real invoice's row; a
+  recovery sweep that requeued a live send under the rolling deploy the runbook requires).
+  All fixed; see the report's § Resolution.
 
 ---
 

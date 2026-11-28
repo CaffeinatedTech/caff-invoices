@@ -215,7 +215,8 @@ naming the variable. Never a config file.
 | `CAFF_SMTP_HOST` / `_PORT` / `_USER` / `_PASS` | yes (to send) | Stalwart |
 | `CAFF_SMTP_FROM` | yes | `Acme Welding <invoices@invoices.example.com>` |
 | `CAFF_SMTP_ENVELOPE_FROM` | no | bounce address; must be on the authenticated domain |
-| `CAFF_BOUNCE_IMAP_*` | no | mailbox polled for DSNs (F10.8) |
+| `CAFF_SMTP_REPLY_TO` | no | monitored reply mailbox; defaults to `CAFF_BUSINESS_EMAIL` so a customer's reply reaches a human |
+| `CAFF_BOUNCE_IMAP_*` | no | mailbox polled for DSNs (F10.8). Unset means polling is off, and the worker warns that a delivery failure will not be recorded |
 | `CAFF_BUSINESS_NAME` / `_ABN` | yes | rendered on invoices |
 | `CAFF_BUSINESS_ADDRESS` / `_EMAIL` / `_PHONE` | yes | rendered on invoices |
 | `CAFF_BSB` / `CAFF_ACCOUNT_NO` / `CAFF_ACCOUNT_NAME` | yes | payment details printed on invoices and in email bodies |

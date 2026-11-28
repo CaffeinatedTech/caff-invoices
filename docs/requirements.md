@@ -389,7 +389,12 @@ Explicitly out of scope, and the UI must not ask for them:
   Automatic sends are subject to every rule in this section; there is no "quiet mode"
   that skips headers, the body content, or bounce handling.
 - **F10.2** Email transport is SMTP to a self-hosted Stalwart server. No ESP/API in v1;
-  the transport is behind a narrow interface so one can be added.
+  the transport is behind a narrow one-method interface (`mail.Transport`) so one can be
+  added. TLS is mandatory and chosen by port (465 implicit, 587 STARTTLS-required); there
+  is no code path that authenticates over a plaintext connection. A start-up preflight
+  refuses to send when the SMTP block is incomplete, warns loudly at startup, and shows a
+  banner on Settings, because Microsoft rejects unauthenticated mail outright
+  (`550 5.7.15`) rather than quarantining it.
 - **F10.3** Message construction follows `research/email-deliverability.md` in full.
   That document is normative for headers, subject, body, attachment naming and bounce
   handling.
@@ -409,10 +414,37 @@ Explicitly out of scope, and the UI must not ask for them:
 - **F10.8** Delivery is verified by monitoring the bounce mailbox (DSN), not by
   pretending SMTP acceptance equals inbox placement. Hard bounces mark the customer's
   address as suspect and warn before the next send; soft bounces retry.
+  - **The mailbox is polled over IMAP, not via an inbound webhook**, because a webhook URL
+    can be POSTed to by anything, which is a way to mark a real invoice undelivered
+    (ADR-013). The DSN must quote the `Message-ID` we generated before it is believed.
+  - Classification follows RFC 3463: a `5.x.x` is hard, a `4.x.x` is soft, and anything
+    unclassifiable is treated as **soft** — preferring "hard" could permanently block a real
+    customer, while preferring "soft" costs one extra retry that then fails for real.
+  - A repeated DSN is one bounce, not two (deduped on message id, recipient and class), so a
+    mailbox read again after a crash does not warn twice about one event.
 - **F10.9** No open tracking, no read receipts, no tracking pixels on invoice mail.
   It is a spam signal on transactional mail and it is creepy.
 - **F10.10** A suppression list honours explicit "stop emailing me" requests
   immediately, and the UI refuses to send to a suppressed address until it is cleared.
+  - **A suppression and a hard bounce are different facts and are stored separately.**
+    A suppression is a customer's *instruction* and is absolute: the send path refuses, with
+    no override, including for an automatic recurring send. A hard bounce is *evidence*
+    about a delivery attempt: it stops the retry of that message, and the next send to the
+    address warns with the server's own diagnostic and requires an explicit override.
+    Conflating them would let a forged or misdirected DSN silently stop a real customer's
+    invoices, and would leave the owner no way to fix a corrected address. See ADR-013.
+- **F10.11** **A message is never presented as delivered.** The persisted states are
+  `queued → sending → sent | failed`; `sent` means the receiving server accepted the
+  message, and every screen says so in those words. Inbox placement is only knowable at test
+  time (F10.8).
+- **F10.12** **The queued message's identity is its `Message-ID`, recorded before the send**
+  (ADR-014). A retry rebuilds the message from the database — same id, same recipient, same
+  pinned document — so a receiving server can dedupe it, and a crash mid-send has a defined
+  answer: an acceptance recorded means never resend; no acceptance means resend. The
+  accepted window between the server's `250` and the local write is documented as the
+  chosen failure.
+- **F10.13** **The attachment is the pinned stored document**, not a render at send time
+  (F9.1). A re-render after a send was queued must not change what is attached.
 
 ### F11 — Recurring invoices
 

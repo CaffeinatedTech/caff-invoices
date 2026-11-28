@@ -1706,3 +1706,215 @@ M5's F3: a test at the wrong layer proves nothing about the layer the bug is in.
   should happen first, or at least alongside. The stored document gives M7 its
   attachment, the filename and the `Content-Disposition` already; the message
   construction, the queue and the bounce handling are the new work.
+
+## 2026-11-28 — M7: email (built and offline-verified; deliverability PENDING OWNER)
+
+Milestone: 7 (email)   Status: **done in code, with one criterion honestly open**
+
+### What happened
+
+`internal/mail` builds, queues and sends invoice email; `internal/worker` drains the queue
+and polls the bounce mailbox; the invoice screen gained an email panel, a message preview
+and an attempt history; Settings gained an SMTP preflight and a suppression list. Migration
+v4 adds `retriable` and `document_id` to `email_log`.
+
+Two ADRs: **ADR-013** (go-mail for construction, SMTP to Stalwart, IMAP for bounces, and why
+a hard bounce warns rather than suppresses) and **ADR-014** (a queued email's identity is its
+`Message-ID`, and a recorded acceptance is terminal). Requirements gained F10.11–F10.13 for
+the three rules this milestone had to decide.
+
+### The design decision worth arguing about
+
+F10.7 says "once an SMTP acceptance is recorded, the row is never retried". The process can
+die between the server's `250` and the local `UPDATE`. The code chooses **resend** in that
+window, and says so in `internal/store/email.go` and ADR-014: a customer who never got the
+invoice is a worse failure than one who gets it twice, for a business whose income depends on
+invoices being paid. The window is minimised by doing nothing between the transport returning
+and the acceptance being written — no log line, no audit row, no query. Both branches are
+tested (`TestACrashAfterAcceptanceDoesNotResend` asserts the transport sees **zero** messages
+on the second drain; `TestACrashWithNoAcceptanceResends` asserts one, with the same
+`Message-ID` so a receiver can dedupe).
+
+### Evidence
+
+- `go build ./... && go vet ./... && gofmt -l .` → clean. `go test ./...` → all ok.
+  `go test -race ./internal/mail ./internal/store ./internal/worker` → all ok.
+- Cross-builds: `CGO_ENABLED=0 GOOS=linux GOARCH={amd64,arm64}` → both built,
+  `ldd` says "not a dynamic executable" (ADR-002 still holds with two new dependencies).
+- **The message shape**, asserted on the serialised bytes rather than on struct fields:
+  `TestCapturedMessageCarriesEveryHeaderF10Names` (Message-ID, Date, MIME-Version, From with
+  display name, Reply-To, one `application/pdf` with the descriptive filename),
+  `TestBothAlternativePartsArePresent` (and the part order), `TestAttachmentIsNotTruncated`
+  (all 256 byte values round-trip).
+- **The phishing shape is absent**: `TestBodyIsNotThePhishingTemplate` checks both parts for
+  `<img`, `<a `, `http://`, `https://`, `Click here`, `List-Unsubscribe`, and asserts the body
+  is at least 60 words — because every one of those prohibitions also passes for "Please find
+  your invoice attached", which is the template this project exists not to send.
+- **No version fingerprint**: the library's default `User-Agent: go-mail v0.8.2` and
+  `X-Mailer` are dropped (`WithNoDefaultUserAgent`), pinned by the same test.
+- **Header injection**: `TestHeaderInjectionIsRefused` — a CRLF in the recipient, the From or
+  the Message-ID is refused; a CRLF in a *customer name* is collapsed into the subject rather
+  than refusing the send, because a data-entry accident should not block an invoice.
+- **The drill that proves the transport**, not just the fake: a real STARTTLS conversation
+  with a local sink over TLS 1.3, AUTH PLAIN, `DATA`, received 43,045 bytes. Parsed back with
+  a second MIME implementation: `multipart/mixed > multipart/alternative > [text/plain,
+  text/html] + application/pdf name=2026-0001-Acme-Pty-Ltd-INV.pdf`. **The attached PDF's
+  `sha256` equals the stored document's** (`18f85a65…`), which is F9.1 carried into an inbox.
+  Recorded in `docs/runbooks/email-verification.md` §2a.
+- **Queue safety**: `TestClaimEmailTakesEachRowOnce` (a second claim finds nothing),
+  `TestAnAcceptedMessageIsNeverClaimedAgain` (also with the clock moved a day),
+  `TestMarkAcceptedIsIdempotent`, `TestRecoveryTreatsAnAcceptanceAsSentEvenWithNoSentAt`,
+  `TestAFailureRetriesUntilTheBudgetIsSpent` (5 attempts then terminal),
+  `TestAPermanentFailureIsNeverRetried`.
+- **Suppression vs bounce**: `TestSuppressionIsAbsoluteAndCaseInsensitive` (the address is
+  lowercased, so `Sam@Example.COM` cannot slip past), `TestASuppressedAddressIsRefusedBeforeQueueing`
+  (and **zero** queue rows remain), and `TestAHardBounceStopsTheRetryButDoesNotSuppressTheCustomer`
+  — which is the anti-forgery property the M7 review focus asks about.
+- **DSN parsing** against four committed fixtures (three real server shapes + a customer reply
+  as a negative control), `internal/mail/fixtures/README.md`: Postfix hard bounce (`5.1.1`,
+  `Action: failed`, Message-ID recovered from `text/rfc822-headers`), Exchange soft bounce
+  (`4.4.1`, `Action: delayed`), a plain-text MTA bounce with only `X-Failed-Recipients`, and a
+  reply that must NOT be treated as a bounce.
+- **Live HTTP drill** (real binary, real encrypted DB, real session): issue → queue → worker
+  → `sent`, then the invoice page shows "accepted by the mail server" with the Message-ID.
+
+### The live drill found two real defects, and both are now tested
+
+**F1 — the page said "Cannot send" and the POST wrote a queue row anyway.** With SMTP
+unconfigured, `GET /invoices/1` correctly said "Cannot send: Email is not configured…", and
+`POST /invoices/1/email` returned `303 → ?msg=email-queued` and inserted a row. A queue that
+grows for a reason the person clicking was just told looks like work in progress when nothing
+can ever make progress, and the worker would then retry it for a day. Fixed in
+`Sender.QueueSend`: an unconfigured SMTP block is `ErrNotConfigured` before any row is
+written. Pinned by `TestQueueSendRefusesAnUnconfiguredSMTPBlock` and
+`TestAnUnconfiguredServerRefusesToQueueAndStillPreviews`.
+
+**F2 — the preview was unusable exactly when it was most useful.** With SMTP unconfigured the
+preview refused ("mail: the message is incomplete: no From address"), so an operator could not
+read what an invoice email would say until *after* configuring the server that sends it. Fixed
+by building the preview with a clearly-synthetic sender on a reserved domain
+(`…@example.invalid`) and marking the message `previewOnly`; the **transport** refuses such a
+message (`ErrPreviewNotSendable`), so a preview cannot become a send even if a caller bypasses
+`QueueSend`. Pinned by `TestAPreviewWorksWithNoMailboxAndCannotBeSent`.
+
+Two cosmetic defects came out of the delivered message itself:
+
+- the signature printed "Acme Welding" and then "Acme Welding — ABN …", because the reply
+  mailbox was named after the business — `TestTheSignatureDoesNotRepeatTheBusinessName`;
+- a row that failed twice and then succeeded displayed the acceptance *and* the old 550
+  side by side — `TestAnAcceptedRowDoesNotShowAStaleEarlierError`.
+
+This is the third milestone running where **the tests were green and the feature was wrong**.
+The pattern is consistent enough to name: the automated tests covered the layer the code was
+written at, and the drill covered the layer a person uses.
+
+### Deferred / open
+
+- **The deliverability proof is `PENDING OWNER`, and M7 is not claimed as fully done.**
+  PLAN M7 calls the Gmail/Outlook/M365 `Authentication-Results` check "the milestone's actual
+  proof". There is no sending domain, no DNS control and no test account here. What exists
+  instead is a real STARTTLS delivery (§2a), which proves the transport and the MIME shape and
+  proves **nothing** about SPF/DKIM/DMARC or inbox placement. The runbook states the
+  difference in a status table rather than burying it.
+- **The live bounce path is `PENDING OWNER`.** DSN parsing, classification, dedupe, the
+  override flow and the poller are all proven against committed fixtures with a fake mailbox.
+  The actual "send to a dead address and read the real DSN from a real IMAP server" step needs
+  a mailbox.
+- **The IMAP protocol conversation is untested offline.** `bounceFetcher` has a real
+  implementation and a fake; the fake is what the suite drives. A mistake in the real
+  `DialTLS`/`UID SEARCH`/`FETCH BODY.PEEK`/`STORE \Seen` sequence would show up only in the
+  owner drill.
+### Both reviews landed, and both found real defects
+
+**The M6 independent review finally ran** (`docs/reviews/M6-documents-independent.md`; the
+first attempt timed out after 30 minutes without a report, so it was re-dispatched with a
+20-minute budget and incremental writing). It verified determinism across 480 renders, 6
+processes and 4 timezones (one hash), proved the download serves the stored bytes with a
+marker payload, and then found a **blocker** the self-review had missed:
+
+- **M6-F1** — `handleInvoiceRerender` guarded on `IsDraft()` but not `IsVoid()`, so a **voided
+  invoice could be re-rendered into a new *current* "Tax invoice"**, downloadable from a
+  withdrawn invoice. Fixed in the store (`number` and `voided_at` read in the insert's own
+  transaction, `ErrInvoiceVoided`) *and* in the handler (a sentence, not an error page). Both
+  layers are mutation-verified independently.
+- **M6-F2** — `renderAndStoreDocument` swallowed `ErrDocumentExists`, making the handler's
+  branch unreachable: two no-op re-renders wrote two audit rows claiming a document was
+  rendered, and the page said "nothing already emailed was replaced" when nothing had been
+  rendered. The existing test asserted the bug and passed. Fixed; the test now asserts
+  `msg=unchanged` and a `document-render-skipped` audit row.
+- **M6-N2** (a note that turned out to be a defect) — flipping the config back left `current`
+  pointing at the superseded version. Fixed by re-marking; writing that test found a second
+  bug, that returning the sentinel from inside `inTx` **rolled the re-mark back**, so the
+  first attempt at the fix silently did nothing.
+
+**The M7 review** (`docs/reviews/M7-email.md`) could not break the message builder — it
+dropped the plain-text part two ways, reintroduced a tracking pixel and a phishing link, and
+injected CRLF through the name, `From`, `Message-ID` and filename; every one was caught. It
+found the defects on the *send/queue* side instead:
+
+- **M7-F1 (blocker)** — F10.10's suppression was checked in `QueueSend` only. Suppress a
+  customer *after* the row is queued — or during a retry backoff, which is the ~8 h window a
+  dead mailbox occupies — and the message was still delivered. The reviewer reproduced it by
+  suppressing between queue and drain. The spec calls that control absolute. Fixed **twice**:
+  the check is now in `ClaimEmail`'s predicate (unraceable) *and* a pre-drain sweep fails
+  suppressed rows with a reason the page shows, so they do not sit in `queued` looking like
+  work. Mutation shows each layer alone keeps the tests green and removing both fails them.
+- **M7-F2** — a DSN quoting our `Message-ID` but naming a *different* recipient terminally
+  failed the real invoice's row, writing off a message the customer received (a forwarding MTA
+  produces exactly that shape). Fixed: the recipient is matched in the `UPDATE`.
+- **M7-F3** — `RecoverInFlight` ran on every drain tick, so two overlapping workers — **which
+  the deployment runbook requires during a rolling deploy** — requeued each other's live sends
+  and one message went out twice. Fixed by making recovery age-based (3× the SMTP timeout).
+- Plus **N1**: a `cleanHeader` helper was dead code whose comment claimed the subject was
+  sanitised; the subject now really is sanitised by the builder, with a test on
+  `Message.Subject` rather than trusting go-mail's encoder.
+
+Both reviews caught things the builder's own tests had blessed: M6-F2's test asserted the
+buggy `msg=rendered`, and M7-F1's two suppression tests both suppressed *before* queueing.
+That is four milestones in a row where a test passed against a defect. The pattern is now
+worth stating as a project rule: **a test written by the person who wrote the code tends to
+encode the same misunderstanding**, which is exactly why the review protocol requires a fresh
+session and why the review is not optional for money, auth, email or parsing.
+
+### A tooling defect found by the browser pass
+
+The M6 debt "the Document section was checked by reading extracted text, not screenshotted at
+375 px" is now paid — and doing it found a real defect. At 375 px the text "…did it not
+arrive." ran straight into the ATTEMPTS heading, because **`mt-5` had no rule in the
+committed `web/static/app.css`**. The sheet is a build artefact *and* is `//go:embed`ed, so
+adding a class without running `make css` produces correct markup with silently missing
+styling — indistinguishable on screen from a template bug. `make css` fixed it, and
+`scripts/css-check.py` now runs in `make check`: it fails when any class used in a template has
+no selector in the committed sheet. Verified by reverting the sheet to `HEAD`: it reports
+exactly the 20 new classes, including `mt-5`. Screenshots at 375 px and 1440 px for the
+invoice page, the email preview and the suppression list are all correct after the rebuild.
+
+### Still deferred / open
+
+- **The deliverability proof remains `PENDING OWNER`** and M7 is not claimed as fully done.
+  No domain, DNS control or test account exists here.
+- **The live bounce drill remains `PENDING OWNER`** (fixture-driven parsing and the poller are
+  proven; a real IMAP server is not).
+- The IMAP protocol conversation itself is untested offline (a fake mailbox is what the suite
+  drives).
+- `internal/worker` has no retry if `store.Open` fails at startup; a supervisor restart policy
+  is load-bearing for the worker and is not yet written in the deployment runbook.
+- The M6 review's F1 fix means a voided invoice's document is now fixed at what was sent. That
+  is the intended reading of F9.1 and AGENTS.md 3, and `requirements.md` § F9.1 has been left
+  as it was — it already says the stored PDF is what was emailed; this milestone made the code
+  agree with it.
+- The `worker` runs the email queue and the bounce poll. The recurring-invoice scheduler
+  (M12) joins the same loop; `cmd/caff-invoices/worker.go` is written so that is an addition,
+  not a rewrite.
+- `internal/worker` has no retry for "the database was locked at startup": `store.Open` failing
+  is a startup error, which is right, but a supervisor restart policy is now load-bearing for
+  the worker and is not yet written in the deployment runbook.
+
+### Next
+
+- **M8 (payments)** is next in PLAN order and needs no network: the email panel's Attempts
+  list already reads like the payment list will, and the derived-status machinery it needs
+  (`invoice.State`) exists.
+- **Process change for the next milestone: commit before dispatching the review.** The M7
+  reviewer had to review an uncommitted working tree because there was no immutable target;
+  it recovered correctly, but a review should get a commit and a diff.

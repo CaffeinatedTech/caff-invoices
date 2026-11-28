@@ -484,3 +484,97 @@ and it is a different function whose name says so.
   - **Session-fixation defence by regenerating the token on login** is done by simply
     minting a new session row at login and never trusting a pre-login token; there is no
     pre-login session to fix, because `/login` is stateless until the POST succeeds.
+
+# ADR-013 — Email: go-mail for construction, SMTP to Stalwart, IMAP for bounces
+
+- Status: accepted (2026-11-28), M7.
+- Context: F10 requires queued asynchronous sending with a persisted state machine, a
+  `multipart/alternative` body that carries the invoice substance, one descriptive PDF, and
+  bounce handling that does not trust SMTP acceptance as delivery. F10.2 names the
+  transport (SMTP to a self-hosted Stalwart) and asks for a narrow interface so an ESP/API
+  transport can be added later. Two dependencies are needed and S12 requires a one-line
+  justification for each.
+- Decision:
+  - **`github.com/wneessen/go-mail` v0.8.2 for message construction**, not hand-rolled
+    MIME. Stdlib cannot build a correct `multipart/alternative`-inside-`multipart/mixed`
+    with base64 attachments and RFC 2047 header encoding without writing a MIME writer;
+    hand-rolling it is how a message loses its plain-text part or its `Message-ID` and
+    nobody notices until a customer does. It is already proven in two sibling projects.
+    Two deliberate deviations from its defaults: `WithNoDefaultUserAgent()` (the default
+    writes `User-Agent: go-mail v0.8.2`, which the deliverability doc §8 forbids as a
+    fingerprint), and the `Message-ID` is **ours**, set with
+    `SetMessageIDWithValue`, because F10.4 requires an id we generated and recorded before
+    the send, not one the library generates and discards.
+  - **`github.com/emersion/go-imap/v2` v2.0.0-beta.9 for bounce polling**, and only for
+    that. It pulls `go-message` and `go-sasl` (two mature transitive modules); an IMAP
+    client is not something stdlib can do. **Beta is accepted and recorded**: v2 is the
+    maintained line and v1 pulls a larger, unmaintained dependency set (`go-textwrapper`,
+    `go-tools`). The risk is bounded by how it is used — connect, UID SEARCH UNSEEN, FETCH
+    BODY.PEEK, STORE \Seen, LOGOUT, on a per-poll connection — and by the fact that a
+    failed poll is a logged warning, not a wrong send.
+  - **Bounce handling is a mailbox poll, not a webhook.** A webhook URL can be POSTed to by
+    anything, so a forgotten endpoint becomes a way to mark an invoice undelivered (the
+    `brygen-2` lesson reproduced in AGENTS.md and in `docs/reviews/README.md`'s M7 focus).
+    A mailbox behind our own credentials requires the DSN to quote a `Message-ID` we
+    generated before anything is believed.
+  - **A hard bounce warns; it does not suppress.** F10.8 says the address is "marked
+    suspect and warns before the next send" and F10.10's suppression list is a *customer
+    request*, honoured absolutely. Conflating them would mean a forged or misdirected bounce
+    could silently stop a real customer's invoices, and the send path would have no
+    override. The warning requires an explicit override checkbox; the suppression does not
+    permit one at all.
+- Consequences:
+  - Two new direct dependencies, both justified above and both pinned.
+  - The message is a value (`mail.Message`) built by `Build`, so F10's acceptance criteria
+    are assertions about a struct and a serialised message, not about a mail server. The
+    suite runs offline against `FakeTransport`, and the real transport is proven by the
+    live drill recorded in `PROGRESS.md`.
+  - The IMAP client is behind `bounceFetcher`, so every polling decision is tested with a
+    fake mailbox over the committed DSN fixtures. What is *not* tested offline is the IMAP
+    protocol conversation; that is a runbook drill, stated as such.
+- Alternatives rejected:
+  - **Hand-rolled MIME**: reimplements a well-specified format, and the failure modes are
+    silent.
+  - **A webhook for DSNs**: forgeable, and it adds an unauthenticated inbound endpoint to a
+    system whose only network surface is meant to be the authenticated UI.
+  - **`net/smtp` directly**: stdlib, but it is frozen (deprecated for new features), has no
+    STARTTLS policy management, and would need the MIME writer above anyway.
+
+# ADR-014 — A queued email's identity is its Message-ID, and acceptance is terminal
+
+- Status: accepted (2026-11-28), M7.
+- Context: F10.7's hard sentence is "a crash mid-send must not double-send: once an SMTP
+  acceptance is recorded, the row is never retried." The process can die at any instant,
+  including between the server's `250` and the local `UPDATE`. Something has to decide what
+  happens to a row found mid-flight, and the decision cannot be "retry" or "drop" chosen ad
+  hoc at each call site.
+- Decision:
+  - **The queue row is created with our `Message-ID` already stored**, before any send is
+    attempted. A retry therefore carries the same id, which is what a receiving server
+    dedupes on. An id generated at send time would make every retry a distinct message.
+  - **`smtp_accepted_at` is the terminal fact.** A row with it set is never claimable, and
+    `FailEmail` refuses to write a failure over it (it returns `IsAlreadyAccepted`). The
+    claim query states `smtp_accepted_at IS NULL` in its `WHERE`, so no code path can pick
+    such a row up.
+  - **A row found in `sending` is resolved by the recorded acceptance, not by a guess.**
+    `RecoverInFlight` moves an accepted row to `sent` and an unaccepted row back to
+    `queued`. An accepted row is never resent; an unaccepted one is.
+  - **The crash window is accepted and written down.** A crash in the instants between the
+    server's `250` and the local `UPDATE` loses the acceptance, and the retry sends a second
+    copy. That is the failure this design chooses, because the alternative — never retrying
+    an unrecorded send — loses invoices the customer never received, which is worse for a
+    business whose income depends on them being paid. The window is minimised by doing
+    nothing between the transport returning and the acceptance being written.
+  - **The document is pinned on the row (`document_id`).** F9.1's stored bytes are the
+    attachment, and a re-render appends a version. Without the pin, a queued send could
+    attach a document the customer was not sent, which is a wrong legal document in an
+    inbox.
+- Consequences:
+  - `email_log` gained `retriable` and `document_id` (migration v4). `retriable` is what
+    distinguishes "failed, retry later" from "failed, never again" — a distinction the
+    three-state column could not hold, and the reason the retry loop previously had to
+    guess.
+  - A hard bounce sets `retriable = 0`; a 5xx does the same; a 4xx and a dial failure leave
+    it retriable with a backoff capped at `MaxSendAttempts`.
+  - The retry loop is bounded (`MaxSendAttempts = 5`, backoffs 5m/30m/2h/6h), so a typo'd
+    address damages the sending reputation for at most a day.

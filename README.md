@@ -86,6 +86,7 @@ silent misconfiguration.
 | `CAFF_SMTP_HOST` / `_PORT` / `_USER` / `_PASS` | all four together | Stalwart. Host unset = mail not configured |
 | `CAFF_SMTP_FROM` | with SMTP | `Acme Welding <invoices@example.com>`; stored as the bare address |
 | `CAFF_SMTP_ENVELOPE_FROM` | no | bounce address; must be on the authenticated domain |
+| `CAFF_SMTP_REPLY_TO` | no | monitored reply mailbox; defaults to `CAFF_BUSINESS_EMAIL` so a customer's reply reaches a human |
 | `CAFF_BOUNCE_IMAP_HOST` / `_PORT` / `_USER` / `_PASS` | all four together | mailbox polled for DSNs (F10.8) |
 | `CAFF_BOUNCE_IMAP_MAILBOX` | no | default `INBOX` |
 | `CAFF_BUSINESS_NAME` | yes | rendered on invoices |
