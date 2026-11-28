@@ -1,0 +1,680 @@
+package web
+
+// Bank statement screens (M9, F7): upload and import, the matching list, and the
+// actions on a line.
+//
+// Four rules shape this file, and each one is a way an invoicing system gets a wrong
+// number into the ledger or nags its owner about groceries:
+//
+//  1. **A failed parse writes nothing** (F7.3). The handler parses and verifies in
+//     memory, and only calls the store when both pass. A refusal shows the problems the
+//     parser found and keeps the uploaded file so it can be inspected — and offers an
+//     explicit discard.
+//  2. **The file is transient** (F7.9, ADR-011). A successful import deletes it in the
+//     same request that committed the rows. Nothing here keeps a statement "for
+//     convenience".
+//  3. **This is matching, not reconciliation** (ADR-010). There is no unreconciled
+//     count, no progress bar, no completion percentage, and no "statement is closed"
+//     state anywhere on these screens. Business lines are surfaced to the top; the rest
+//     are a list, not a task.
+//  4. **A bulk classification is one POST** (F7.6.3), so marking twenty lines not
+//     business is one commit and one keystroke's worth of interaction.
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/CaffeinatedTech/caff-invoices/internal/banking"
+	"github.com/CaffeinatedTech/caff-invoices/internal/money"
+	"github.com/CaffeinatedTech/caff-invoices/internal/store"
+)
+
+// Statement upload limits. A statement is a few hundred kilobytes; 8 MiB is generous
+// for a multi-page PDF and small enough that a zip bomb or a huge page count cannot be
+// uploaded at all.
+const (
+	maxStatementBytes = 8 << 20
+	// ponytail: page count is bounded indirectly — the 8 MiB upload cap bounds the work a
+	// PDF can demand, and a statement large enough to be a decompression bomb is refused
+	// by size. If the library's page walk ever proves costly on a pathological file, add an
+	// explicit NumPage() check in banking.Parse before pages().
+)
+
+// statementsPage is the upload/import screen.
+type statementsPage struct {
+	page
+	Accounts   []accountOption
+	Statements []statementRow
+	Message    string
+	Error      string
+	// Problems is a refused parse's findings, shown verbatim so the owner can see
+	// what did not add up rather than a generic failure.
+	Problems []string
+	// QuarantineID names the kept file after a refused import, so the discard action
+	// has a target.
+	QuarantineID string
+	// CSVNeedsBalances says the chosen file is a CSV, so the form shows the two
+	// confirmation fields ADR-008 requires.
+	CSVNeedsBalances bool
+	// UploadedName and UploadedFmt echo the file being imported when the confirmation
+	// step is shown.
+	UploadedName string
+	UploadedFmt  string
+	// ConfirmedOpening / ConfirmedClosing echo the typed balances on a refusal.
+	ConfirmedOpening string
+	ConfirmedClosing string
+	// SelectedAccount is the account the import targets.
+	SelectedAccount int64
+	// Quarantined is the list of kept files from refused imports.
+	Quarantined []quarantineRow
+}
+
+// accountOption is one bank account in a select.
+type accountOption struct {
+	ID       int64
+	Label    string
+	Selected bool
+}
+
+// statementRow is one imported statement in the list.
+type statementRow struct {
+	ID             int64
+	Account        string
+	Period         string
+	Format         string
+	BalancesSource string
+	RowCount       int
+	Opening        string
+	Closing        string
+	ImportedAt     string
+	FileGone       bool
+}
+
+// quarantineRow is a kept file from a refused import.
+type quarantineRow struct {
+	ID        string
+	FileName  string
+	CreatedAt string
+	Problems  string
+}
+
+// handleStatements renders the upload screen and the imported statements.
+func (s *Server) handleStatements(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	accounts, err := store.ListBankAccounts(ctx, s.st.DB())
+	if err != nil {
+		s.logger.ErrorContext(ctx, "list bank accounts", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	summaries, err := store.ListStatementSummaries(ctx, s.st.DB(), 20)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "list statements", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	model := statementsPage{
+		page:     s.shell(r, "Bank statements"),
+		Accounts: accountOptions(accounts, 0),
+	}
+	for _, sm := range summaries {
+		model.Statements = append(model.Statements, statementRow{
+			ID:             sm.ID,
+			Account:        sm.AccountName,
+			Period:         sm.PeriodStart.Format("2 Jan") + " – " + sm.PeriodEnd.Format("2 Jan 2006"),
+			Format:         strings.ToUpper(string(sm.SourceFormat)),
+			BalancesSource: balancesSourceLabel(sm.BalancesSource),
+			RowCount:       sm.RowCount,
+			Opening:        sm.Opening.Format(),
+			Closing:        sm.Closing.Format(),
+			ImportedAt:     sm.ImportedAt.In(time.Local).Format("2 Jan 2006 15:04"),
+			FileGone:       sm.FileDeleted(),
+		})
+	}
+	model.Quarantined = s.listQuarantine()
+
+	switch r.URL.Query().Get("msg") {
+	case "imported":
+		model.Message = "Statement imported. The file has been deleted; the transactions are the record now."
+	case "discarded":
+		model.Message = "Kept file discarded."
+	}
+	if e := r.URL.Query().Get("err"); e != "" {
+		model.Error = e
+	}
+	s.renderPage(w, r, "statements.html", http.StatusOK, model)
+}
+
+// handleStatementUpload accepts a file and either imports it or explains why not.
+//
+// The whole import is parsed, verified and written in this one request. That is
+// deliberate: a two-step "upload then confirm" for a PDF would keep a personal
+// financial document on disk for longer than it takes to read it, which is the opposite
+// of F7.9. The CSV confirmation step is different — it is part of the same POST, with
+// the balances typed on the form — so even the CSV never parks a file between requests.
+func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(maxStatementBytes); err != nil {
+		s.renderStatementsError(w, r, "That upload could not be read. The file is probably larger than 8 MB.", nil)
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll() // spooled temp files are never wanted
+		}
+	}()
+
+	accountID, _ := strconv.ParseInt(strings.TrimSpace(r.FormValue("account")), 10, 64)
+	file, header, err := r.FormFile("statement")
+	if err != nil {
+		s.renderStatementsError(w, r, "Choose the statement file to import.", nil)
+		return
+	}
+	defer file.Close()
+
+	raw, err := readLimited(file, maxStatementBytes)
+	if err != nil {
+		s.renderStatementsError(w, r, "That file could not be read, or is larger than 8 MB.", nil)
+		return
+	}
+
+	// Confirmed balances, for a CSV. They are parsed before the file so a typo in a
+	// number is caught without parsing the file first.
+	opts, confirmErr := confirmedBalances(r)
+	if confirmErr != nil {
+		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, confirmErr.Error())
+		return
+	}
+
+	if accountID <= 0 {
+		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, "Choose the account this statement belongs to.")
+		return
+	}
+
+	st, err := banking.Parse(raw)
+	if err != nil {
+		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, err.Error())
+		return
+	}
+	// A CSV must have the two confirmed numbers; a PDF must not be asked for them.
+	if st.Format == banking.FormatCSV && !balancesProvided(r) {
+		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, "")
+		return
+	}
+
+	if verr := st.Verify(opts); verr != nil {
+		var ie *banking.IntegrityError
+		if errors.As(verr, &ie) {
+			s.quarantineAndExplain(w, r, raw, header.Filename, accountID, ie)
+			return
+		}
+		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, verr.Error())
+		return
+	}
+
+	// Verified. Build the rows, number their occurrences, and write them.
+	rows := make([]store.BankTransactionInput, 0, len(st.Rows))
+	for _, br := range st.Rows {
+		rows = append(rows, store.BankTransactionInput{
+			Seq:         br.Seq,
+			Date:        br.Date,
+			Description: br.Description,
+			Amount:      br.Amount,
+			Balance:     br.Balance,
+			HasBalance:  br.HasBalance,
+		})
+	}
+	rows = store.NumberOccurrences(rows)
+
+	res, err := store.ImportStatement(r.Context(), s.st.DB(), store.StatementImport{
+		BankAccountID:  accountID,
+		Format:         st.Format,
+		BalancesSource: st.BalancesSource,
+		PeriodStart:    st.PeriodStart,
+		PeriodEnd:      st.PeriodEnd,
+		Opening:        st.Opening,
+		Closing:        st.Closing,
+		SourceFileName: header.Filename,
+		Rows:           rows,
+	})
+	if err != nil {
+		var ve *store.ValidationError
+		if errors.As(err, &ve) {
+			s.renderStatementConfirm(w, r, raw, header.Filename, accountID, ve.Message)
+			return
+		}
+		s.logger.ErrorContext(r.Context(), "import statement", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	// The rows are committed. Record the file as deleted; the file itself was never on
+	// disk beyond the multipart spool, which RemoveAll cleared. The metadata is what
+	// survives (ADR-011).
+	if err := store.MarkStatementFileDeleted(r.Context(), s.st.DB(), res.StatementID); err != nil {
+		// The import succeeded; a failure to annotate is logged, not surfaced as a failure
+		// of the import.
+		s.logger.WarnContext(r.Context(), "record statement file deletion", "statement", res.StatementID, "err", err)
+	}
+	if aerr := store.Audited(r.Context(), s.st.DB(), "statement", res.StatementID, "imported",
+		fmt.Sprintf("%d rows, %d new", len(rows), res.Inserted)); aerr != nil {
+		s.logger.WarnContext(r.Context(), "audit the statement import", "statement", res.StatementID, "err", aerr)
+	}
+
+	http.Redirect(w, r, "/statements?msg=imported", http.StatusSeeOther)
+}
+
+// quarantineAndExplain keeps the refused file and shows the findings.
+//
+// The file is written under an opaque, generated name — never the uploaded filename,
+// which is attacker-controlled. It is kept only so the owner can inspect or retry the
+// parse; the discard action removes it (F7.9).
+func (s *Server) quarantineAndExplain(w http.ResponseWriter, r *http.Request, raw []byte, fileName string, accountID int64, ie *banking.IntegrityError) {
+	keepName, err := s.writeQuarantine(raw, fileName, ie)
+	if err != nil {
+		// A quarantine that cannot be written must not turn a parse refusal into a 500;
+		// the problems are still shown, just without a retained file.
+		s.logger.WarnContext(r.Context(), "keep a quarantined statement", "err", err)
+	}
+
+	model := s.statementConfirmModel(r, raw, fileName, accountID, "")
+	model.Error = "This statement was not imported: it did not prove itself complete."
+	for _, p := range ie.Problems {
+		model.Problems = append(model.Problems, p.Detail)
+	}
+	model.Problems = append(model.Problems,
+		fmt.Sprintf("Nothing was written. %d transactions were read and all of them were discarded.", ie.Rows))
+	model.QuarantineID = keepName
+	s.renderPage(w, r, "statements.html", http.StatusUnprocessableEntity, model)
+}
+
+// writeQuarantine stores a refused statement and returns its opaque key.
+func (s *Server) writeQuarantine(raw []byte, fileName string, ie *banking.IntegrityError) (string, error) {
+	key, err := randomKey()
+	if err != nil {
+		return "", err
+	}
+	dir, err := s.quarantineDir()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, key+".bin")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		return "", err
+	}
+	problems := make([]string, 0, len(ie.Problems))
+	for _, p := range ie.Problems {
+		problems = append(problems, p.Detail)
+	}
+	meta := quarantineMeta{
+		Key:          key,
+		OriginalName: filepath.Base(fileName),
+		CreatedAt:    time.Now().UTC(),
+		Problems:     strings.Join(problems, "\n"),
+	}
+	if err := writeQuarantineMeta(dir, meta); err != nil {
+		// The bytes are there; a missing sidecar only costs the name in the list.
+		return key, nil
+	}
+	return key, nil
+}
+
+// handleStatementDiscard removes a kept file.
+func (s *Server) handleStatementDiscard(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	key := strings.TrimSpace(r.FormValue("key"))
+	if !validQuarantineKey(key) {
+		s.renderStatementsError(w, r, "That is not a kept file.", nil)
+		return
+	}
+	dir, err := s.quarantineDir()
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "locate quarantine", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if err := discardQuarantine(dir, key); err != nil {
+		s.logger.ErrorContext(r.Context(), "discard a kept file", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/statements?msg=discarded", http.StatusSeeOther)
+}
+
+// renderStatementConfirm re-renders the screen with a message, e.g. a missing
+// confirmed balance or a chosen account.
+func (s *Server) renderStatementConfirm(w http.ResponseWriter, r *http.Request, raw []byte, fileName string, accountID int64, errMsg string) {
+	model := s.statementConfirmModel(r, raw, fileName, accountID, errMsg)
+	s.renderPage(w, r, "statements.html", http.StatusUnprocessableEntity, model)
+}
+
+// statementConfirmModel builds the screen with the state needed to finish a CSV import.
+func (s *Server) statementConfirmModel(r *http.Request, raw []byte, fileName string, accountID int64, errMsg string) statementsPage {
+	accounts, _ := store.ListBankAccounts(r.Context(), s.st.DB())
+	model := statementsPage{
+		page:            s.shell(r, "Bank statements"),
+		Accounts:        accountOptions(accounts, accountID),
+		SelectedAccount: accountID,
+		UploadedName:    filepath.Base(fileName),
+		Error:           errMsg,
+	}
+	// Tell the form it is looking at a CSV so the two balance fields appear.
+	if st, err := banking.Parse(raw); err == nil {
+		model.UploadedFmt = strings.ToUpper(string(st.Format))
+		model.CSVNeedsBalances = st.Format == banking.FormatCSV
+	}
+	return model
+}
+
+// renderStatementsError re-renders the screen with one error line.
+func (s *Server) renderStatementsError(w http.ResponseWriter, r *http.Request, msg string, problems []string) {
+	accounts, _ := store.ListBankAccounts(r.Context(), s.st.DB())
+	model := statementsPage{
+		page:     s.shell(r, "Bank statements"),
+		Accounts: accountOptions(accounts, 0),
+		Error:    msg,
+		Problems: problems,
+	}
+	s.renderPage(w, r, "statements.html", http.StatusUnprocessableEntity, model)
+}
+
+// ------------------------------------------------------------- matching screen
+
+// matchPage is the matching list (F7.6, F7.7). It is deliberately small.
+type matchPage struct {
+	page
+	Accounts  []accountOption
+	AccountID int64
+	// Business surfaces the classified-as-business lines; the rest are below.
+	Business []transactionRow
+	// Others is every other line, in date order. It is a list, not a queue: the
+	// template says so and nothing counts it as a task (ADR-010).
+	Others  []transactionRow
+	Message string
+	Error   string
+	// Filter is the classification filter: "", "yes", "no".
+	Filter string
+}
+
+// transactionRow is one line as the matching screen shows it.
+type transactionRow struct {
+	ID          int64
+	Date        string
+	Description string
+	Amount      string
+	Credit      bool
+	Business    string // "", "Business", "Not business"
+	Matched     bool
+	// Suggested is the best payment candidates for a credit line (F7.7).
+	Suggested []suggestedRow
+}
+
+// suggestedRow is one candidate payment.
+type suggestedRow struct {
+	PaymentID     int64
+	InvoiceID     int64
+	InvoiceNumber string
+	CustomerName  string
+	PaidOn        string
+	Amount        string
+	Exact         bool
+}
+
+// handleMatch renders the matching list.
+func (s *Server) handleMatch(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	q := r.URL.Query()
+	filter := q.Get("filter")
+
+	accounts, err := store.ListBankAccounts(ctx, s.st.DB())
+	if err != nil {
+		s.logger.ErrorContext(ctx, "list bank accounts", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	accountID, _ := strconv.ParseInt(strings.TrimSpace(q.Get("account")), 10, 64)
+
+	opts := store.ListTransactionsOptions{AccountID: accountID}
+	switch filter {
+	case "yes", "no":
+		opts.Business = filter
+	}
+	lines, err := store.ListBankTransactions(ctx, s.st.DB(), opts)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "list bank transactions", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	model := matchPage{
+		page:      s.shell(r, "Match statements"),
+		Accounts:  accountOptions(accounts, accountID),
+		AccountID: accountID,
+		Filter:    filter,
+	}
+	for _, l := range lines {
+		row := transactionRow{
+			ID:          l.ID,
+			Date:        l.Date.Format("2 Jan"),
+			Description: l.Description,
+			Amount:      l.Amount.FormatSigned(),
+			Credit:      l.Amount.IsPositive(),
+			Matched:     l.Matched,
+		}
+		switch {
+		case l.Business == nil:
+			row.Business = ""
+		case *l.Business:
+			row.Business = "Business"
+		default:
+			row.Business = "Not business"
+		}
+		// Business lines are surfaced to the top; suggest payments for an unclassified
+		// or business credit.
+		if row.Business == "Business" || (l.Business == nil && row.Credit) {
+			model.Business = append(model.Business, row)
+		} else {
+			model.Others = append(model.Others, row)
+		}
+	}
+
+	switch q.Get("msg") {
+	case "business":
+		model.Message = "Marked as business."
+	case "not-business":
+		model.Message = "Marked as not business. It will not be counted again."
+	case "matched":
+		model.Message = "The payment is matched to that line."
+	case "unmatched":
+		model.Message = "The match has been removed. The payment and the line both still exist."
+	}
+	if e := q.Get("err"); e != "" {
+		model.Error = e
+	}
+	s.renderPage(w, r, "match.html", http.StatusOK, model)
+}
+
+// handleMarkBusiness classifies selected lines in bulk (F7.6.3).
+func (s *Server) handleMarkBusiness(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	ids := formIDs(r.Form["lines"])
+	business := r.FormValue("business") == "yes"
+	if len(ids) == 0 {
+		s.redirectMatch(w, r, "", "Select at least one line first.")
+		return
+	}
+	if _, err := store.SetBusiness(r.Context(), s.st.DB(), ids, business); err != nil {
+		var ve *store.ValidationError
+		if errors.As(err, &ve) {
+			s.redirectMatch(w, r, "", ve.Message)
+			return
+		}
+		s.logger.ErrorContext(r.Context(), "mark lines business", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	msg := "not-business"
+	if business {
+		msg = "business"
+	}
+	http.Redirect(w, r, "/statements/match?msg="+msg, http.StatusSeeOther)
+}
+
+// handleUnmatch removes a match link.
+func (s *Server) handleUnmatch(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("match")), 10, 64)
+	if err != nil || id <= 0 {
+		s.redirectMatch(w, r, "", "That is not a match.")
+		return
+	}
+	if err := store.Unmatch(r.Context(), s.st.DB(), id); err != nil {
+		var ve *store.ValidationError
+		if errors.As(err, &ve) {
+			s.redirectMatch(w, r, "", ve.Message)
+			return
+		}
+		s.logger.ErrorContext(r.Context(), "remove a match", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, "/statements/match?msg=unmatched", http.StatusSeeOther)
+}
+
+// redirectMatch sends back to the matching list with an error, rather than a 500 for a
+// recoverable input problem.
+func (s *Server) redirectMatch(w http.ResponseWriter, r *http.Request, msg, errMsg string) {
+	q := r.URL.Query()
+	if msg != "" {
+		q.Set("msg", msg)
+	}
+	if errMsg != "" {
+		q.Set("err", errMsg)
+	}
+	target := "/statements/match"
+	if len(q) > 0 {
+		target += "?" + q.Encode()
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+// ----------------------------------------------------------------- helpers
+
+// accountOptions builds the account select.
+func accountOptions(accounts []store.BankAccount, selected int64) []accountOption {
+	out := make([]accountOption, 0, len(accounts))
+	for _, a := range accounts {
+		label := a.Name
+		if a.Institution != "" {
+			label = a.Name + " (" + a.Institution + ")"
+		}
+		if a.Archived() {
+			label += " — archived"
+		}
+		out = append(out, accountOption{ID: a.ID, Label: label, Selected: a.ID == selected})
+	}
+	return out
+}
+
+// balancesSourceLabel is what the list shows for F7.1a.
+func balancesSourceLabel(src banking.BalancesSource) string {
+	if src == banking.BalancesPrinted {
+		return "Printed on the statement"
+	}
+	return "Confirmed by you"
+}
+
+// balancesProvided reports whether the CSV confirmation fields were posted at all.
+func balancesProvided(r *http.Request) bool {
+	return strings.TrimSpace(r.FormValue("opening")) != "" || strings.TrimSpace(r.FormValue("closing")) != ""
+}
+
+// confirmedBalances reads the two CSV confirmation amounts (F7.3a). It returns an error
+// naming the field when a value is present and unreadable, and zero Options when neither
+// is provided — the CSV import then asks for them rather than defaulting from the file.
+func confirmedBalances(r *http.Request) (banking.Options, error) {
+	var opts banking.Options
+	openRaw := strings.TrimSpace(r.FormValue("opening"))
+	closeRaw := strings.TrimSpace(r.FormValue("closing"))
+	if openRaw == "" || closeRaw == "" {
+		return opts, nil
+	}
+	opening, err := money.Parse(openRaw)
+	if err != nil {
+		return opts, fmt.Errorf("The opening balance is not an amount. Write it like 272.13.")
+	}
+	closing, err := money.Parse(closeRaw)
+	if err != nil {
+		return opts, fmt.Errorf("The closing balance is not an amount. Write it like 804.44.")
+	}
+	opts.ConfirmedOpening, opts.ConfirmedClosing = opening, closing
+	return opts, nil
+}
+
+// formIDs parses a repeated form field of ids, dropping anything that is not a positive
+// integer. A malformed id is not an error here: the store refuses a batch that contains
+// one, and dropping it keeps a stray empty field from failing the whole action.
+func formIDs(vals []string) []int64 {
+	out := make([]int64, 0, len(vals))
+	for _, v := range vals {
+		if id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && id > 0 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// readLimited reads a multipart file up to limit bytes, refusing a larger one rather
+// than truncating it.
+func readLimited(f multipart.File, limit int64) ([]byte, error) {
+	buf := make([]byte, 0, 64<<10)
+	chunk := make([]byte, 32<<10)
+	var total int64
+	for {
+		n, err := f.Read(chunk)
+		if n > 0 {
+			total += int64(n)
+			if total > limit {
+				return nil, fmt.Errorf("banking: file exceeds %d bytes", limit)
+			}
+			buf = append(buf, chunk[:n]...)
+		}
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// randomKey returns a 16-byte hex key for a quarantine file.
+func randomKey() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}

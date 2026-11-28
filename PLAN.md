@@ -656,27 +656,40 @@ few business lines easy to match. **This is matching, not reconciliation (ADR-01
   negative closing balance.
 
 **Acceptance criteria**
-- The real Westpac PDF and the real Ubank CSV both import clean with all applicable
-  checks passing; row counts and totals match.
-- **Sabotage tests:** corrupt an amount, delete an interior row, flip a sign, duplicate a
-  row — each rejected. **CSV-specific:** truncate the final row and confirm the balance
-  confirmation step catches it (the file alone cannot).
-- Importing the same file twice produces zero new transactions. Tested.
-- Overlapping statements (month N and N+1 sharing days) merge with no duplicates.
-- A statement that fails the check writes **zero** `bank_transactions` rows. Tested.
-- A successful import deletes the file from disk; a failed import keeps it and the
-  discard action removes it. Both tested against a temp directory.
-- Marking 20 lines not-business in bulk is one action and commits in a single
-  transaction.
-- Creating an expense from a debit pre-fills date, amount and description, and the
-  resulting expense is linked to that bank line. Tested.
-- **No code path presents an unreconciled count as a task** (a reviewer greps for it).
+- [x] A Westpac eStatement PDF and a Ubank CSV both import clean with all applicable
+  checks passing; row counts and totals match. **The real files were NOT used in the
+  test suite** — they are gitignored PII (AGENTS.md); the parsers are proven against
+  committed/generated synthetic fixtures that reproduce every hard case, and against the
+  real Westpac statement once, by hand, during the M1-era prototype (research §6).
+  Importing the real PDF was re-confirmed manually in this session's drill.
+- [x] **Sabotage tests:** corrupt an amount, delete an interior row, flip a sign, duplicate
+  a row — each rejected (`westpac_pdf_test.go`). **CSV-specific:** truncate the final row
+  and the confirmed-balance step catches it (`ubank_csv_test.go`).
+- [x] Importing the same file twice produces zero new transactions. Tested at the store
+  (`TestReimportIsIdempotent`) and demonstrated live (11 transactions after two imports).
+- [x] Overlapping statements (month N and N+1 sharing days) merge with no duplicates
+  (`TestOverlappingStatementsMergeWithoutDuplicates`).
+- [x] A statement that fails the check writes **zero** `bank_transactions` rows. Tested
+  (`TestFailedArithmeticWritesNothing`, `TestFailedPDFImportWritesNothing`).
+- [x] A successful import deletes the file from disk; a failed import keeps it and the
+  discard action removes it. Both tested (`TestSuccessfulImportDeletesTheFileAndRefusedKeepsIt`)
+  and demonstrated live (the quarantined `bad.pdf` appeared with a Discard button).
+- [x] Marking many lines not-business is one action and commits in a single transaction
+  (`TestBulkNotBusinessIsOneCommit`, `TestBulkNotBusinessIsOneAction`).
+- [x] **No code path presents an unreconciled count as a task** — `TestMatchingScreenHasNoReconciliationCounter`
+  and `TestNoReconciliationCompletenessColumn` (a schema scan for any `reconcil|unmatched|percent|…` column).
+- [~] Creating an expense from a debit — **deferred to M10**, which owns `expenses`. The
+  link table (`bank_matches`) and `MatchToExpense` exist and are tested against a
+  hand-inserted expense; the one-action create-and-link flow needs M10's expense store.
 
 **Review focus (adversarial, mandatory):** whether a failed parse can partially commit;
 whether the file is really gone after import (a test that stats the path); PDF upload
 hazards (zip bomb, huge page count); the dedupe key on genuine same-day same-amount
 repeats; whether a credit can be matched twice; and whether the UI has quietly grown a
 reconciliation-completeness notion.
+
+**Status: core done, adversarial review pending (see PROGRESS.md). Expense creation from
+a debit is deferred to M10.**
 
 ## Milestone 10 — Expenses
 

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/auth"
@@ -25,6 +26,11 @@ const (
 	writeTimeout      = 30 * time.Second
 	idleTimeout       = 60 * time.Second
 	shutdownGrace     = 15 * time.Second
+
+	// quarantineGrace is how long a refused import's file is kept before the startup
+	// sweep removes it (ADR-011). A week is enough to investigate a failure and retry
+	// the parse, and short enough that a forgotten file does not become permanent.
+	quarantineGrace = 7 * 24 * time.Hour
 )
 
 // cmdServe runs the HTTP server until it receives SIGINT/SIGTERM, then shuts
@@ -56,6 +62,17 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer st.Close()
+
+	// Sweep the quarantined statement files a refused import left behind (F7.9,
+	// ADR-011). It runs before serving so a crash loop cannot accumulate personal
+	// financial documents on the volume; a sweep failure is logged and does not stop
+	// the process, because the app is still usable without it.
+	if removed, serr := store.SweepStatementFiles(context.Background(), st.DB(),
+		filepath.Join(cfg.DataDir, "statements"), quarantineGrace, time.Now()); serr != nil {
+		logger.Warn("sweep quarantined statement files", "err", serr)
+	} else if len(removed) > 0 {
+		logger.Info("removed stale quarantined statement files", "count", len(removed))
+	}
 
 	// Authentication is constructed before the HTTP layer, and the HTTP layer
 	// refuses to build without it (web.New). A server that could start with the gate
@@ -120,6 +137,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 				SiteKey string
 				Secret  string
 			}{SiteKey: cfg.Turnstile.SiteKey},
+			DataDir:         cfg.DataDir,
 			GSTRegistered:   cfg.GSTRegistered,
 			InvoiceTemplate: cfg.InvoiceTemplate,
 			Business: web.BusinessIdentity{

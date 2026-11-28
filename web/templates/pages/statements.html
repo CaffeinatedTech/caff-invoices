@@ -1,0 +1,159 @@
+{{define "content" -}}
+<div class="flex flex-wrap items-end justify-between gap-3">
+  <div>
+    <h1 class="text-2xl font-semibold tracking-tight">Bank statements</h1>
+    <p class="mt-1 text-sm text-slate-600">
+      Import a statement to find the few business lines in a personal account. The
+      statement's own balances must add up before anything is written.
+    </p>
+  </div>
+  <p class="text-sm text-slate-600">
+    <a class="underline underline-offset-4" href="/statements/match">Match transactions</a>
+  </p>
+</div>
+
+{{template "flash" .}}
+
+{{if .Problems}}
+<section class="mt-4 rounded-lg border border-red-300 bg-red-50 p-4" role="alert">
+  <p class="text-sm font-medium text-red-900">That statement was not imported.</p>
+  <ul class="mt-2 list-disc space-y-1 pl-5 text-sm text-red-900">
+    {{range .Problems}}<li>{{.}}</li>{{end}}
+  </ul>
+  {{if .QuarantineID}}
+  <p class="mt-3 text-sm text-red-900">
+    The file has been kept so you can inspect it. It will be removed automatically after a week.
+  </p>
+  <form method="post" action="/statements/quarantine/discard" class="mt-2">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <input type="hidden" name="key" value="{{.QuarantineID}}">
+    <button type="submit"
+            class="rounded-md border border-red-300 bg-white px-3 py-1.5 text-sm text-red-900 hover:bg-red-100">
+      Discard the kept file
+    </button>
+  </form>
+  {{end}}
+</section>
+{{end}}
+
+<section class="mt-6 rounded-lg border border-slate-200 bg-white p-5">
+  <h2 class="text-lg font-semibold tracking-tight">Import a statement</h2>
+  <p class="mt-1 text-sm text-slate-600">
+    A Westpac eStatement PDF proves its own completeness. A Ubank CSV export does not,
+    so it asks you to confirm the opening and closing balance the bank shows.
+    The file is deleted once it has been read.
+  </p>
+
+  {{if not .Accounts}}
+  <p class="mt-3 rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+    No bank account exists yet. <a class="underline underline-offset-4" href="/statements/accounts">Add an account</a>
+    before importing a statement.
+  </p>
+  {{else}}
+  <form method="post" action="/statements/upload" enctype="multipart/form-data" class="mt-4 space-y-4">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <div class="grid gap-4 sm:grid-cols-2">
+      <div>
+        <label for="account" class="block text-sm font-medium">Account</label>
+        <select id="account" name="account"
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+          {{range .Accounts}}<option value="{{.ID}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+        </select>
+      </div>
+      <div>
+        <label for="statement" class="block text-sm font-medium">Statement file</label>
+        <input id="statement" name="statement" type="file" accept=".pdf,.csv,application/pdf,text/csv"
+               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+      </div>
+    </div>
+    <div class="grid gap-4 sm:grid-cols-2">
+      <div>
+        <label for="opening" class="block text-sm font-medium">
+          Opening balance <span class="font-normal text-slate-500">(CSV only)</span>
+        </label>
+        <input id="opening" name="opening" type="text" inputmode="decimal" value="{{.ConfirmedOpening}}"
+               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm tabular-nums"
+               placeholder="272.13">
+      </div>
+      <div>
+        <label for="closing" class="block text-sm font-medium">
+          Closing balance <span class="font-normal text-slate-500">(CSV only)</span>
+        </label>
+        <input id="closing" name="closing" type="text" inputmode="decimal" value="{{.ConfirmedClosing}}"
+               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm tabular-nums"
+               placeholder="804.44">
+      </div>
+    </div>
+    <p class="text-xs text-slate-500">
+      A CSV export starts and ends wherever the bank's export window did, so a missing
+      first or last row is invisible in the file. The two balances you type are what catch it.
+    </p>
+    <button type="submit"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+      Import statement
+    </button>
+  </form>
+  {{end}}
+</section>
+
+{{if .Quarantined}}
+<section class="mt-6 rounded-lg border border-slate-200 bg-white p-5">
+  <h2 class="text-lg font-semibold tracking-tight">Kept files from refused imports</h2>
+  <p class="mt-1 text-sm text-slate-600">
+    These were not imported. They are kept only so the failure can be inspected, and are
+    removed automatically after a week.
+  </p>
+  <ul class="mt-3 divide-y divide-slate-100">
+    {{range .Quarantined}}
+    <li class="flex flex-wrap items-center justify-between gap-3 py-2">
+      <div class="min-w-0">
+        <p class="truncate text-sm font-medium">{{.FileName}}</p>
+        <p class="text-xs text-slate-500">Kept {{.CreatedAt}}</p>
+      </div>
+      <form method="post" action="/statements/quarantine/discard">
+        <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+        <input type="hidden" name="key" value="{{.ID}}">
+        <button type="submit"
+                class="rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-100">
+          Discard
+        </button>
+      </form>
+    </li>
+    {{end}}
+  </ul>
+</section>
+{{end}}
+
+{{if .Statements}}
+<div class="mt-6 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+  <table class="min-w-full text-sm">
+    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr>
+        <th class="px-4 py-2 font-medium">Period</th>
+        <th class="hidden px-4 py-2 font-medium sm:table-cell">Account</th>
+        <th class="hidden px-4 py-2 font-medium md:table-cell">Format</th>
+        <th class="px-4 py-2 text-right font-medium">Opening</th>
+        <th class="px-4 py-2 text-right font-medium">Closing</th>
+        <th class="hidden px-4 py-2 text-right font-medium sm:table-cell">Rows</th>
+        <th class="hidden px-4 py-2 font-medium lg:table-cell">Balances</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-100">
+      {{range .Statements}}
+      <tr class="hover:bg-slate-50">
+        <td class="whitespace-nowrap px-4 py-2 tabular-nums text-slate-600">{{.Period}}</td>
+        <td class="hidden whitespace-nowrap px-4 py-2 sm:table-cell">{{.Account}}</td>
+        <td class="hidden px-4 py-2 text-slate-600 md:table-cell">{{.Format}}</td>
+        <td class="px-4 py-2 text-right tabular-nums">{{.Opening}}</td>
+        <td class="px-4 py-2 text-right tabular-nums">{{.Closing}}</td>
+        <td class="hidden px-4 py-2 text-right tabular-nums sm:table-cell">{{.RowCount}}</td>
+        <td class="hidden px-4 py-2 text-slate-600 lg:table-cell">{{.BalancesSource}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+{{template "empty" (dict "title" "No statements imported yet" "body" "Upload a Westpac PDF or a Ubank CSV above. The parsed transactions are the record; the file is deleted.")}}
+{{end}}
+{{- end}}

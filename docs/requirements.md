@@ -334,6 +334,12 @@ Explicitly out of scope, and the UI must not ask for them:
   enough to parse and be reviewed, then deleted from the filesystem (F12.8). The parsed
   transactions are the durable record. Re-downloading a statement to re-import it is
   cheap; keeping personal financial exports on disk indefinitely is not.
+- **F7.10** **PDF parsing is in-process and needs no external binary.** The runtime is
+  distroless with no CGO (ADR-002), so there is no `pdftotext`, no poppler, and no
+  subprocess: statements are read by a pure-Go library pinned in `go.mod` (ADR-015).
+  Glyph widths — which the geometry method depends on — are only available from the
+  document's own `/Widths` table; that is why parser fixtures are generated with an
+  explicit widths array rather than produced by an external tool.
 
 ### F8 — Reports
 

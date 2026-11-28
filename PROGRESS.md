@@ -2024,3 +2024,105 @@ useful part: each is a place where a test blessed a wrong shape.
   and the one the `prototype/` already de-risked: port the Westpac PDF and Ubank CSV parsers,
   and the matching screen — which *creates* the `bank_matches` rows this milestone's delete
   guard already refuses against.
+
+---
+
+## M9 — Statements, parsing, matching (2026-11-29)
+
+**What happened**
+
+- **A pure-Go PDF reader, chosen on evidence, not preference** (`internal/banking`,
+  ADR-015). The prototype shells out to `pdftotext`; the runtime is distroless with no
+  CGO, so a subprocess was never an option. `rsc.io/pdf` v0.1.1 was the first candidate
+  and **panics** on the real Westpac eStatement (`malformed PDF: reading at offset 0:
+  stream not present`), measured. `github.com/dslipak/pdf` v0.0.2 — its maintained
+  stdlib-only fork — reads it. Both are pure Go; only the fork works. The library is the
+  M9 spike's output and is recorded as ADR-015 rather than a comment.
+- **The trap that cost the most time is a fact worth keeping:** glyph widths are real
+  **only when the PDF carries a `/Widths` table**. With an unembedded base-14 font every
+  `Text.W` is `0`, so a money figure's right edge collapses onto its left and the whole
+  geometry method breaks silently — the parser would still produce plausible rows. Every
+  real statement embeds widths, so production is fine; but it means **fixtures must be
+  generated with an explicit widths array**, not with `pdftotext`/`gs`. `internal/banking/pdfwrite.go`
+  is a ~130-line PDF writer that does exactly that, so the fixtures are Go code a reader
+  can inspect and extend, not opaque binaries.
+- **Parsers**: `westpacPDF` (glyph coordinates → rows → columns learned from the header
+  → sign from the column, checked against the running balance) and `ubankCSV` (quoted
+  CSV, `01 Oct 2026` dates, unsigned Debit/Credit columns). Selection is by fingerprint
+  (content, never filename, F7.2): a PDF by magic bytes, the CSV by its exact header.
+- **The integrity checks are the milestone.** `Statement.Verify` runs three independent
+  checks for a PDF — movements vs closing−opening, per-column totals vs the printed
+  summary, and the running balance on every row (naming the row) — and the confirmed
+  opening/closing for a CSV (ADR-008). Refusal is an `*IntegrityError` carrying problem
+  **codes**, so the handler and the tests act on a code rather than matching prose.
+- **The store double-checks.** `store.ImportStatement` re-runs the movement arithmetic on
+  the rows it is about to write and refuses a self-contradictory batch, so a handler bug
+  cannot smuggle a bad statement past the check. The insert is one transaction: 0 or all.
+- **Idempotency was reworked after a test caught the wrong shape.** The first
+  `NextOccurrences` continued from the DB's highest occurrence. `TestReimportIsIdempotent`
+  failed: a second import of the same file numbered its repeats 3 and 4 and doubled the
+  rows. The fix is `NumberOccurrences`, which numbers **per file**; the UNIQUE index then
+  absorbs a re-import and a genuinely new repeat in an overlapping file gets the next
+  number. That is the sixth milestone where a test passed or nearly passed against a
+  defect, and it was the store test, not the parser test, that found it.
+- **Transient files** (F7.9, ADR-011): a successful import never leaves a file on disk —
+  the multipart spool is discarded. A refused parse keeps the bytes under an **opaque
+  generated key** (never the uploaded filename, which is attacker-controlled) for a week
+  with an explicit Discard, and `served` sweeps stale ones at startup.
+- **Screens**: `/statements` (import + kept files + imported list, showing whether each
+  period's balances were *printed* or *user-confirmed*, F7.1a), `/statements/match` (business
+  lines surfaced, the rest a plain list, bulk mark-not-business in one POST),
+  `/statements/accounts` (add an account). Every line now states its classification
+  ("To review" / "Not reviewed"), because an empty badge was indistinguishable from a bug.
+- **Two layout defects found in a real Chromium at 1440 px, not by reasoning**: the State
+  badge rendered empty for unclassified lines, and the Date column wrapped ("31 / Aug").
+  Both fixed (`whitespace-nowrap`, an explicit fallback label). Verified at 375 px and
+  1440 px with no horizontal overflow; screenshots inspected, not just `scrollWidth`.
+
+**Evidence**
+
+- `make check`-style gate: `go vet ./...` clean, `gofmt -l .` empty, `go test ./...`
+  all `ok` offline (`internal/web` ~18 s), `make css-check` → all 160 classes have a rule.
+- `go test ./internal/banking/ -count=1 -v` → **31 tests pass**: layout robustness (3
+  column offsets), decoy amounts (`Usd 9.99`), page-break split, pseudo-rows, the rate
+  table, 4 PDF sabotage cases, the CSV truncation catch, out-of-order refusal, both date
+  formats rejected cross-institution.
+- `go test ./internal/store/ -run 'TestImport|…|TestNoReconciliation'` → **15 tests**,
+  including `TestFailedArithmeticWritesNothing` (0 rows on a bad batch),
+  `TestReimportIsIdempotent`, `TestOverlappingStatementsMergeWithoutDuplicates`,
+  `TestGenuineSameDayRepeatsGetDistinctOccurrences`, `TestNoReconciliationCompletenessColumn`.
+- `go test ./internal/web/ -run 'TestCSVImport|…|TestStatementScreensAreBehindAuth'` →
+  **8 acceptance tests** through the real server, gate, CSRF and templates.
+- **Live drill** (real binary, real encrypted DB, real login on :8098): created an
+  account; imported the good PDF → 303, `bank_transactions = 11`; imported a sabotaged PDF
+  → **422**, body says "Nothing was written", the file kept as
+  `data/statements/<32-hex>.bin`; imported the good PDF a **second** time → 303 and
+  `bank_transactions` still **11** (`bank_statements = 2` — provenance of both imports);
+  `healthcheck -v` confirmed the counts; the `/statements/match` page rendered with both
+  sections and no reconciliation framing.
+- `grep -nE 'float32|float64|ParseFloat|math\.Round' internal/banking/*.go internal/store/bank.go internal/web/statements.go`
+  → no floats in a money path. Floats appear only as PDF glyph coordinates; every amount
+  is parsed from digits into `money.Cents`.
+
+**Deferred / open**
+
+- **Creating an expense from a debit is M10's.** The `bank_matches` link and
+  `MatchToExpense` exist and are tested against a hand-inserted expense; the one-action
+  "pre-filled expense + link" flow needs M10's expense store. Recorded as `[~]` in PLAN and
+  in the requirements F7.6.2 pointer.
+- **The adversarial review has not run.** M9 is in the mandatory-review set (parser + money).
+  Everything above is the builder's own verification; a fresh, read-only review is the next
+  step and is required before M10 begins. The review focus is in PLAN.md's M9 block.
+- **The real statements were not used as test fixtures.** They are gitignored PII, so the
+  parsers are tested against generated fixtures. The real Westpac PDF was parsed
+  successfully *by hand* in this session (the dump at the start of the work), but it is not
+  in the suite and never will be while it holds a name, address, BSB and account number.
+- **`maxPDFPages` is declared but only enforced indirectly** (the 8 MiB upload cap bounds
+  decompressed page work); a statement large enough to be a bomb is refused by size. If the
+  library's page walk ever proves costly on a pathological file, add an explicit
+  `NumPage()` check before `pages()`. Marked with a `ponytail:`-style note in the code.
+
+**Next**
+
+- **Run the M9 adversarial review** (`docs/reviews/M9-statements.md`), then fix or accept
+  its findings in writing. Then **M10 (expenses)**, which completes F7.6.2 and feeds M11's P&L.

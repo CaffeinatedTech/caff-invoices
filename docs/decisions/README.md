@@ -578,3 +578,43 @@ and it is a different function whose name says so.
     it retriable with a backoff capped at `MaxSendAttempts`.
   - The retry loop is bounded (`MaxSendAttempts = 5`, backoffs 5m/30m/2h/6h), so a typo'd
     address damages the sending reputation for at most a day.
+
+# ADR-015 — Reading statement PDFs: a stdlib-only PDF fork, not a subprocess
+
+- Status: accepted (2026-11-29), M9
+- Context: ADR-004 chose statement-parsing over a bank API, and the M9 prototype
+  (`prototype/westpac_parser.py`) proved the approach by shelling out to
+  `pdftotext -bbox-layout`, which needs a C++ PDF library in the runtime image. The
+  runtime is distroless and **has no CGO** (ADR-002), so a subprocess is not an option:
+  it means a second binary, a poppler dependency, and a process spawn on every import.
+  The parse needs glyph coordinates and widths, because the whole method is geometry
+  (columns learned from the header, money matched by right-aligned edge).
+- Decision: parse PDFs in-process with **`github.com/dslipak/pdf` v0.0.2**, exact-pinned.
+  It is a maintained fork of `rsc.io/pdf` whose only imports are the standard library
+  (`bytes`, `compress/zlib`, `crypto/{aes,cipher,md5,rc4}`, `encoding/ascii85`, `fmt`,
+  `io`, `os`, `sort`, `strconv`, `unicode`, `unicode/utf16`). `rsc.io/pdf` v0.1.1 was the
+  first candidate and is **rejected on evidence**: it *panics* reading a real Westpac
+  eStatement — `malformed PDF: reading at offset 0: stream not present` from
+  `Page.Content()` — so it cannot parse the primary document.
+- Justification (AGENTS.md rule 11 — stdlib cannot do this): the standard library has no
+  PDF reader at all. Decoding xref tables, object streams, Flate, and the text-operators
+  that carry the coordinates is a substantial parser; writing one is the opposite of
+  lazy-correct, and a bug in it is a silently wrong statement.
+- The trap this ADR exists to record: **glyph widths are only real when the document
+  carries a `/Widths` table.** With an unembedded base-14 font (no `/Widths`), both
+  `rsc.io/pdf` and this fork report `W = 0` for every glyph, so a figure's right edge
+  collapses onto its left and the whole geometry method silently breaks. Every real
+  statement embeds widths, so this is fine in production; it is why the **test fixtures
+  are generated with an explicit widths array** (`internal/banking/pdfwrite.go`) rather
+  than with `pdftotext`/`gs`, and why a fixture that dropped the table would fail the
+  parser tests rather than pass them by accident.
+- Consequences:
+  - No poppler, no C++, no subprocess in the runtime; `CGO_ENABLED=0` and `ldd` saying
+    "not a dynamic executable" both stay true.
+  - The parser is testable offline against generated fixtures; the real statements stay
+    gitignored because they contain personal data (they were confirmed by hand, once,
+    during the prototype — `docs/research/bank-statement-parsing.md` §6).
+  - The library is read-only and small, but it is **not** a PDF *writer*, so the invoice
+    PDF stays on `phpdave11/gofpdf` (ADR-003). Two libraries, two jobs, no overlap.
+  - A future layout that defeats the geometry gets a new `Parser` implementation, not a
+    change to this one (F7.2).

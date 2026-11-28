@@ -1,0 +1,145 @@
+{{define "content" -}}
+<div class="flex flex-wrap items-end justify-between gap-3">
+  <div>
+    <h1 class="text-2xl font-semibold tracking-tight">Match transactions</h1>
+    <p class="mt-1 text-sm text-slate-600">
+      Find the few business lines in a personal account. This is matching, not
+      reconciliation: the list is not a task to clear, and nothing here nags about the rest.
+    </p>
+  </div>
+  <p class="text-sm text-slate-600">
+    <a class="underline underline-offset-4" href="/statements">Import a statement</a>
+  </p>
+</div>
+
+{{template "flash" .}}
+
+<form method="get" action="/statements/match" class="mt-6 flex flex-wrap items-end gap-3">
+  <div>
+    <label for="account" class="block text-sm font-medium">Account</label>
+    <select id="account" name="account"
+            class="mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm">
+      <option value="">All accounts</option>
+      {{range .Accounts}}<option value="{{.ID}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+  </div>
+  <div>
+    <label for="filter" class="block text-sm font-medium">Show</label>
+    <select id="filter" name="filter"
+            class="mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm">
+      <option value=""{{if eq .Filter ""}} selected{{end}}>Everything</option>
+      <option value="yes"{{if eq .Filter "yes"}} selected{{end}}>Business only</option>
+      <option value="no"{{if eq .Filter "no"}} selected{{end}}>Not business only</option>
+    </select>
+  </div>
+  <button type="submit"
+          class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">
+    Filter
+  </button>
+</form>
+
+{{if .Business}}
+<section class="mt-6">
+  <h2 class="text-lg font-semibold tracking-tight">Business lines</h2>
+  <form method="post" action="/statements/match/business" class="mt-3">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <div class="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+      <table class="min-w-full text-sm">
+        <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+          <tr>
+            <th class="w-8 px-3 py-2"><span class="sr-only">Select</span></th>
+            <th class="px-2 py-2 font-medium">Date</th>
+            <th class="px-2 py-2 font-medium">Description</th>
+            <th class="hidden px-2 py-2 font-medium sm:table-cell">State</th>
+            <th class="px-2 py-2 text-right font-medium">Amount</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {{range .Business}}
+          <tr class="hover:bg-slate-50">
+            <td class="px-3 py-2">
+              <input type="checkbox" name="lines" value="{{.ID}}" aria-label="Select this line"
+                     class="h-4 w-4 rounded border border-slate-400 accent-slate-900">
+            </td>
+            <td class="whitespace-nowrap px-2 py-2 tabular-nums text-slate-600">{{.Date}}</td>
+            <td class="px-2 py-2">{{.Description}}</td>
+            <td class="hidden whitespace-nowrap px-2 py-2 sm:table-cell">
+              {{if .Business}}
+              <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs text-emerald-900">{{.Business}}</span>
+              {{else}}
+              <span class="rounded bg-amber-100 px-2 py-0.5 text-xs text-amber-900">To review</span>
+              {{end}}
+              {{if .Matched}}<span class="rounded bg-sky-100 px-2 py-0.5 text-xs text-sky-900">Matched</span>{{end}}
+            </td>
+            <td class="px-2 py-2 text-right tabular-nums {{if .Credit}}text-emerald-700{{end}}">{{.Amount}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    <div class="mt-3 flex flex-wrap gap-2">
+      <button type="submit" name="business" value="no"
+              class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">
+        Mark selected not business
+      </button>
+      <button type="submit" name="business" value="yes"
+              class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">
+        Mark selected business
+      </button>
+    </div>
+  </form>
+</section>
+{{end}}
+
+<section class="mt-8">
+  <div class="flex flex-wrap items-baseline justify-between gap-2">
+    <h2 class="text-lg font-semibold tracking-tight">Other lines</h2>
+    <p class="text-xs text-slate-500">
+      Most of these are personal and need nothing. Marking them not business takes them off the list.
+    </p>
+  </div>
+  {{if .Others}}
+  <form method="post" action="/statements/match/business" class="mt-3">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <div class="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+      <table class="min-w-full text-sm">
+        <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+          <tr>
+            <th class="w-8 px-3 py-2"><span class="sr-only">Select</span></th>
+            <th class="px-2 py-2 font-medium">Date</th>
+            <th class="px-2 py-2 font-medium">Description</th>
+            <th class="hidden px-2 py-2 font-medium sm:table-cell">State</th>
+            <th class="px-2 py-2 text-right font-medium">Amount</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {{range .Others}}
+          <tr class="hover:bg-slate-50">
+            <td class="px-3 py-2">
+              <input type="checkbox" name="lines" value="{{.ID}}" aria-label="Select this line"
+                     class="h-4 w-4 rounded border border-slate-400 accent-slate-900">
+            </td>
+            <td class="whitespace-nowrap px-2 py-2 tabular-nums text-slate-600">{{.Date}}</td>
+            <td class="px-2 py-2">{{.Description}}</td>
+            <td class="hidden whitespace-nowrap px-2 py-2 text-slate-500 sm:table-cell">
+              {{if .Business}}{{.Business}}{{else}}<span class="text-slate-400">Not reviewed</span>{{end}}
+              {{if .Matched}}<span class="rounded bg-sky-100 px-2 py-0.5 text-xs text-sky-900">Matched</span>{{end}}
+            </td>
+            <td class="px-2 py-2 text-right tabular-nums {{if .Credit}}text-emerald-700{{end}}">{{.Amount}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    <div class="mt-3">
+      <button type="submit" name="business" value="no"
+              class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+        Mark selected not business
+      </button>
+    </div>
+  </form>
+  {{else}}
+  {{template "empty" (dict "title" "No other lines to show" "body" "Import a statement, or clear the filter to see everything again." "actionHref" "/statements" "actionLabel" "Import a statement")}}
+  {{end}}
+</section>
+{{- end}}

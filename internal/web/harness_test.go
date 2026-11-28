@@ -84,6 +84,9 @@ func newEnvWithStore(t *testing.T, st *store.Store, opts ...func(*Deps)) *testEn
 			Version:         "test",
 			BusinessName:    "Acme Welding",
 			SessionAbsolute: 2 * time.Hour,
+			// A temp data directory, so a test that exercises the statement quarantine
+			// never writes into the repo and a test that does not still has one.
+			DataDir: t.TempDir(),
 		},
 		Logger:          logger,
 		Checker:         st,

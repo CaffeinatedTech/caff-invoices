@@ -49,6 +49,10 @@ type Config struct {
 	// Business is the identity printed on invoices, used by the PDF (M6) and by
 	// the issue confirmation's preview.
 	Business BusinessIdentity
+	// DataDir is where quarantined statement files and other on-disk state live
+	// (F7.9, ADR-011). Empty means the process has no data directory, and a refused
+	// statement import then simply cannot keep its file.
+	DataDir string
 }
 
 // BusinessIdentity is the seller's details as the invoice documents them.
@@ -251,6 +255,17 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /invoices/{id}/payments", s.handleInvoicePayment)
 	mux.HandleFunc("POST /payments/{id}/delete", s.handlePaymentDelete)
 	mux.HandleFunc("GET /payments", s.handlePaymentsList)
+
+	// Bank statements (M9, F7). Uploading is a POST because it writes rows and
+	// deletes a file; the matching list is a GET because it changes nothing.
+	mux.HandleFunc("GET /statements", s.handleStatements)
+	mux.HandleFunc("POST /statements/upload", s.handleStatementUpload)
+	mux.HandleFunc("POST /statements/quarantine/discard", s.handleStatementDiscard)
+	mux.HandleFunc("GET /statements/match", s.handleMatch)
+	mux.HandleFunc("POST /statements/match/business", s.handleMarkBusiness)
+	mux.HandleFunc("POST /statements/match/unmatch", s.handleUnmatch)
+	mux.HandleFunc("GET /statements/accounts", s.handleBankAccounts)
+	mux.HandleFunc("POST /statements/accounts", s.handleBankAccountCreate)
 
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("GET /settings/sessions", s.handleSessions)

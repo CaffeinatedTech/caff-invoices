@@ -39,3 +39,6 @@ __pycache__/
 
 # Air's build output (`make dev-watch`). The compiled dev binary and its build log.
 /.air/
+
+# Local agent configuration (pi harness), not project code
+/.pi/

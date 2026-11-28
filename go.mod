@@ -3,6 +3,7 @@ module github.com/CaffeinatedTech/caff-invoices
 go 1.27
 
 require (
+	github.com/dslipak/pdf v0.0.2
 	github.com/emersion/go-imap/v2 v2.0.0-beta.9
 	github.com/ncruces/go-sqlite3 v0.38.1
 	github.com/phpdave11/gofpdf v1.4.3
