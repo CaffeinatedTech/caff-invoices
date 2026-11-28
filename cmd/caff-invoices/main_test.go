@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 )
@@ -129,28 +131,79 @@ func TestRunServeFailsWithoutDBKey(t *testing.T) {
 	}
 }
 
-// TestUnimplementedSubcommandsFailLoudly covers the dispatch targets that
-// belong to later milestones (`migrate` left this list in M1, `bootstrap-admin`
-// in M2). They must exit non-zero and name what is missing: a silent success is
-// how an operator trusts a feature that was never built.
-func TestUnimplementedSubcommandsFailLoudly(t *testing.T) {
-	for _, name := range []string{"worker"} {
-		t.Run(name, func(t *testing.T) {
-			requiredEnv(t)
+// TestWorkerRefusesAMissingDatabase covers the dispatch target M7 filled in.
+// `worker` now opens the encrypted store, so without a database it must fail
+// naming the database rather than succeeding into a loop that can do nothing.
+// The previous version of this test asserted "not implemented", which was true
+// until the worker existed and would now be asserting a lie.
+func TestWorkerRefusesAMissingDatabase(t *testing.T) {
+	requiredEnv(t)
 
-			var stdout, stderr bytes.Buffer
-			code := run([]string{name}, &stdout, &stderr)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"worker"}, &stdout, &stderr)
 
-			if code == 0 {
-				t.Fatalf("exit = 0, want non-zero for %s", name)
-			}
-			if !strings.Contains(stderr.String(), "not implemented") {
-				t.Errorf("stderr = %q, want it to say not implemented", stderr.String())
-			}
-			if !strings.Contains(stderr.String(), "M") {
-				t.Errorf("stderr = %q, want it to name the milestone that implements it", stderr.String())
-			}
-		})
+	if code == 0 {
+		t.Fatal("exit = 0, want non-zero without a database")
+	}
+	if !strings.Contains(stderr.String(), "no database") {
+		t.Errorf("stderr = %q, want it to say there is no database", stderr.String())
+	}
+}
+
+// TestWorkerOnceDrainsARealQueue is the worker's acceptance in the form the runbook
+// uses: a real encrypted database with a real queued row, one pass, and an honest
+// line printed. It deliberately does not send: SMTP is unconfigured here, and the
+// output has to say the queue was inspected rather than claiming a send.
+func TestWorkerOnceReportsTheQueue(t *testing.T) {
+	dir := t.TempDir()
+	key, err := hex.DecodeString(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatalf("DecodeString() error = %v", err)
+	}
+	st, err := store.Create(dir, key)
+	if err != nil {
+		t.Fatalf("store.Create() error = %v", err)
+	}
+	if _, err := store.Migrate(context.Background(), st.DB(), store.Options{InvoiceStart: 1}); err != nil {
+		t.Fatalf("store.Migrate() error = %v", err)
+	}
+	if _, err := store.EnqueueEmail(context.Background(), st.DB(), store.EmailLog{
+		MessageID: "probe.INV-1@example.com",
+		Recipient: "sam@example.com",
+		Variant:   "initial",
+	}, time.Now()); err != nil {
+		t.Fatalf("EnqueueEmail() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	requiredEnv(t)
+	t.Setenv("CAFF_DATA_DIR", dir)
+	t.Setenv("CAFF_DB_KEY", strings.Repeat("ab", 32))
+	t.Setenv("CAFF_SMTP_HOST", "")
+	t.Setenv("CAFF_SMTP_PORT", "")
+	t.Setenv("CAFF_SMTP_USER", "")
+	t.Setenv("CAFF_SMTP_PASS", "")
+	t.Setenv("CAFF_SMTP_FROM", "")
+	t.Setenv("CAFF_BOUNCE_IMAP_HOST", "")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"worker", "--once"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr %q)", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "queue rows before this pass: 1") {
+		t.Errorf("stdout = %q, want the queue count", out)
+	}
+	if !strings.Contains(out, "sent=0") {
+		t.Errorf("stdout = %q, want an honest zero sent with SMTP unconfigured", out)
+	}
+	// The warnings are structured log lines on stdout (newLogger writes there), and the
+	// claim that matters is that they are said at all, at startup, not per send.
+	if !strings.Contains(out, "SMTP is not configured") {
+		t.Errorf("stdout = %q, want the SMTP preflight warning", out)
 	}
 }
 

@@ -87,6 +87,20 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	// correctness of a request.
 	sweepAtStartup(ctx, st, logger)
 
+	// The mail sender is built here so the invoice screen can queue a send and show the
+	// SMTP preflight. It is NOT drained in this process: the worker does that (F10.7,
+	// F12.4), because a send must not be on an HTTP request's path. A sender built with
+	// an unconfigured SMTP block still refuses correctly and reports what is missing, which
+	// is what puts the warning on Settings instead of a dead button on an invoice.
+	sender, err := buildSender(cfg, st, logger)
+	if err != nil {
+		return err
+	}
+	if !sender.SMTPConfigured() {
+		logger.Warn("SMTP is not configured: invoices cannot be emailed until CAFF_SMTP_* is set",
+			"missing", sender.MissingConfig())
+	}
+
 	var turnstile web.TurnstileVerifier
 	if cfg.Turnstile.SiteKey != "" {
 		// Reveal, not a cast: config.Secret exists so a credential cannot leak by
@@ -128,6 +142,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		SessionAbsolute: 2 * cfg.SessionTTL,
 		Turnstile:       turnstile,
 		Sequencer:       store.NewSequencer(st.DB()),
+		Sender:          sender,
 	})
 	if err != nil {
 		return err

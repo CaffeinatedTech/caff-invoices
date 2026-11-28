@@ -41,6 +41,18 @@ fmt-check:
 css:
 	$(TAILWIND) -i web/input.css -o web/static/app.css --minify
 
+## css-check: fail when a class used in a template is missing from the committed
+##   app.css. This exists because the committed sheet is a build artefact that is
+##   ALSO embedded in the binary, so forgetting `make css` after adding a class
+##   gives a correctly-marked-up page with no styling — and, if the class was a
+##   spacing or flex utility, a layout defect that reads as a template bug. The M7
+##   browser pass hit exactly that: `mt-5` was missing and "…did it not arrive."
+##   ran into the ATTEMPTS heading. The check lives in a script because doing it in
+##   a Makefile recipe needs three levels of shell quoting, which is how a check
+##   becomes something nobody trusts.
+css-check:
+	@python3 scripts/css-check.py
+
 ## run: start the server with the current environment
 run:
 	go run $(CMD) serve
@@ -64,7 +76,7 @@ dev-watch:
 ## check: everything CI must pass. Q6 names `go build ./...` explicitly, so it is
 ## a dependency here rather than implicitly covered by `go test` compiling the
 ## same packages — `make check` should express the documented command set.
-check: fmt-check vet build test
+check: fmt-check css-check vet build test
 
 ## vuln: govulncheck over the module (S12). Needs the tool installed:
 ##   go install golang.org/x/vuln/cmd/govulncheck@latest
