@@ -381,6 +381,17 @@ type invoiceDetailPage struct {
 	// HardBounceReason is carried from a refused send so the warning on the page is the
 	// actual diagnostic, not a paraphrase (F10.8).
 	HardBounceReason string
+
+	// Payments is every payment against this invoice, newest first, deleted ones
+	// included and marked (F5.5).
+	Payments []paymentRow
+	// PaymentForm is the record-a-payment form, nil when there is nothing to pay
+	// against (a draft or a voided invoice).
+	PaymentForm *paymentForm
+	// CanPay reports whether the form is offered at all.
+	CanPay bool
+	// PaymentBlocked is the sentence explaining why it is not, or empty.
+	PaymentBlocked string
 }
 
 // storedDocument is the view of one stored rendering. It carries the formatted
@@ -423,34 +434,7 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model := invoiceDetailPage{
-		page:            s.shell(r, invDisplayName(inv)),
-		Invoice:         inv,
-		Business:        s.cfg.Business,
-		Heading:         invoice.Heading(s.cfg.GSTRegistered),
-		ShowBankDetails: !inv.IsDraft() && s.cfg.Business.AccountNo != "",
-		Formula: detailFormula{
-			Subtotal:    inv.Totals.Subtotal.Format(),
-			GST:         inv.Totals.GST.Format(),
-			GSTLabel:    invoice.GSTLabel(s.cfg.GSTRegistered),
-			Total:       inv.Totals.Total.Format(),
-			AmountPaid:  inv.AmountPaid.Format(),
-			Outstanding: inv.Outstanding().Format(),
-		},
-	}
-	if inv.IsDraft() {
-		// The confirmation shows the number that will be allocated, so the promise
-		// on screen is checkable before it becomes permanent.
-		next, err := store.NextInvoiceSequence(r.Context(), s.st.DB())
-		if err == nil {
-			if rendered, err := invoice.FormatNumber(s.templateForNumbers(), inv.IssueDate.In(invoice.Location()).Year(), next); err == nil {
-				model.NextNumber = rendered
-			}
-		}
-	}
-
-	s.loadDocumentHistory(r, inv, &model)
-	s.loadEmailSection(r, inv, &model)
+	model := s.invoiceDetailModel(r, inv)
 
 	switch r.URL.Query().Get("msg") {
 	case "issued":
@@ -500,11 +484,61 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 		model.Error = "The message could not be built for a preview. The reason is in the server log; nothing was queued."
 	case "smtp-unconfigured":
 		model.Error = "Email is not configured on this server, so nothing can be sent. Set the CAFF_SMTP_* variables and restart."
+	case "pay-draft":
+		model.Error = "A draft has no number and has not been sent to anyone, so there is nothing to have paid. Issue the invoice first."
+	case "pay-void":
+		model.Error = "That invoice is voided, so it is not payable. Issue a replacement instead of recording a payment against it."
+	case "matched":
+		model.Error = "That payment is matched to a bank line, so it cannot be deleted here. Un-match it on the statement first."
+	case "reason":
+		model.Error = "The delete reason was too long. A short note is enough."
 	}
 	if r.URL.Query().Get("msg") == "email-queued" {
 		model.Message = "Queued. The worker sends it from here, and the attempt appears below with whether the mail server accepted it."
 	}
+	if r.URL.Query().Get("msg") == "payment-recorded" {
+		model.Message = "Payment recorded. The outstanding amount is now what the payments leave owing."
+	}
+	if r.URL.Query().Get("msg") == "deleted" {
+		model.Message = "Payment deleted. The outstanding amount has been recalculated and the deletion is in the audit log."
+	}
 	s.renderPage(w, r, "invoice_detail.html", http.StatusOK, model)
+}
+
+// invoiceDetailModel builds the whole detail page model. It is separate from the
+// handler so a refused payment form can re-render the same page (Q5: same form,
+// values kept) without a second copy of every panel's assembly.
+func (s *Server) invoiceDetailModel(r *http.Request, inv store.Invoice) invoiceDetailPage {
+	model := invoiceDetailPage{
+		page:            s.shell(r, invDisplayName(inv)),
+		Invoice:         inv,
+		Business:        s.cfg.Business,
+		Heading:         invoice.Heading(s.cfg.GSTRegistered),
+		ShowBankDetails: !inv.IsDraft() && s.cfg.Business.AccountNo != "",
+		Formula: detailFormula{
+			Subtotal:    inv.Totals.Subtotal.Format(),
+			GST:         inv.Totals.GST.Format(),
+			GSTLabel:    invoice.GSTLabel(s.cfg.GSTRegistered),
+			Total:       inv.Totals.Total.Format(),
+			AmountPaid:  inv.AmountPaid.Format(),
+			Outstanding: inv.Outstanding().Format(),
+		},
+	}
+	if inv.IsDraft() {
+		// The confirmation shows the number that will be allocated, so the promise
+		// on screen is checkable before it becomes permanent.
+		next, err := store.NextInvoiceSequence(r.Context(), s.st.DB())
+		if err == nil {
+			if rendered, err := invoice.FormatNumber(s.templateForNumbers(), inv.IssueDate.In(invoice.Location()).Year(), next); err == nil {
+				model.NextNumber = rendered
+			}
+		}
+	}
+
+	s.loadDocumentHistory(r, inv, &model)
+	s.loadEmailSection(r, inv, &model)
+	s.loadPaymentSection(r, inv, &model)
+	return model
 }
 
 // templateForNumbers returns the configured number template, defaulting the way

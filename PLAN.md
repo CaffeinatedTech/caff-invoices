@@ -581,18 +581,33 @@ silently dropped.
 - Audit rows for payment deletion (F5.5).
 
 **Acceptance criteria**
-- Two partial payments summing to the total → `paid`. One summing to less →
-  `part-paid` with the correct outstanding.
-- Overpayment is recorded, flagged, and does not silently change the invoice total.
-- Deleting a payment returns the invoice to the correct status and records an audit
-  row.
-- Outstanding is never stored as a column (schema assertion + a test that it is
-  computed).
-- Money math in cents end to end; a grep proves no float in the payment path.
+- [x] Two partial payments summing to the total → `paid`. One summing to less →
+  `part-paid` with the correct outstanding. `TestTwoPartialPaymentsSummingToTheTotalMakeItPaid`,
+  `TestRecordingPaymentsThroughTheFormMovesTheStatus`.
+- [x] Overpayment is recorded, flagged, and does not silently change the invoice total.
+  `TestOverpaymentIsRecordedFlaggedAndDoesNotMoveTheTotal`,
+  `TestOverpaymentIsShownAsAFlagNotAnError`.
+- [x] Deleting a payment returns the invoice to the correct status and records an audit
+  row. `TestDeleteIsSoftWithOneAuditRowAndRestoresTheStatus`,
+  `TestDeletingAPaymentRestoresTheStatus`.
+- [x] Outstanding is never stored as a column (schema assertion + a test that it is
+  computed). `TestOutstandingAndAmountPaidAreNotStoredColumns`.
+- [x] Money math in cents end to end; a grep proves no float in the payment path.
+  `grep -nE 'float32|float64|ParseFloat|math\.Round' internal/store/payment.go internal/web/payments.go` → none.
+- [x] A payment on a draft or a voided invoice is refused at the store and at the screen
+  (`TestPaymentOnADraftIsRefused`, `TestPaymentOnAVoidedInvoiceIsRefused`, and the
+  `...AtTheScreen` pair), and a matched payment cannot be deleted out from under its
+  bank line (`TestAMatchedPaymentCannotBeDeleted`).
+- [x] Concurrent inserts do not lose updates: 50 goroutines each record $1 and the
+  derived `AmountPaid` is exactly $50 (the probe in this session's log; the derived sum
+  is a query, so there is no counter to race).
+- [x] Screens checked at 375 px and 1440 px: the payments panel and list hide the
+  reference/customer/method columns below `sm`/`md` rather than clipping the amount.
 
 **Review focus (adversarial, mandatory):** can a payment be attached to a voided
 invoice, can the same bank line be matched twice, negative or zero payments,
 concurrent payment inserts, and whether deletion can corrupt the derived status.
+- [x] Review executed: `docs/reviews/M8-payments.md`. See its § Resolution.
 
 ---
 

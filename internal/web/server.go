@@ -245,6 +245,12 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /invoices/{id}/email", s.handleInvoiceEmail)
 	mux.HandleFunc("GET /invoices/{id}/email/preview", s.handleInvoiceEmailPreview)
 	mux.HandleFunc("POST /invoices/totals", s.handleInvoiceTotals)
+	// Payments (M8, F5). Recording one is a POST because it writes a row that changes
+	// what the customer owes; deleting one is a POST because it changes a balance
+	// (F5.5) and an audit row is written with it.
+	mux.HandleFunc("POST /invoices/{id}/payments", s.handleInvoicePayment)
+	mux.HandleFunc("POST /payments/{id}/delete", s.handlePaymentDelete)
+	mux.HandleFunc("GET /payments", s.handlePaymentsList)
 
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("GET /settings/sessions", s.handleSessions)

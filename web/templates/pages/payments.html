@@ -1,0 +1,75 @@
+{{define "content" -}}
+<div class="flex flex-wrap items-end justify-between gap-3">
+  <div>
+    <h1 class="text-2xl font-semibold tracking-tight">Payments</h1>
+    <p class="mt-1 text-sm text-slate-600">
+      Money received, newest first. A payment is recorded against one invoice; the
+      invoice's balance follows from the payments, so it is never edited by hand.
+    </p>
+  </div>
+  <p class="text-sm text-slate-600">
+    <span class="font-medium text-slate-900">{{.Total}}</span> in these rows
+  </p>
+</div>
+
+{{template "flash" .}}
+
+<form method="get" action="/payments" class="mt-6 flex flex-wrap items-end gap-3">
+  <div class="min-w-0 flex-1">
+    <label for="q" class="block text-sm font-medium">Search</label>
+    <input id="q" name="q" type="search" value="{{.Search}}"
+           placeholder="Invoice number, customer or reference"
+           class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+  </div>
+  <div>
+    <label for="fy" class="block text-sm font-medium">Financial year</label>
+    <select id="fy" name="fy"
+            class="mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm">
+      {{range .FilterOptions}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+    </select>
+  </div>
+  <button type="submit"
+          class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">
+    Filter
+  </button>
+</form>
+
+{{if .Payments}}
+<div class="mt-4 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+  <table class="min-w-full text-sm">
+    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr>
+        <th class="px-4 py-2 font-medium">Received</th>
+        <th class="px-4 py-2 font-medium">Invoice</th>
+        <th class="hidden px-4 py-2 font-medium sm:table-cell">Customer</th>
+        <th class="hidden px-4 py-2 font-medium md:table-cell">Method</th>
+        <th class="hidden px-4 py-2 font-medium md:table-cell">Reference</th>
+        <th class="px-4 py-2 text-right font-medium">Amount</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-100">
+      {{range .Payments}}
+      <tr class="hover:bg-slate-50">
+        <td class="px-4 py-2 tabular-nums text-slate-600">{{.PaidOn.Format "2 Jan 2006"}}</td>
+        <td class="px-4 py-2">
+          <a class="font-medium underline-offset-4 hover:underline" href="/invoices/{{.InvoiceID}}">
+            {{if .InvoiceNumber}}{{.InvoiceNumber}}{{else}}Draft{{end}}
+          </a>
+        </td>
+        <td class="hidden px-4 py-2 sm:table-cell">
+          {{if .CustomerName}}<a class="underline-offset-4 hover:underline" href="/customers/{{.CustomerID}}">{{.CustomerName}}</a>{{else}}—{{end}}
+        </td>
+        <td class="hidden px-4 py-2 text-slate-600 md:table-cell">{{.Method.Label}}</td>
+        <td class="hidden px-4 py-2 break-all text-slate-600 md:table-cell">{{with .Reference}}{{.}}{{else}}<span class="text-slate-400">—</span>{{end}}</td>
+        <td class="px-4 py-2 text-right tabular-nums">{{.Amount.Format}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{else if or .Search .FY}}
+{{template "empty" (dict "title" "No payments match those filters" "body" "Try a wider year, or clear the search." "actionHref" "/payments" "actionLabel" "Clear filters")}}
+{{else}}
+{{template "empty" (dict "title" "No payments recorded yet" "body" "A payment is recorded from the invoice it belongs to, as the money arrives." "actionHref" "/invoices" "actionLabel" "Go to invoices")}}
+{{end}}
+{{- end}}
