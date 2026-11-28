@@ -23,8 +23,11 @@
 //     disagreement is an error, never a guess.
 //
 // Amounts are money.Cents end to end (ADR-006). Nothing here parses a decimal
-// into a float: the digits are scaled into an integer by internal/money, and
-// internal/money's float test covers this package too.
+// into a float: the digits are scaled into an integer by internal/money. The float64
+// in this package is a glyph coordinate (see pdfdoc.go) and never touches an amount.
+// internal/money's float test scans this package, so that claim fails a test rather
+// than relying on a reader (the M9 review's N1 found the previous version of this
+// sentence promised coverage the test's glob did not include).
 package banking
 
 import (

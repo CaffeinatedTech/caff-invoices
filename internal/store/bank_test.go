@@ -707,3 +707,70 @@ func TestOneExpenseCannotBeClaimedByTwoDebits(t *testing.T) {
 		t.Fatal("one $100 expense was claimed twice, by two $100 debits")
 	}
 }
+
+// TestTheDedupeKeyKeepsDigits is the review's M13.
+//
+// `normaliseDescription` deliberately keeps digits, because "INV 2210" and "INV 2211"
+// are two different payments from two different customers on the same day for the same
+// amount — the exact case the occurrence counter exists for. Over-normalising would
+// merge them into one row and lose one. Stripping digits survived the whole suite before
+// this test, so the property was right and unproven.
+func TestTheDedupeKeyKeepsDigits(t *testing.T) {
+	db := storeDB(t)
+	acct := newBankAccount(t, db, "Everyday account")
+
+	rows := []BankTransactionInput{
+		{Seq: 1, Date: sydDate(t, 2026, time.August, 3), Description: "DEPOSIT INV 2210",
+			Amount: dollarsCents(500, 0), Balance: dollarsCents(1500, 0), HasBalance: true},
+		{Seq: 2, Date: sydDate(t, 2026, time.August, 3), Description: "DEPOSIT INV 2211",
+			Amount: dollarsCents(500, 0), Balance: dollarsCents(2000, 0), HasBalance: true},
+	}
+	res := importFixture(t, db, acct, rows, "aug.pdf")
+	if res.Inserted != 2 {
+		t.Errorf("imported %d rows, want 2: two descriptions differing only by digits are two transactions", res.Inserted)
+	}
+
+	// And re-importing the same file is still idempotent.
+	again, err := ImportStatement(context.Background(), db, StatementImport{
+		BankAccountID: acct, Format: banking.FormatPDF, BalancesSource: banking.BalancesPrinted,
+		PeriodStart: sydDate(t, 2026, time.August, 1), PeriodEnd: sydDate(t, 2026, time.August, 31),
+		Opening: dollarsCents(1000, 0), Closing: dollarsCents(2000, 0),
+		SourceFileName: "aug.pdf", Rows: NumberOccurrences(rows),
+	})
+	if err != nil {
+		t.Fatalf("re-import error = %v", err)
+	}
+	if again.Inserted != 0 {
+		t.Errorf("re-import inserted %d rows, want 0", again.Inserted)
+	}
+}
+
+// TestDescriptionsDifferingOnlyInCaseMerge covers the other side of the normalisation: a
+// re-issued statement that changes the case of a description is the same transaction.
+func TestDescriptionsDifferingOnlyInCaseMerge(t *testing.T) {
+	db := storeDB(t)
+	acct := newBankAccount(t, db, "Everyday account")
+
+	first := []BankTransactionInput{{
+		Seq: 1, Date: sydDate(t, 2026, time.August, 3), Description: "Deposit online",
+		Amount: dollarsCents(500, 0), Balance: dollarsCents(1500, 0), HasBalance: true,
+	}}
+	importFixture(t, db, acct, first, "aug.pdf")
+
+	second := []BankTransactionInput{{
+		Seq: 1, Date: sydDate(t, 2026, time.August, 3), Description: "DEPOSIT  ONLINE ",
+		Amount: dollarsCents(500, 0), Balance: dollarsCents(1500, 0), HasBalance: true,
+	}}
+	res, err := ImportStatement(context.Background(), db, StatementImport{
+		BankAccountID: acct, Format: banking.FormatPDF, BalancesSource: banking.BalancesPrinted,
+		PeriodStart: sydDate(t, 2026, time.August, 1), PeriodEnd: sydDate(t, 2026, time.August, 31),
+		Opening: dollarsCents(1000, 0), Closing: dollarsCents(1500, 0),
+		SourceFileName: "aug-reissue.pdf", Rows: NumberOccurrences(second),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Inserted != 0 {
+		t.Errorf("a re-issued statement with the same line in different case inserted %d rows, want 0", res.Inserted)
+	}
+}

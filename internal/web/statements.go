@@ -665,7 +665,21 @@ func (s *Server) handleMarkBusiness(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ids := formIDs(r.Form["lines"])
-	business := r.FormValue("business") == "yes"
+	// The classification is a closed list, and an absent value is a refusal rather than
+	// "not business". The template always sends the button's value, so this is not
+	// reachable from the UI — but defaulting a bulk action to its destructive direction is
+	// one stray request away from clearing classifications the owner made deliberately
+	// (docs/reviews/M9-statements.md N4).
+	var business bool
+	switch r.FormValue("business") {
+	case "yes":
+		business = true
+	case "no":
+		business = false
+	default:
+		s.redirectMatch(w, r, "", "Choose whether to mark the selected lines business or not business.")
+		return
+	}
 	if len(ids) == 0 {
 		s.redirectMatch(w, r, "", "Select at least one line first.")
 		return

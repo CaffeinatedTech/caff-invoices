@@ -266,23 +266,34 @@ func TestCorruptedBytesAreRefused(t *testing.T) {
 	_ = raw
 }
 
-// TestMissingSummaryIsRefused checks a PDF with no readable balances is refused with
-// ProblemNoBalances rather than imported with balances of zero.
+// TestMissingSummaryIsRefused checks the "nothing was printed" case is refused with
+// ProblemNoBalances specifically, not merely that something failed.
+//
+// The guard's precondition is that the document stated no balances at all (no printed
+// totals *and* a zero opening and closing) — a different document from "balances that do
+// not add up", which is the movements check's job. The previous version of this test
+// asserted only that Verify() refused something, and the mutation that deleted the guard
+// survived it (the review's M07): the fixture also zeroed the printed totals, so the
+// movements check fired instead, and the test passed for a reason its name did not claim.
 func TestMissingSummaryIsRefused(t *testing.T) {
-	// Build a document with a table and rows but no summary block, by taking the clean
-	// fixture and replacing its opening/closing with zero while keeping totals hidden.
-	f := singlePageFixture()
-	f.opening, f.closing = 0, 0
-	f.credits, f.debits = 0, 0
-	st, err := Parse(f.build())
-	if err != nil {
-		t.Fatalf("Parse() error = %v", err)
+	// The shape a parser produces from a layout it did not understand: rows it read, and
+	// nothing that states the period's balances.
+	st := &Statement{
+		Institution:    "westpac",
+		BalancesSource: BalancesPrinted,
+		Rows: []Row{
+			{Seq: 1, Date: time.Date(2026, time.August, 3, 0, 0, 0, 0, time.UTC),
+				Description: "SOMETHING", Amount: dollarsCents(10, 0)},
+		},
 	}
-	// The summary block still prints "$0.00" figures, so HasPrintedTotals is true and
-	// the movements check is what fails. Either refusal is correct; a silent pass is
-	// not.
-	if err := st.Verify(Options{}); err == nil {
-		t.Error("Verify() accepted a document whose balances do not reconcile")
+
+	err := st.Verify(Options{})
+	var ie *IntegrityError
+	if !errors.As(err, &ie) {
+		t.Fatal("Verify() accepted a document that states no balances")
+	}
+	if !ie.Has(ProblemNoBalances) {
+		t.Errorf("problems = %v, want %q", ie.Problems, ProblemNoBalances)
 	}
 }
 
@@ -564,4 +575,57 @@ func rawPDFFiltered(filter string) []byte {
 	}
 	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
 	return b.Bytes()
+}
+
+// TestThePerColumnTotalsCatchWhatMovementsCannot is the review's mutation survivors M03
+// and M04, pinned.
+//
+// `verifyPrinted` runs three independent checks, and the per-column totals exist for the
+// one case the movements check structurally cannot see: a document where one row is lost
+// from a column and another gained in the same column's opposite direction, leaving
+// `credits - debits` unchanged. Before this test, deleting either total check broke
+// nothing in the suite — so the check that catches this ran in production unproven.
+func TestThePerColumnTotalsCatchWhatMovementsCannot(t *testing.T) {
+	f := singlePageFixture()
+
+	// Swap $100.00 of a credit for $100.00 of a debit: the net movement is identical, so
+	// movements-versus-baiances still reconciles, while both printed per-column totals
+	// now disagree. The running balance is deliberately left correct so this can only be
+	// caught by the column totals — the one check being tested.
+	for i := range f.entries {
+		if entryMentions(f.entries[i], "DEPOSIT ONLINE 2290481") {
+			f.entries[i].credit = 0
+			f.entries[i].debit = dollarsCents(100, 0)
+		}
+	}
+	// Keep every row's printed balance consistent with the rewritten amounts so the
+	// running-balance check stays quiet.
+	var run money.Cents
+	f.entries[0].balance = f.opening.Sub(f.entries[0].debit).Add(f.entries[0].credit)
+	run = f.entries[0].balance
+	for i := 1; i < len(f.entries); i++ {
+		f.entries[i].balance = run.Sub(f.entries[i].debit).Add(f.entries[i].credit)
+		run = f.entries[i].balance
+	}
+	f.closing = run
+
+	st := parseFixture(t, f)
+
+	// The movements check must stay quiet: this is the point of the sabotage.
+	credits, debits := st.movementTotals()
+	if got, want := credits.Sub(debits), st.Closing.Sub(st.Opening); got != want {
+		t.Fatalf("the sabotage broke the movements check (%s vs %s), so it does not isolate the column totals", got.FormatSigned(), want.FormatSigned())
+	}
+
+	err := st.Verify(Options{})
+	var ie *IntegrityError
+	if !errors.As(err, &ie) {
+		t.Fatal("Verify() accepted a document whose per-column totals disagree with the printed ones")
+	}
+	if !ie.Has(ProblemCredits) {
+		t.Errorf("problems = %v, want %q", ie.Problems, ProblemCredits)
+	}
+	if !ie.Has(ProblemDebits) {
+		t.Errorf("problems = %v, want %q", ie.Problems, ProblemDebits)
+	}
 }

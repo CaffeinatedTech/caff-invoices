@@ -373,8 +373,17 @@ live drill, not by reasoning — see `docs/reviews/M6-documents.md`.
     offers an explicit discard.
   - A startup sweep removes orphaned statement files older than the grace period
     (default 7 days).
-  - `statement_files` metadata persists (format, balances, row count, deletion time) so
-    provenance survives the file.
+  - Provenance persists even though the file does not: the `bank_statements` row keeps
+    the source format, the printed-or-confirmed balances, the row count, the source
+    filename and when the file was deleted. The reviewed implementation puts these
+    columns on `bank_statements` rather than on a separate `statement_files` table, which
+    is equivalent in effect — this line named a table that was never created, corrected
+    after the M9 review's N2.
+  - **A quarantined file has no `bank_statements` row** — a refused import writes nothing
+    (F7.3). So the sweep cannot find kept files by querying that table; it walks the
+    quarantine directory and removes files older than the grace period. The first
+    implementation swept by filename from the database and therefore removed nothing at
+    all, which the M9 review's F3 caught and `serve.go` now gets right.
 - Scope boundary that must not blur: **expense receipts are not deleted.** They are
   business records with a five-year ATO requirement, so they persist in `/data/blobs/`
   as plaintext. See S11 — that is the real residual exposure, and it is accepted
