@@ -688,8 +688,30 @@ hazards (zip bomb, huge page count); the dedupe key on genuine same-day same-amo
 repeats; whether a credit can be matched twice; and whether the UI has quietly grown a
 reconciliation-completeness notion.
 
-**Status: core done, adversarial review pending (see PROGRESS.md). Expense creation from
-a debit is deferred to M10.**
+- [x] Review executed: `docs/reviews/M9-statements.md`. Three findings, all fixed in
+  `75a6214`:
+  - **F1 (blocker)** a 618-byte PDF declaring `Pages /Count 1000000` hung the page walk
+    (4.1 s at 1 000, unfinished at 300 s at 1 000 000) because the library returns the
+    uploader's integer verbatim; the 8 MiB cap bounds bytes, not work. The walk now
+    follows the document's real page leaves. Pinned by
+    `TestAnAbsurdPageCountIsNeverWalked` (asserts elapsed time *and* result) and
+    `TestAPageCountClaimCannotInventPages`.
+  - **F2 (should-fix)** an unsupported PDF filter panicked the library and surfaced as a
+    500 instead of a refusal. Now an `IntegrityError` with `ProblemUnreadable`; pinned by
+    `TestAnUnsupportedFilterIsARefusalNotAPanic`.
+  - **F3 (should-fix, orchestrator's own finding while verifying F1/F2)** the startup
+    sweep could never remove a kept file: it was keyed on the *uploaded* filename while
+    quarantined files are named by a generated opaque key, so `os.Remove` was always
+    `ErrNotExist` and swallowed. The real sweep was exported, documented as "called at
+    startup", and called from nowhere. `serve.go` now calls `web.SweepQuarantine`; the
+    store-side sweep is deleted; pinned by the four `quarantine_sweep_test.go` cases and
+    `TestStatementsDirMatchesTheQuarantineDirectory`.
+  Two traps found while fixing, recorded so a future reader does not re-derive them: the
+  library's `Page(n)` returns a *copy of page 1* past the real count rather than a null
+  (so an `IsNull` guard was useless), and `SweepQuarantine` appends one entry per file
+  discovered, not per path removed.
+
+**Status: core done and reviewed. Expense creation from a debit is deferred to M10.**
 
 ## Milestone 10 — Expenses
 

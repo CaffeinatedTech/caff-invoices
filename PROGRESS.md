@@ -2126,3 +2126,111 @@ useful part: each is a place where a test blessed a wrong shape.
 
 - **Run the M9 adversarial review** (`docs/reviews/M9-statements.md`), then fix or accept
   its findings in writing. Then **M10 (expenses)**, which completes F7.6.2 and feeds M11's P&L.
+
+---
+
+## 2026-11-29 — M9 review: three findings, one of them a hang
+
+The M9 adversarial review ran (`docs/reviews/M9-statements.md`, fresh `reviewer-shell`
+session, read-only except its own report). It found two defects in the parser and, while
+verifying them, I found a third that meant a requirement had never worked.
+
+### F1 — a page count is a claim, not a fact (blocker)
+
+`Pages /Count` is written by whoever makes the PDF, and `dslipak/pdf` returns it verbatim
+(`NumPage()` is `Trailer().Root.Pages.Count`, no cross-check against `/Kids`). `pages()`
+looped `1..NumPage()` and preallocated that many structs, so **a 618-byte upload decided
+how much work the server did**:
+
+| declared `/Count` | upload size | parse time |
+|---|---|---|
+| 1 | 615 B | 0 s |
+| 100 | 617 B | 30 ms |
+| 1 000 | 618 B | 4.1 s |
+| 1 000 000 | 621 B | did not finish in 300 s |
+
+One authenticated POST to `/statements/upload` pinned a goroutine for as long as the
+uploader liked. The 8 MiB cap does not bound it — that bounds bytes read, and this attack
+needs six hundred of them. The old `ponytail:` note in `web/statements.go` argued the cap
+made a page check unnecessary; the review is the counter-example that note asked for.
+
+The fix walks the document's **real** page leaves instead of the claim, bounded in both
+depth (`maxPDFPageTreeDepth = 10`) and count (`maxPDFPages = 200`, against a real
+statement's 3).
+
+**The trap inside the fix, worth recording because it would have shipped silently:**
+`pdf.Reader.Page(n)` past the end does not return a null page — measured, asking a
+one-page document for page 5 returns a **copy of page 1**. So the obvious guard
+(`if page.V.IsNull() { refuse }`) never fires, and walking the claim would have parsed the
+same page five times and reported five pages of transactions — a silently multiplied
+statement, which is worse than the hang. `TestAPageCountClaimCannotInventPages` pins it.
+
+The test asserts **elapsed time as well as the result**, because the failure mode is a
+hang, not a wrong answer: a refusal that takes a minute is still a denial of service.
+
+### F2 — an unsupported filter was a 500, not a refusal
+
+`dslipak/pdf` panics on a filter it does not implement (`panic("unknown filter " + name)`).
+That reached the request's panic middleware as a 500 with no explanation, instead of the
+422-and-quarantine the screen promises. Nothing was written, so the money invariant held;
+the failure *mode* was wrong. `Parse` now recovers it into an `IntegrityError` with
+`ProblemUnreadable`, so a document we cannot read still speaks the refusal vocabulary and
+lands on the "nothing was written" screen.
+
+### F3 — the startup sweep swept nothing (found while verifying F1/F2)
+
+F12.8/F7.9 require a startup sweep to remove orphaned statement files, and S11 names that
+sweep as the mitigation for statement files being plaintext on the volume. It had never
+worked. `store.SweepStatementFiles` was keyed on `bank_statements.source_file_name` — the
+**uploaded** filename — while a quarantined file is named by a generated opaque key in
+`<data>/statements/` (`<32 hex>.bin`), deliberately, so an attacker-controlled name never
+becomes a path. So `os.Remove` was always `ErrNotExist`, the error was swallowed, and a
+refused import's personal financial document stayed on disk forever.
+
+The correct sweep existed beside it: `web.SweepQuarantine`, exported, commented "It is
+called at startup", and **called from nowhere**. Deleted the store-side one (it could never
+match), pointed `serve.go` at the real one, and derived the directory through one named
+function (`statementsDir`) so the writer and the sweeper cannot disagree again — with a
+test tying them together.
+
+### Evidence
+
+- `go build ./...`, `go vet ./...`, `gofmt -l .` clean; `go test ./... -count=1` all `ok`
+  offline (`internal/web` ~18 s).
+- New tests: `TestAnAbsurdPageCountIsNeverWalked`, `TestAPageCountClaimCannotInventPages`,
+  `TestAPageTreeTooLargeIsRefused`, `TestAPageLimitBoundaryIsStillAParseableStatement`,
+  `TestAnUnsupportedFilterIsARefusalNotAPanic`, the four `quarantine_sweep_test.go` cases,
+  `TestStatementsDirMatchesTheQuarantineDirectory`.
+- **Mutation-checked both parser fixes** in a `/tmp` copy (never the repo): removing the
+  `recover()` fails `TestAnUnsupportedFilterIsARefusalNotAPanic` with the library's panic;
+  restoring the `/Count`-driven loop fails `TestAPageCountClaimCannotInventPages` with
+  "pages() returned 5 pages, want 1". Neither survives.
+- F3 reproduced before fixing: a migrated store, a 30-day-old `<key>.bin` in the
+  statements directory, `SweepStatementFiles(...)` → `removed=[] fileStillThere=true`.
+
+### Surprises
+
+- **A `go test` failure that was not a defect.** Two store tests failed with
+  `sqlite3: disk I/O error` mid-run. Cause: `/tmp` is a 16 GB tmpfs at 80 % full (three
+  29 MB scratch copies plus the reviewer's), and SQLite could not write. They pass
+  `-count=1` once the scratch copies are gone. Worth knowing: this suite is sensitive to
+  `/tmp` pressure, and the failure looks like a database bug.
+- **The review session again neared the time cap.** Same failure mode as M6 and M8. The
+  report landed its findings and the mutation list before the cap because it was steered
+  to write the skeleton first — that steer is now the pattern worth keeping.
+
+### Deferred / open
+
+- **Creating an expense from a debit is M10's** (F7.6.2), unchanged: `bank_matches`,
+  `MatchToExpense` and `PaymentMatchCandidates` exist and are tested against hand-inserted
+  rows, but nothing routes to them yet.
+- **The credit→payment half of F7.6.1 has no route either** — `MatchToPayment` is store-only
+  and the matching screen offers only business/not-business and unmatch. This is a gap in
+  M9 as written, not a deferral; M10 will close it alongside F7.6.2 when it builds the
+  expense store, and the screen work is one form either way.
+
+**Next**
+
+- **M10 (expenses)**: expense CRUD with GST default/override, opaque receipt blobs under
+  `<data>/blobs/` retained for the ATO five years, the list with FY/category/vendor
+  filters, and the one-action debit→expense flow that closes F7.6.2 and F7.6.1.
