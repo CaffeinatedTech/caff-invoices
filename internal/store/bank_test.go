@@ -16,6 +16,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -577,4 +578,132 @@ func equalFold(a, b string) bool {
 // mirrors the fixture helper in internal/banking for these tests.
 func dollarsCents(dollars, cents int64) money.Cents {
 	return money.FromDollars(dollars).Add(money.Cents(cents))
+}
+
+// TestOnePaymentCannotBeClaimedByTwoLines is the review's F5, pinned.
+//
+// The partial unique index stops the same payment being attached to the same line
+// twice. It says nothing about one payment being attached to two *different* lines,
+// which is the defect: two credits of $500 each matched to one $500 payment report
+// $1,000 of income against a single deposit, and the M8 delete guard then holds the
+// payment hostage. The cap has to be the payment's own amount.
+func TestOnePaymentCannotBeClaimedByTwoLines(t *testing.T) {
+	db := storeDB(t)
+	acct := newBankAccount(t, db, "Everyday account")
+	cust := minimalCustomer(t, db, "Acme Welding")
+	inv := issuedFor(t, db, cust, int64(money.FromDollars(500)))
+	paymentID := pay(t, db, inv, money.FromDollars(500))
+
+	// Two credits of $500 on one statement: a genuine same-day repeat, which is exactly
+	// the shape that makes this reachable.
+	rows := []BankTransactionInput{
+		{Seq: 1, Date: sydDate(t, 2026, time.August, 3), Description: "Deposit A",
+			Amount: dollarsCents(500, 0), Balance: dollarsCents(1500, 0), HasBalance: true},
+		{Seq: 2, Date: sydDate(t, 2026, time.August, 3), Description: "Deposit B",
+			Amount: dollarsCents(500, 0), Balance: dollarsCents(2000, 0), HasBalance: true},
+	}
+	importFixture(t, db, acct, rows, "aug.pdf")
+	lines, err := ListBankTransactions(context.Background(), db, ListTransactionsOptions{AccountID: acct})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var credits []int64
+	for _, l := range lines {
+		if l.Amount.IsPositive() {
+			credits = append(credits, l.ID)
+		}
+	}
+	if len(credits) != 2 {
+		t.Fatalf("got %d credit lines, want 2", len(credits))
+	}
+
+	if err := MatchToPayment(context.Background(), db, credits[0], paymentID, money.FromDollars(500)); err != nil {
+		t.Fatalf("the first match should succeed: %v", err)
+	}
+	if err := MatchToPayment(context.Background(), db, credits[1], paymentID, money.FromDollars(500)); err == nil {
+		t.Fatal("the same $500 payment was claimed by a second $500 credit: income counts twice")
+	} else {
+		var ve *ValidationError
+		if !errors.As(err, &ve) || ve.Field != "amount" {
+			t.Errorf("refusal = %v, want a ValidationError on amount", err)
+		}
+	}
+
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM bank_matches WHERE payment_id = ?`, paymentID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Errorf("bank_matches rows for one payment = %d, want 1", count)
+	}
+}
+
+// TestTheSecondAllocationMustFitInsideThePayment is the partial-allocation form: half
+// now, and the remaining half is allowed once, not twice.
+func TestTheSecondAllocationMustFitInsideThePayment(t *testing.T) {
+	db := storeDB(t)
+	acct := newBankAccount(t, db, "Everyday account")
+	cust := minimalCustomer(t, db, "Acme Welding")
+	inv := issuedFor(t, db, cust, int64(money.FromDollars(300)))
+	paymentID := pay(t, db, inv, money.FromDollars(300))
+
+	rows := []BankTransactionInput{
+		{Seq: 1, Date: sydDate(t, 2026, time.August, 3), Description: "Part one",
+			Amount: dollarsCents(200, 0), Balance: dollarsCents(1500, 0), HasBalance: true},
+		{Seq: 2, Date: sydDate(t, 2026, time.August, 4), Description: "Part two",
+			Amount: dollarsCents(200, 0), Balance: dollarsCents(1700, 0), HasBalance: true},
+	}
+	importFixture(t, db, acct, rows, "aug.pdf")
+	lines, _ := ListBankTransactions(context.Background(), db, ListTransactionsOptions{AccountID: acct})
+	var credits []int64
+	for _, l := range lines {
+		if l.Amount.IsPositive() {
+			credits = append(credits, l.ID)
+		}
+	}
+
+	// $200 of the $300 payment from the first credit is fine.
+	if err := MatchToPayment(context.Background(), db, credits[0], paymentID, money.FromDollars(200)); err != nil {
+		t.Fatalf("the first $200 of a $300 payment was refused: %v", err)
+	}
+	// Another $200 would total $400 against a $300 payment.
+	if err := MatchToPayment(context.Background(), db, credits[1], paymentID, money.FromDollars(200)); err == nil {
+		t.Fatal("$400 of allocations were accepted against a $300 payment")
+	}
+	// The remaining $100 is exactly the rest, and fits.
+	if err := MatchToPayment(context.Background(), db, credits[1], paymentID, money.FromDollars(100)); err != nil {
+		t.Fatalf("the remaining $100 of a $300 payment was refused: %v", err)
+	}
+}
+
+// TestOneExpenseCannotBeClaimedByTwoDebits is the expense-side twin of F5.
+func TestOneExpenseCannotBeClaimedByTwoDebits(t *testing.T) {
+	db := storeDB(t)
+	acct := newBankAccount(t, db, "Everyday account")
+	expenseID := mustExpense(t, db, money.FromDollars(100), "Materials from Acme")
+
+	rows := []BankTransactionInput{
+		{Seq: 1, Date: sydDate(t, 2026, time.August, 3), Description: "Transfer out A",
+			Amount: dollarsCents(-100, 0), Balance: dollarsCents(900, 0), HasBalance: true},
+		{Seq: 2, Date: sydDate(t, 2026, time.August, 3), Description: "Transfer out B",
+			Amount: dollarsCents(-100, 0), Balance: dollarsCents(800, 0), HasBalance: true},
+	}
+	importFixture(t, db, acct, rows, "aug.pdf")
+	lines, _ := ListBankTransactions(context.Background(), db, ListTransactionsOptions{AccountID: acct})
+	var debits []int64
+	for _, l := range lines {
+		if l.Amount.IsNegative() {
+			debits = append(debits, l.ID)
+		}
+	}
+	if len(debits) != 2 {
+		t.Fatalf("got %d debit lines, want 2", len(debits))
+	}
+
+	if err := MatchToExpense(context.Background(), db, debits[0], expenseID, money.FromDollars(100)); err != nil {
+		t.Fatalf("the first match should succeed: %v", err)
+	}
+	if err := MatchToExpense(context.Background(), db, debits[1], expenseID, money.FromDollars(100)); err == nil {
+		t.Fatal("one $100 expense was claimed twice, by two $100 debits")
+	}
 }

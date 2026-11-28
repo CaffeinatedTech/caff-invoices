@@ -752,6 +752,9 @@ func MatchToPayment(ctx context.Context, db *sql.DB, transactionID, paymentID in
 		if err := noDuplicateMatch(ctx, ex, transactionID, paymentID, 0); err != nil {
 			return err
 		}
+		if err := requireUnallocatedPayment(ctx, ex, paymentID, amount); err != nil {
+			return err
+		}
 		_, err = ex.ExecContext(ctx,
 			`INSERT INTO bank_matches (bank_transaction_id, payment_id, amount_cents, created_at)
 			 VALUES (?, ?, ?, ?)`,
@@ -783,6 +786,9 @@ func MatchToExpense(ctx context.Context, db *sql.DB, transactionID, expenseID in
 			return &ValidationError{Field: "expense", Message: "That expense does not exist."}
 		}
 		if err := noDuplicateMatch(ctx, ex, transactionID, 0, expenseID); err != nil {
+			return err
+		}
+		if err := requireUnallocatedExpense(ctx, ex, expenseID, amount); err != nil {
 			return err
 		}
 		_, err := ex.ExecContext(ctx,
@@ -824,6 +830,14 @@ func requireDebitLine(ctx context.Context, ex execer, id int64) error {
 // requireUnusedAmount checks that amountCents more of the line is still unallocated.
 // excludeMatchID lets an edit ignore the row it is replacing (there is no edit today,
 // but the signature is ready for one rather than inviting a second copy).
+// requireUnusedAmount refuses an allocation that would exceed what is left on the
+// statement line.
+//
+// It is the *line* half of the double-count guard. The other half — that one payment
+// cannot be claimed by two different credits — is requireUnallocatedPayment, and it
+// had to be added because this function alone let a $500 deposit be matched to the
+// same $500 payment from two different credits, i.e. $1000 of "matched income"
+// against one real receipt (docs/reviews/M9-statements.md F5).
 func requireUnusedAmount(ctx context.Context, ex execer, transactionID int64, amount money.Cents, excludeMatchID int64) error {
 	t, err := getTransactionInTx(ctx, ex, transactionID)
 	if err != nil {
@@ -842,6 +856,64 @@ func requireUnusedAmount(ctx context.Context, ex execer, transactionID int64, am
 	}
 	if money.Cents(allocated).Add(amount).Compare(available) > 0 {
 		return &ValidationError{Field: "amount", Message: fmt.Sprintf("That is more than the %s still unallocated on this line.", available.Sub(money.Cents(allocated)).Format())}
+	}
+	return nil
+}
+
+// requireUnallocatedPayment refuses an allocation that would claim more of a payment
+// than the payment actually received.
+//
+// The partial unique index `bank_matches_payment` only stops the *same* payment being
+// attached to the *same* line twice. It does not stop one payment being attached to two
+// different lines, which is the real defect: two credits of $500 each matched to one
+// $500 payment count $1,000 of income against a single deposit, and the M8 guard on
+// deleting a matched payment then holds that payment hostage (docs/reviews/M9-statements.md
+// F5). The cap is the payment's own amount, on the same reasoning as the line cap.
+func requireUnallocatedPayment(ctx context.Context, ex execer, paymentID int64, amount money.Cents) error {
+	var paymentCents int64
+	err := ex.QueryRowContext(ctx,
+		`SELECT amount_cents FROM payments WHERE id = ? AND deleted_at IS NULL`, paymentID).Scan(&paymentCents)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &ValidationError{Field: "payment", Message: "That payment does not exist, or has been deleted."}
+	}
+	if err != nil {
+		return fmt.Errorf("store: read the payment's amount: %w", err)
+	}
+	var allocated int64
+	if err := ex.QueryRowContext(ctx,
+		`SELECT coalesce(sum(amount_cents), 0) FROM bank_matches WHERE payment_id = ?`, paymentID).Scan(&allocated); err != nil {
+		return fmt.Errorf("store: read the payment's allocations: %w", err)
+	}
+	payment := money.Cents(paymentCents)
+	if money.Cents(allocated).Add(amount).Compare(payment) > 0 {
+		return &ValidationError{Field: "amount", Message: fmt.Sprintf(
+			"That is more than the %s still unmatched on that payment.",
+			payment.Sub(money.Cents(allocated)).Format())}
+	}
+	return nil
+}
+
+// requireUnallocatedExpense is the expense-side equivalent: one expense cannot be
+// claimed by two debits.
+func requireUnallocatedExpense(ctx context.Context, ex execer, expenseID int64, amount money.Cents) error {
+	var expenseCents int64
+	err := ex.QueryRowContext(ctx, `SELECT amount_cents FROM expenses WHERE id = ?`, expenseID).Scan(&expenseCents)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &ValidationError{Field: "expense", Message: "That expense does not exist."}
+	}
+	if err != nil {
+		return fmt.Errorf("store: read the expense's amount: %w", err)
+	}
+	var allocated int64
+	if err := ex.QueryRowContext(ctx,
+		`SELECT coalesce(sum(amount_cents), 0) FROM bank_matches WHERE expense_id = ?`, expenseID).Scan(&allocated); err != nil {
+		return fmt.Errorf("store: read the expense's allocations: %w", err)
+	}
+	expense := money.Cents(expenseCents)
+	if money.Cents(allocated).Add(amount).Compare(expense) > 0 {
+		return &ValidationError{Field: "amount", Message: fmt.Sprintf(
+			"That is more than the %s still unmatched on that expense.",
+			expense.Sub(money.Cents(allocated)).Format())}
 	}
 	return nil
 }
