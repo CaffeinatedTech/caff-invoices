@@ -220,6 +220,11 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /invoices/{id}/issue", s.handleInvoiceIssue)
 	mux.HandleFunc("POST /invoices/{id}/void", s.handleInvoiceVoid)
 	mux.HandleFunc("POST /invoices/{id}/delete", s.handleInvoiceDeleteDraft)
+	// The stored PDF (M6, F9.1): a GET because it changes nothing, and a download
+	// rather than a render so it serves the bytes that were emailed.
+	mux.HandleFunc("GET /invoices/{id}/document.pdf", s.handleInvoiceDocumentDownload)
+	// Re-render appends a new generator version (F9.1), so it writes and is a POST.
+	mux.HandleFunc("POST /invoices/{id}/document", s.handleInvoiceRerender)
 	mux.HandleFunc("POST /invoices/totals", s.handleInvoiceTotals)
 
 	mux.HandleFunc("GET /settings", s.handleSettings)

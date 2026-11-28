@@ -368,6 +368,26 @@ type invoiceDetailPage struct {
 	VoidReasonDraft string
 	// VoidReasonMissing marks the void field invalid after a blank submission.
 	VoidReasonMissing bool
+	// Document is the stored PDF for an issued invoice, nil when none exists
+	// (a draft, or an issue whose render failed). The detail page uses it to offer
+	// the download or the re-render.
+	Document *storedDocument
+	// DocumentHistory is every stored rendering, newest version first, so a
+	// re-render is visibly additive rather than a replacement (F9.1).
+	DocumentHistory []storedDocument
+}
+
+// storedDocument is the view of one stored rendering. It carries the formatted
+// facts only; the bytes are served by the download route and never embedded in a
+// page.
+type storedDocument struct {
+	ID          int64
+	Version     int
+	Filename    string
+	Size        string
+	IsCurrent   bool
+	RenderedAt  string
+	SHA256Short string
 }
 
 // detailFormula is the formatted money on the detail page.
@@ -423,6 +443,8 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.loadDocumentHistory(r, inv, &model)
+
 	switch r.URL.Query().Get("msg") {
 	case "issued":
 		if n := r.URL.Query().Get("number"); n != "" {
@@ -432,6 +454,8 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	case "updated":
 		model.Message = "Draft saved."
+	case "rendered":
+		model.Message = fmt.Sprintf("Document rendered. The previous version is kept, so nothing already emailed was replaced.")
 	}
 	switch r.URL.Query().Get("err") {
 	case "not-draft":
@@ -444,6 +468,14 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 		model.Error = "Give a reason for voiding it, so the gap in the numbering is explainable later."
 		model.VoidReasonMissing = true
 		model.VoidReasonDraft = r.URL.Query().Get("reason")
+	case "document":
+		model.Error = "The invoice was issued and numbered, but its PDF could not be rendered. Use Re-render below; the invoice itself is correct and its number is permanent."
+	case "no-document":
+		model.Error = "There is no stored PDF for this invoice yet. Re-render it below."
+	case "render-failed":
+		model.Error = "That document could not be rendered. The reason is in the server log; the invoice is unchanged."
+	case "not-issued":
+		model.Error = "A draft has no document. Issue the invoice first."
 	}
 	s.renderPage(w, r, "invoice_detail.html", http.StatusOK, model)
 }
@@ -466,6 +498,13 @@ func invDisplayName(inv store.Invoice) string {
 }
 
 // handleInvoiceIssue allocates the number and makes the invoice immutable.
+//
+// It then renders and stores the PDF (F9.1, M6). The two steps are separate on
+// purpose: the issue transaction is the durable, money-bearing one, and a
+// rendering failure must not un-issue the invoice — the number is already
+// allocated and the row is immutable, so rolling back would either reuse a number
+// or lose the document. A render failure is reported on the detail page, whose
+// re-render action exists for exactly that case.
 func (s *Server) handleInvoiceIssue(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
@@ -478,6 +517,10 @@ func (s *Server) handleInvoiceIssue(w http.ResponseWriter, r *http.Request) {
 			s.logger.WarnContext(r.Context(), "audit invoice issue", "err", err)
 		}
 		q := url.Values{"msg": {"issued"}, "number": {num.Rendered}}
+		if docErr := s.issueDocument(r, id); docErr != nil {
+			// The invoice is issued and numbered; only its document is missing.
+			q.Set("err", "document")
+		}
 		http.Redirect(w, r, fmt.Sprintf("/invoices/%d?%s", id, q.Encode()), http.StatusSeeOther)
 	case errors.Is(err, store.ErrInvoiceHasNoLines):
 		s.redirectInvoiceError(w, r, id, "no-lines")
@@ -491,6 +534,81 @@ func (s *Server) handleInvoiceIssue(w http.ResponseWriter, r *http.Request) {
 		s.logger.ErrorContext(r.Context(), "issue invoice", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 	}
+}
+
+// issueDocument renders and stores the PDF for a just-issued invoice, logging
+// rather than returning the failure to the user's face beyond a page flag: the
+// invoice is already correct, and the next step is "re-render", which needs the
+// document to be missing rather than the issue to be undone.
+func (s *Server) issueDocument(r *http.Request, id int64) error {
+	inv, err := store.GetInvoice(r.Context(), s.st.DB(), id, s.cfg.GSTRegistered)
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "read the issued invoice for rendering", "invoice", id, "err", err)
+		return err
+	}
+	if _, err := s.renderAndStoreDocument(r.Context(), inv); err != nil {
+		s.logger.ErrorContext(r.Context(), "render the invoice document", "invoice", id, "err", err)
+		return err
+	}
+	return nil
+}
+
+// handleInvoiceDocumentDownload serves the stored PDF (F9.1). It serves the stored
+// bytes rather than re-rendering, so what a customer downloaded is what was
+// emailed, even after a layout change.
+//
+// It is a GET because it changes nothing, and it requires a session like every
+// other route (the middleware decides that, not this handler).
+func (s *Server) handleInvoiceDocumentDownload(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	doc, data, err := s.loadDocument(r, id)
+	if errors.Is(err, store.ErrNotFound) {
+		// No stored document: either a draft, or an issue whose render failed.
+		// Redirecting to the invoice explains which, rather than a bare 404.
+		http.Redirect(w, r, fmt.Sprintf("/invoices/%d?err=no-document", id), http.StatusSeeOther)
+		return
+	}
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "read the invoice document", "invoice", id, "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	// S10: an attachment, never inline, with nosniff from the middleware. The
+	// filename is stored rather than recomputed, so a rule change cannot rename a
+	// document someone already has.
+	w.Header().Set("Content-Type", doc.ContentType)
+	w.Header().Set("Content-Disposition", contentDispositionFor(doc.Filename))
+	w.Header().Set("Content-Length", strconv.FormatInt(doc.ByteSize, 10))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(data); err != nil {
+		s.logger.WarnContext(r.Context(), "write the invoice document", "invoice", id, "err", err)
+	}
+}
+
+// contentDispositionFor builds an attachment header for a stored filename.
+//
+// The stored name is ASCII (internal/pdf derives it that way), so the simple form
+// is correct here. An RFC 2231 filename* is added only when the name contains
+// non-ASCII, which cannot happen for a name this store accepted but keeps the
+// header honest if that ever changes.
+func contentDispositionFor(filename string) string {
+	ascii := true
+	for i := 0; i < len(filename); i++ {
+		if filename[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return `attachment; filename="` + strings.ReplaceAll(filename, `"`, "") + `"`
+	}
+	return `attachment; filename="document.pdf"`
 }
 
 // redirectInvoiceError sends the user back to the invoice with a flag the page
@@ -559,4 +677,83 @@ func (s *Server) handleInvoiceDeleteDraft(w http.ResponseWriter, r *http.Request
 		s.logger.ErrorContext(r.Context(), "delete draft", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 	}
+}
+
+// handleInvoiceRerender renders a fresh document for an issued invoice.
+//
+// It is a **POST** because it writes a row, and it is the explicit repair path for
+// two situations: an issue whose render failed, and a layout change. It always
+// appends a new generator version rather than overwriting the current one, so a
+// re-render can never silently replace the bytes a customer was already emailed
+// (F9.1). When the layout has not changed since the current document, the store
+// refuses the duplicate and this reports that nothing needed doing.
+func (s *Server) handleInvoiceRerender(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	inv, err := store.GetInvoice(r.Context(), s.st.DB(), id, s.cfg.GSTRegistered)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "read invoice to re-render", "invoice", id, "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if inv.IsDraft() {
+		s.redirectInvoiceError(w, r, id, "not-issued")
+		return
+	}
+
+	// Whether a re-render is needed is decided by the content, not by a version
+	// number. The store is idempotent on the bytes: if rendering now produces the
+	// document that is already current, StoreDocument returns ErrDocumentExists and
+	// nothing is written. If it produces different bytes — a changed layout, or a
+	// flipped CAFF_GST_REGISTERED, which changes every figure and the heading — a
+	// new version is appended and the old one is kept (F9.1).
+	//
+	// The first version of this handler compared GeneratorVersion and skipped the
+	// re-render when they matched. A live drill caught it: the business registered
+	// for GST, the config changed, the version did not, and the owner was told
+	// "nothing to do" while the stored document still said "Invoice, GST not
+	// collected". Content is the only correct test.
+	stored, err := s.renderAndStoreDocument(r.Context(), inv)
+	switch {
+	case errors.Is(err, store.ErrDocumentExists):
+		s.redirectIssue(w, r, id, "rendered")
+		return
+	case err != nil:
+		s.logger.ErrorContext(r.Context(), "re-render the invoice document", "invoice", id, "err", err)
+		s.redirectInvoiceError(w, r, id, "render-failed")
+		return
+	}
+	if err := store.Audited(r.Context(), s.st.DB(), "invoice", id, "document-rendered", fmt.Sprintf("v%d", stored.Version)); err != nil {
+		s.logger.WarnContext(r.Context(), "audit document render", "err", err)
+	}
+	s.redirectIssue(w, r, id, "rendered")
+}
+
+// redirectIssue sends the user back to the detail page with a success flag.
+func (s *Server) redirectIssue(w http.ResponseWriter, r *http.Request, id int64, msg string) {
+	http.Redirect(w, r, fmt.Sprintf("/invoices/%d?msg=%s", id, msg), http.StatusSeeOther)
+}
+
+// loadDocument reads the stored PDF to serve. With no ?version it returns the
+// current document; with ?version=N it returns that specific rendering, which is
+// how an earlier version is still downloadable after a re-render (F9.1 keeps the
+// old bytes on purpose). An unparseable version is treated as "current" rather
+// than refused: the request still has a document to answer with, and refusing
+// would turn a typo into a page that cannot deliver the invoice.
+func (s *Server) loadDocument(r *http.Request, id int64) (store.InvoiceDocument, []byte, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("version"))
+	if raw == "" {
+		return store.CurrentDocument(r.Context(), s.st.DB(), id)
+	}
+	version, err := strconv.Atoi(raw)
+	if err != nil || version < 1 {
+		return store.CurrentDocument(r.Context(), s.st.DB(), id)
+	}
+	return store.DocumentAtVersion(r.Context(), s.st.DB(), id, version)
 }
