@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -84,6 +85,7 @@ func TestMigrateFromEmptyReachesLatest(t *testing.T) {
 		"email_bounces",
 		"email_log",
 		"expenses",
+		"invoice_documents",
 		"invoice_lines",
 		"invoice_sequences",
 		"invoices",
@@ -360,10 +362,13 @@ func TestChangedInvoiceStartHasNoEffect(t *testing.T) {
 	}
 
 	// Path 2: a later migration is applied with a new value in the environment.
-	// The seed belongs to the first migration, not to every migration.
-	ms := append(mustLoad(t), migration{version: 2, name: "0002_probe.sql", sql: "CREATE TABLE probe (id INTEGER PRIMARY KEY) STRICT"})
+	// The seed belongs to the first migration, not to every migration. The probe
+	// is numbered after the newest embedded migration so this test does not have
+	// to be renumbered every time a real migration is added.
+	probe := latestVersion(t) + 1
+	ms := append(mustLoad(t), migration{version: probe, name: fmt.Sprintf("%04d_probe.sql", probe), sql: "CREATE TABLE probe (id INTEGER PRIMARY KEY) STRICT"})
 	if _, err := apply(context.Background(), st.DB(), ms, Options{InvoiceStart: 5}); err != nil {
-		t.Fatalf("apply(v2) error = %v", err)
+		t.Fatalf("apply(probe v%d) error = %v", probe, err)
 	}
 	if got := counter(t, st.DB()); got != 1000 {
 		t.Errorf("next_seq = %d after applying a later migration, want 1000", got)
@@ -483,9 +488,10 @@ func TestMigrationCannotLeaveForeignKeysOff(t *testing.T) {
 	st := createStore(t, t.TempDir(), testKey(t))
 	defer st.Close()
 
+	probe := latestVersion(t) + 1
 	ms := append(mustLoad(t), migration{
-		version: 2,
-		name:    "0002_toggle_fk.sql",
+		version: probe,
+		name:    fmt.Sprintf("%04d_toggle_fk.sql", probe),
 		sql:     "PRAGMA foreign_keys = OFF;\nCREATE TABLE t (id INTEGER PRIMARY KEY) STRICT;",
 	})
 	if _, err := apply(context.Background(), st.DB(), ms, Options{InvoiceStart: 1}); err != nil {
@@ -703,37 +709,54 @@ func stripSQLComments(src string) string {
 
 // TestEveryColumnIsIntegerOrText is the money rule checked against the schema
 // SQLite actually built, not against the source text: every declared column type
-// is INTEGER or TEXT, so there is nowhere for a REAL to live even in a table
-// added later without STRICT.
+// is INTEGER, TEXT or BLOB, so there is nowhere for a REAL to live even in a
+// table added later without STRICT.
+//
+// BLOB is allowed only for bytes that are not money and not a timestamp. Today
+// that is exactly one column: invoice_documents.pdf, which holds the rendered
+// document (M6). It is called out by name rather than allowed by type, so a
+// future BLOB in a money-bearing table is still a failure here.
 func TestEveryColumnIsIntegerOrText(t *testing.T) {
 	st := migratedStore(t, t.TempDir(), testKey(t), Options{InvoiceStart: 1})
 	defer st.Close()
 
-	rows, err := st.DB().Query(`SELECT i.type, count(*) FROM sqlite_master m
+	// allowedBlobs is the closed list of (table, column) pairs permitted to be a
+	// BLOB, with the reason. Adding to it is a deliberate review decision.
+	allowedBlobs := map[string]bool{
+		// The rendered invoice PDF (F9.1). Bytes, never money.
+		"invoice_documents.pdf": true,
+	}
+
+	rows, err := st.DB().Query(`SELECT m.name, i.name, i.type FROM sqlite_master m
 		JOIN pragma_table_info(m.name) i
-		WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'
-		GROUP BY i.type ORDER BY i.type`)
+		WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'`)
 	if err != nil {
 		t.Fatalf("read declared column types error = %v", err)
 	}
 	defer rows.Close()
 
-	got := map[string]int64{}
+	seen := map[string]int64{}
 	for rows.Next() {
-		var typ string
-		var n int64
-		if err := rows.Scan(&typ, &n); err != nil {
+		var table, column, typ string
+		if err := rows.Scan(&table, &column, &typ); err != nil {
 			t.Fatalf("scan declared column type error = %v", err)
 		}
-		got[typ] = n
-	}
-	for typ := range got {
-		if typ != "INTEGER" && typ != "TEXT" {
-			t.Errorf("declared column type %q is in the schema; money is INTEGER cents and timestamps are TEXT (ADR-006)", typ)
+		seen[typ]++
+		switch typ {
+		case "INTEGER", "TEXT":
+		case "BLOB":
+			if !allowedBlobs[table+"."+column] {
+				t.Errorf("%s.%s is a BLOB; only the rendered document may be bytes (money is INTEGER cents, ADR-006)", table, column)
+			}
+		default:
+			t.Errorf("%s.%s is declared %q; money is INTEGER cents and timestamps are TEXT (ADR-006)", table, column, typ)
 		}
 	}
-	if got["INTEGER"] == 0 || got["TEXT"] == 0 {
-		t.Errorf("declared types = %v, want both INTEGER and TEXT columns", got)
+	if rows.Err() != nil {
+		t.Fatalf("iterate declared column types error = %v", rows.Err())
+	}
+	if seen["INTEGER"] == 0 || seen["TEXT"] == 0 {
+		t.Errorf("declared types = %v, want both INTEGER and TEXT columns", seen)
 	}
 }
 
