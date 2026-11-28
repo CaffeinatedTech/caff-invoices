@@ -33,8 +33,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+
 	"strings"
 	"time"
 
@@ -541,72 +540,16 @@ func scanStatement(row rowScanner) (Statement, error) {
 	return s, nil
 }
 
-// StatementFile is a statement whose source file is still on disk (a quarantined or
-// failed import), so a sweep can find it and an owner can discard it.
-type StatementFile struct {
-	StatementID int64
-	Path        string
-	ImportedAt  time.Time
-}
-
-// SweepStatementFiles removes quarantined statement files older than the grace
-// period (F7.9, ADR-011).
+// NOTE on sweeping quarantined statements: there is deliberately no sweep here.
 //
-// The grace period exists so a failed import can be inspected and retried; it is not
-// a retention policy for statements, and nothing here keeps a file indefinitely. The
-// sweep is best-effort per file: a file that cannot be removed is reported and the
-// sweep continues, because one unwritable file must not stop the rest from being
-// cleaned up.
-func SweepStatementFiles(ctx context.Context, db *sql.DB, dir string, olderThan time.Duration, now time.Time) (removed []string, err error) {
-	rows, err := db.QueryContext(ctx,
-		`SELECT id, coalesce(source_file_name, ''), imported_at
-		   FROM bank_statements
-		  WHERE file_deleted_at IS NULL`)
-	if err != nil {
-		return nil, fmt.Errorf("store: list statements with files: %w", err)
-	}
-	defer rows.Close()
-
-	type pending struct {
-		id         int64
-		name       string
-		importedAt time.Time
-	}
-	var files []pending
-	for rows.Next() {
-		var (
-			id         int64
-			name       string
-			importedAt string
-		)
-		if err := rows.Scan(&id, &name, &importedAt); err != nil {
-			return nil, fmt.Errorf("store: scan statement file: %w", err)
-		}
-		if name == "" {
-			continue // no file name recorded; nothing to sweep
-		}
-		files = append(files, pending{id: id, name: name, importedAt: parseTime(importedAt)})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	for _, f := range files {
-		if now.Sub(f.importedAt) < olderThan {
-			continue // still inside the grace period
-		}
-		path := filepath.Join(dir, filepath.Base(f.name))
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			// A file that cannot be removed is reported, not fatal.
-			continue
-		}
-		if err := MarkStatementFileDeleted(ctx, db, f.id); err != nil {
-			return removed, err
-		}
-		removed = append(removed, path)
-	}
-	return removed, nil
-}
+// Quarantined files are named by an opaque generated key (`<32 hex>.bin`) in
+// `<data>/statements/`, and they are *not* the uploaded filename that
+// `bank_statements.source_file_name` records — precisely so an attacker-controlled
+// name never touches a path. A sweep keyed on `source_file_name` therefore cannot
+// find them: measured, it removes nothing and leaves the personal financial document
+// on the volume forever. The real sweep lives with the files it owns, in
+// internal/web (web.SweepQuarantine), and cmd/caff-invoices/serve.go calls it at
+// startup. See docs/reviews/M9-statements.md F3.
 
 // ------------------------------------------------------------- bank transactions
 

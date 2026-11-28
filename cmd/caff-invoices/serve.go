@@ -63,12 +63,17 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	}
 	defer st.Close()
 
-	// Sweep the quarantined statement files a refused import left behind (F7.9,
-	// ADR-011). It runs before serving so a crash loop cannot accumulate personal
-	// financial documents on the volume; a sweep failure is logged and does not stop
-	// the process, because the app is still usable without it.
-	if removed, serr := store.SweepStatementFiles(context.Background(), st.DB(),
-		filepath.Join(cfg.DataDir, "statements"), quarantineGrace, time.Now()); serr != nil {
+	// Sweep the kept statement files a refused import left behind (F7.9, ADR-011).
+	// It runs before serving so a crash loop cannot accumulate personal financial
+	// documents on the volume; a sweep failure is logged and does not stop the
+	// process, because the app is still usable without it.
+	//
+	// The sweep lives in internal/web because it owns the files: a quarantined
+	// statement is named by a generated opaque key, not by the uploaded filename the
+	// statement row records (docs/reviews/M9-statements.md F3).
+	if dir, derr := statementsDir(cfg.DataDir); derr != nil {
+		logger.Warn("locate the statement quarantine directory", "err", derr)
+	} else if removed, serr := web.SweepQuarantine(dir, quarantineGrace, time.Now()); serr != nil {
 		logger.Warn("sweep quarantined statement files", "err", serr)
 	} else if len(removed) > 0 {
 		logger.Info("removed stale quarantined statement files", "count", len(removed))
@@ -231,4 +236,15 @@ func sweepAtStartup(ctx context.Context, st *store.Store, logger *slog.Logger) {
 	} else if n > 0 {
 		logger.Info("swept old login attempts", "rows", n)
 	}
+}
+
+// statementsDir is where refused-import files are kept: inside the data directory, so
+// backups and the volume layout stay one tree. It mirrors web's directory rule, which
+// is why the two must agree — a sweep pointed at the wrong directory silently leaves
+// personal financial documents on the volume.
+func statementsDir(dataDir string) (string, error) {
+	if dataDir == "" {
+		return "", errors.New("no data directory configured")
+	}
+	return filepath.Join(dataDir, "statements"), nil
 }

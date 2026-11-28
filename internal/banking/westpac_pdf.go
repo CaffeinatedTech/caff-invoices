@@ -70,7 +70,24 @@ const westpacDateLayout = "02/01/06"
 var summaryLabels = []string{"opening balance", "total credits", "total debits", "closing balance"}
 
 // Parse reads the PDF into a Statement.
-func (westpacPDF) Parse(raw []byte) (*Statement, error) {
+//
+// A parse error is a refusal, and untrusted bytes reach a third-party library, so
+// every path that touches the document is behind a recover: dslipak pdf panics on
+// an unsupported filter (`panic("unknown filter " + name)` in read.go), which
+// would otherwise surface as a 500 from the request's panic middleware instead of
+// the 422 "cannot be proven complete" the screen promises, and would take the
+// goroutine with it (docs/reviews/M9-statements.md F2). Recovering here keeps the
+// refusal vocabulary — an *IntegrityError with a problem code — the only way a bad
+// document can come out.
+func (westpacPDF) Parse(raw []byte) (st *Statement, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			st, err = nil, &IntegrityError{Institution: "westpac", Problems: []Problem{{
+				Code:   ProblemUnreadable,
+				Detail: "This PDF could not be read: part of it uses a format this parser does not support.",
+			}}}
+		}
+	}()
 	doc, err := openPDF(raw)
 	if err != nil {
 		return nil, fmt.Errorf("banking: read the Westpac PDF: %w", err)
@@ -254,7 +271,7 @@ func (westpacPDF) Parse(raw []byte) (*Statement, error) {
 	}
 	sortRows(rows)
 
-	st := &Statement{
+	st = &Statement{
 		BalancesSource: BalancesPrinted,
 		Rows:           rows,
 		Notes:          notes,
@@ -468,13 +485,51 @@ func openPDF(raw []byte) (*pdfDocument, error) {
 // pdfDocument wraps the library's reader.
 type pdfDocument struct{ r *pdf.Reader }
 
+// maxPDFPages bounds the page walk.
+//
+// `Pages /Count` is a number the *uploader* writes, and the library returns it
+// verbatim (dslipak pdf v0.0.2, page.go:58) with no cross-check against `/Kids`.
+// `pages()` therefore allocates and walks whatever that integer says: a measured
+// 618-byte upload declaring `Count 1000` cost 4.1 s, and `Count 1000000` did not
+// finish in 300 s — one authenticated POST pinning a goroutine for as long as the
+// uploader likes. The 8 MiB upload cap bounds bytes, not work, so it cannot catch
+// this (docs/reviews/M9-statements.md F1).
+//
+// 200 is far above any real statement (the Westpac eStatement is 3 pages) and far
+// below a size that costs noticeable work.
+const maxPDFPages = 200
+
+// maxPDFPageTreeDepth bounds the page-tree walk's recursion. A real document nests
+// two levels (/Pages → /Page); ten is generous and makes an adversarial (or circular)
+// tree terminate rather than recurse.
+const maxPDFPageTreeDepth = 10
+
 // pages returns every page's geometry-clustered rows.
+//
+// The walk is driven by the number of real page leaves in the object tree, never by
+// `Pages /Count`. That distinction is the whole fix for
+// docs/reviews/M9-statements.md F1: `/Count` is an uploader-written integer the
+// library returns verbatim, so a 618-byte upload can ask for a million pages (4.1 s
+// at 1 000, unfinished at 300 s at 1 000 000). Worse, `pdf.Reader.Page` does not
+// even report the overflow honestly — measured, asking a one-page document for page
+// 5 returns a *copy of page 1* rather than a null, so an IsNull guard would have
+// silently parsed the same page five times and reported five pages of transactions.
+// Counting leaves is what makes both the work and the answer bounded by the document
+// rather than by the claim.
 func (d *pdfDocument) pages() ([]pdfPage, error) {
-	out := make([]pdfPage, 0, d.r.NumPage())
-	for n := 1; n <= d.r.NumPage(); n++ {
+	leaves, err := d.pageLeaves()
+	if err != nil {
+		return nil, err
+	}
+	if len(leaves) > maxPDFPages {
+		return nil, fmt.Errorf("banking: the PDF has %d pages, which is more than a statement can have (%d)", len(leaves), maxPDFPages)
+	}
+
+	out := make([]pdfPage, 0, len(leaves))
+	for _, n := range leaves {
 		page := d.r.Page(n)
 		if page.V.IsNull() {
-			continue
+			return nil, fmt.Errorf("banking: page %d of the PDF could not be read", n)
 		}
 		rows, err := glyphRows(page)
 		if err != nil {
@@ -486,4 +541,51 @@ func (d *pdfDocument) pages() ([]pdfPage, error) {
 		return nil, fmt.Errorf("banking: the PDF has no readable pages")
 	}
 	return out, nil
+}
+
+// pageLeaves walks the /Pages tree and returns the 1-based index of each real page.
+//
+// It refuses a tree that is deeper or wider than a statement could be, which stops a
+// nested /Pages loop from being an unbounded walk: every node is visited once and the
+// count is capped, so both the recursion and the result are bounded by maxPDFPages.
+func (d *pdfDocument) pageLeaves() ([]int, error) {
+	var (
+		leaves []int
+		walk   func(v pdf.Value, depth int) error
+	)
+	walk = func(v pdf.Value, depth int) error {
+		if depth > maxPDFPageTreeDepth {
+			return fmt.Errorf("banking: the PDF's page tree is nested more than %d levels deep", maxPDFPageTreeDepth)
+		}
+		switch v.Key("Type").Name() {
+		case "Page":
+			leaves = append(leaves, len(leaves)+1)
+			if len(leaves) > maxPDFPages {
+				return fmt.Errorf("banking: the PDF has more than %d pages", maxPDFPages)
+			}
+			return nil
+		case "Pages", "":
+			kids := v.Key("Kids")
+			for i := 0; i < kids.Len(); i++ {
+				if err := walk(kids.Index(i), depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
+		default:
+			return fmt.Errorf("banking: the PDF's page tree contains a %q node, which is not a page", v.Key("Type").Name())
+		}
+	}
+
+	root := d.r.Trailer().Key("Root")
+	if root.Key("Pages").Kind() != pdf.Dict && root.Key("Pages").Kind() != pdf.Stream {
+		return nil, fmt.Errorf("banking: the PDF has no page tree")
+	}
+	if err := walk(root.Key("Pages"), 0); err != nil {
+		return nil, err
+	}
+	if len(leaves) == 0 {
+		return nil, fmt.Errorf("banking: the PDF has no readable pages")
+	}
+	return leaves, nil
 }

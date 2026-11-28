@@ -40,14 +40,12 @@ import (
 )
 
 // Statement upload limits. A statement is a few hundred kilobytes; 8 MiB is generous
-// for a multi-page PDF and small enough that a zip bomb or a huge page count cannot be
-// uploaded at all.
+// for a multi-page PDF and small enough that a decompression bomb cannot be uploaded at
+// all. That bound covers bytes only: the page walk is bounded separately in
+// internal/banking (maxPDFPages), because `Pages /Count` is an uploader-chosen integer
+// and a 618-byte file can demand a million pages — see docs/reviews/M9-statements.md F1.
 const (
 	maxStatementBytes = 8 << 20
-	// ponytail: page count is bounded indirectly — the 8 MiB upload cap bounds the work a
-	// PDF can demand, and a statement large enough to be a decompression bomb is refused
-	// by size. If the library's page walk ever proves costly on a pathological file, add an
-	// explicit NumPage() check in banking.Parse before pages().
 )
 
 // statementsPage is the upload/import screen.

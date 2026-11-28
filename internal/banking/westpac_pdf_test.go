@@ -7,10 +7,12 @@ package banking
 // rather than hidden in a binary nobody can read or extend.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/money"
 )
@@ -352,4 +354,214 @@ func TestAmountsAreIntegerCents(t *testing.T) {
 			t.Error("an amount is not an integer number of cents")
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Untrusted-structure guards (docs/reviews/M9-statements.md F1, F2).
+//
+// The two properties here are about the *shape* of the document rather than its
+// numbers, because the numbers are only reached after the page walk. Both were
+// found by review, not by the builder: `Pages /Count` is written by the uploader
+// and the library returns it verbatim, and the library panics on a filter it does
+// not implement.
+// ---------------------------------------------------------------------------
+
+// rawPDF builds a structurally valid PDF with a chosen `Pages /Count`, one real page
+// object, and a valid xref table. It is the smallest thing that reaches the page
+// walk: ~620 bytes, whatever the count claims.
+func rawPDF(pageCount int) []byte {
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		fmt.Sprintf("<< /Type /Pages /Kids [4 0 R] /Count %d >>", pageCount),
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>",
+	}
+	content := "BT /F1 10 Tf 40 800 Td (01/08/26 STATEMENT OPENING BALANCE 0.00) Tj ET\n"
+	objs = append(objs, fmt.Sprintf("<< /Length %d >>\nstream\n%s endstream", len(content), content))
+
+	offsets := make([]int, len(objs)+1)
+	for i, o := range objs {
+		offsets[i+1] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n", len(objs)+1)
+	b.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objs); i++ {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	return b.Bytes()
+}
+
+// TestAnAbsurdPageCountIsNeverWalked is F1's pinned repro. The claim in `Pages
+// /Count` is uploader-controlled and the library returns it verbatim, so the walk
+// must be driven by the document's real page leaves, not by the claim: the run is
+// bounded in time and the page tree the parser sees holds exactly one page, whatever
+// the header says.
+//
+// It asserts on elapsed time as well as on the result because the failure mode is a
+// hang, not a wrong answer: a refusal that takes a minute is still a denial of
+// service.
+func TestAnAbsurdPageCountIsNeverWalked(t *testing.T) {
+	for _, declared := range []int{1, 1_000, 1_000_000} {
+		raw := rawPDF(declared)
+		if len(raw) > 2000 {
+			t.Fatalf("the fixture grew to %d bytes; it is meant to be a tiny upload", len(raw))
+		}
+
+		start := time.Now()
+		doc, err := openPDF(raw)
+		if err != nil {
+			t.Fatalf("Count=%d: openPDF() error = %v", declared, err)
+		}
+		leaves, err := doc.pageLeaves()
+		elapsed := time.Since(start)
+
+		if err != nil {
+			t.Fatalf("Count=%d: pageLeaves() error = %v", declared, err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Errorf("Count=%d: the page tree walk took %v; it is following the declared count", declared, elapsed)
+		}
+		if len(leaves) != 1 {
+			t.Errorf("Count=%d: walked %d page leaves, want the document's single real page", declared, len(leaves))
+		}
+
+		// And the full parse still refuses it, because one empty page is not a
+		// statement — but it refuses in bounded time rather than looping.
+		if _, err := Parse(raw); err == nil {
+			t.Errorf("Count=%d: Parse() accepted a document with no transactions", declared)
+		}
+	}
+}
+
+// TestAPageCountClaimCannotInventPages is the second half: a count of 5 with one real
+// page must not yield five pages of transactions. This is the shape the library's own
+// `Page(n)` returns — measured, asking a one-page document for page 5 hands back a copy
+// of page 1 — so walking the claim would silently multiply a statement's rows.
+func TestAPageCountClaimCannotInventPages(t *testing.T) {
+	doc, err := openPDF(rawPDF(5))
+	if err != nil {
+		t.Fatalf("openPDF() error = %v", err)
+	}
+	if got := doc.r.NumPage(); got != 5 {
+		t.Fatalf("NumPage() = %d; the fixture is meant to claim 5", got)
+	}
+	pages, err := doc.pages()
+	if err != nil {
+		t.Fatalf("pages() error = %v", err)
+	}
+	if len(pages) != 1 {
+		t.Errorf("pages() returned %d pages, want 1: the /Count claim invented pages", len(pages))
+	}
+}
+
+// TestAPageTreeTooLargeIsRefused keeps a document with genuinely many pages from
+// being parsed: a statement does not have 201 pages, and the work is bounded by the
+// real leaves.
+func TestAPageTreeTooLargeIsRefused(t *testing.T) {
+	if _, err := Parse(rawPDFManyPages(maxPDFPages + 1)); err == nil {
+		t.Fatal("Parse() accepted a document with more pages than a statement can have")
+	}
+}
+
+// rawPDFManyPages builds a document with n real page leaves.
+func rawPDFManyPages(n int) []byte {
+	var kids string
+	// Objects: 1 catalog, 2 pages, 3 font, then page/content pairs from 4.
+	for i := 0; i < n; i++ {
+		kids += fmt.Sprintf("%d 0 R ", 4+i*2)
+	}
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", kids, n),
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+	}
+	content := "BT /F1 10 Tf 40 800 Td (Page) Tj ET\n"
+	for i := 0; i < n; i++ {
+		objs = append(objs,
+			fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>", 5+i*2),
+			fmt.Sprintf("<< /Length %d >>\nstream\n%s endstream", len(content), content))
+	}
+	offsets := make([]int, len(objs)+1)
+	for i, o := range objs {
+		offsets[i+1] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n", len(objs)+1)
+	b.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objs); i++ {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	return b.Bytes()
+}
+
+// TestAPageLimitBoundaryIsStillAParseableStatement keeps the guard from becoming a
+// rejection of legitimate documents: the real Westpac eStatement is three pages, and a
+// year's worth at one page per month would be twelve.
+func TestAPageLimitBoundaryIsStillAParseableStatement(t *testing.T) {
+	if maxPDFPages < 12 {
+		t.Fatalf("maxPDFPages = %d, which is smaller than a legitimate monthly statement set", maxPDFPages)
+	}
+	if _, err := Parse(singlePageFixture().build()); err != nil {
+		t.Fatalf("Parse() of a normal statement = %v", err)
+	}
+}
+
+// TestAnUnsupportedFilterIsARefusalNotAPanic is F2's pinned repro: the PDF library
+// panics on a filter it does not implement ("unknown filter " in read.go), and a panic
+// escaping the parser would surface as a 500 with no explanation instead of a refusal
+// the screen can render and quarantine.
+func TestAnUnsupportedFilterIsARefusalNotAPanic(t *testing.T) {
+	// The filter has to be in the document from the start: injecting it into a built
+	// fixture would shift every cross-reference offset and fail before the stream is
+	// ever decoded. rawPDFFiltered builds a small valid document whose content stream
+	// declares a filter the library cannot apply.
+	raw := rawPDFFiltered("/LZWDecode")
+
+	// The assertion is that this returns at all: an unrecovered panic fails the test
+	// binary with a stack trace, which is the regression signal.
+	_, err := Parse(raw)
+	if err == nil {
+		t.Fatal("Parse() accepted a document whose content stream it cannot decode")
+	}
+	var ie *IntegrityError
+	if !errors.As(err, &ie) || !ie.Has(ProblemUnreadable) {
+		t.Errorf("Parse() error = %v, want an IntegrityError with code %q", err, ProblemUnreadable)
+	}
+}
+
+// rawPDFFiltered is rawPDF's shape with a /Filter on the single content stream.
+func rawPDFFiltered(filter string) []byte {
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>",
+	}
+	content := "BT /F1 10 Tf 40 800 Td (01/08/26 STATEMENT OPENING BALANCE 0.00) Tj ET\n"
+	objs = append(objs, fmt.Sprintf("<< /Filter %s /Length %d >>\nstream\n%s endstream", filter, len(content), content))
+
+	offsets := make([]int, len(objs)+1)
+	for i, o := range objs {
+		offsets[i+1] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n", len(objs)+1)
+	b.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objs); i++ {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	return b.Bytes()
 }

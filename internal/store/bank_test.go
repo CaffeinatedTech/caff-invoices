@@ -344,41 +344,6 @@ func TestSuccessfulImportFileIsDeletedAndQuarantineIsKept(t *testing.T) {
 	}
 }
 
-// TestSweepRemovesOnlyOldQuarantinedFiles checks the startup sweep honours the grace
-// period and leaves fresh files alone.
-func TestSweepRemovesOnlyOldQuarantinedFiles(t *testing.T) {
-	db := storeDB(t)
-	acct := newBankAccount(t, db, "Everyday account")
-	dir := t.TempDir()
-
-	old := "old.pdf"
-	fresh := "fresh.pdf"
-	for _, n := range []string{old, fresh} {
-		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	res := importFixture(t, db, acct, statementRows(t, 1), old)
-
-	// Backdate the statement so it is past the grace period.
-	past := formatTime(time.Now().Add(-30 * 24 * time.Hour))
-	if _, err := db.ExecContext(context.Background(),
-		`UPDATE bank_statements SET imported_at = ? WHERE id = ?`, past, res.StatementID); err != nil {
-		t.Fatal(err)
-	}
-
-	removed, err := SweepStatementFiles(context.Background(), db, dir, 7*24*time.Hour, time.Now())
-	if err != nil {
-		t.Fatalf("SweepStatementFiles() error = %v", err)
-	}
-	if len(removed) != 1 || filepath.Base(removed[0]) != old {
-		t.Errorf("swept %v, want exactly %q", removed, old)
-	}
-	if _, err := os.Stat(filepath.Join(dir, fresh)); err != nil {
-		t.Errorf("the sweep removed a file it does not own: %v", err)
-	}
-}
-
 // TestCreditCannotBeMatchedPastItsAmount is F7.6.1's boundary, checked by the store
 // because the schema cannot express "a line's allocations cannot exceed the line".
 func TestCreditCannotBeMatchedPastItsAmount(t *testing.T) {

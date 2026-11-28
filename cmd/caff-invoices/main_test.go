@@ -408,3 +408,21 @@ func TestBackupRefusesAMissingDatabase(t *testing.T) {
 		t.Error("a failed backup still wrote a destination file")
 	}
 }
+
+// TestStatementsDirMatchesTheQuarantineDirectory closes the seam the F3 finding came
+// through: the startup sweep was pointed at a directory derived here, while the files
+// are written by internal/web using its own rule. Two rules for one path is how a
+// "sweep" ends up pointing somewhere nothing is ever written.
+func TestStatementsDirMatchesTheQuarantineDirectory(t *testing.T) {
+	root := t.TempDir()
+	got, err := statementsDir(root)
+	if err != nil {
+		t.Fatalf("statementsDir() error = %v", err)
+	}
+	if want := filepath.Join(root, "statements"); got != want {
+		t.Errorf("statementsDir(%q) = %q, want %q", root, got, want)
+	}
+	if _, err := statementsDir(""); err == nil {
+		t.Error("statementsDir(\"\") returned no error; an empty data dir has no statements directory")
+	}
+}
