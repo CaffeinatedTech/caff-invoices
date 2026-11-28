@@ -175,10 +175,15 @@ func validatePayment(in PaymentInput) (PaymentMethod, error) {
 
 // RecordPayment inserts a payment against an issued invoice.
 //
-// The invoice's state is read inside the same transaction as the insert. Reading
-// it first and inserting afterwards would leave a window in which the invoice is
-// voided and the payment still lands, and a payment on a voided invoice is money
-// the app would then owe an explanation for.
+// The invoice's state is enforced by the INSERT, not by a read before it: the
+// INSERT ... SELECT only produces a row when the invoice is issued and not voided.
+// That is the same rule F4.7 uses for every invoice write — state the condition in
+// the statement rather than trusting a check the code is meant to have performed —
+// and it means a regression that moved a pre-flight read out of the transaction
+// still could not land a payment on a voided invoice.
+//
+// When the INSERT produces no row, the state is read *in the same transaction*
+// only to name the reason (draft, voided, missing), so the handler can say which.
 func RecordPayment(ctx context.Context, db *sql.DB, in PaymentInput) (int64, error) {
 	method, err := validatePayment(in)
 	if err != nil {
@@ -187,32 +192,39 @@ func RecordPayment(ctx context.Context, db *sql.DB, in PaymentInput) (int64, err
 
 	var id int64
 	err = inTx(ctx, db, func(ex execer) error {
-		var (
-			issuedAt, voidedAt sql.NullString
-		)
-		err := ex.QueryRowContext(ctx, `SELECT issued_at, voided_at FROM invoices WHERE id = ?`, in.InvoiceID).
-			Scan(&issuedAt, &voidedAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("store: read the invoice for a payment: %w", err)
-		}
-		switch {
-		case voidedAt.Valid:
-			return ErrPaymentOnVoid
-		case !issuedAt.Valid:
-			return ErrPaymentOnDraft
-		}
-
 		now := formatTime(time.Now())
 		res, err := ex.ExecContext(ctx,
 			`INSERT INTO payments (invoice_id, paid_on, amount_cents, method, reference, notes, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			in.InvoiceID, formatDate(in.PaidOn), int64(in.Amount), string(method),
-			orNull(in.Reference), orNull(in.Notes), now, now)
+			 SELECT i.id, ?, ?, ?, ?, ?, ?, ?
+			   FROM invoices i
+			  WHERE i.id = ? AND i.issued_at IS NOT NULL AND i.voided_at IS NULL`,
+			formatDate(in.PaidOn), int64(in.Amount), string(method),
+			orNull(in.Reference), orNull(in.Notes), now, now, in.InvoiceID)
 		if err != nil {
 			return fmt.Errorf("store: record payment: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("store: record payment: %w", err)
+		}
+		if n == 0 {
+			// No row: say why. The reason is read here, inside the same
+			// transaction, so it cannot disagree with the INSERT's predicate.
+			var issuedAt, voidedAt sql.NullString
+			rerr := ex.QueryRowContext(ctx, `SELECT issued_at, voided_at FROM invoices WHERE id = ?`, in.InvoiceID).
+				Scan(&issuedAt, &voidedAt)
+			if errors.Is(rerr, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if rerr != nil {
+				return fmt.Errorf("store: read the invoice after a refused payment: %w", rerr)
+			}
+			switch {
+			case voidedAt.Valid:
+				return ErrPaymentOnVoid
+			default:
+				return ErrPaymentOnDraft
+			}
 		}
 		id, err = res.LastInsertId()
 		if err != nil {

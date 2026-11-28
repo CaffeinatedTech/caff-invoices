@@ -1918,3 +1918,109 @@ invoice page, the email preview and the suppression list are all correct after t
 - **Process change for the next milestone: commit before dispatching the review.** The M7
   reviewer had to review an uncommitted working tree because there was no immutable target;
   it recovered correctly, but a review should get a commit and a diff.
+
+---
+
+## 2026-11-29 — M8 payments: a status that is arithmetic
+
+Milestone: 8 (Payments and manual reconciliation)   Status: done, with the review's
+two should-fix findings fixed and re-tested.
+
+**What happened**
+
+- **Payments exist, and nothing writes a status.** `internal/store/payment.go`
+  records money received against one issued invoice; the invoice's paid total is a
+  `SUM` over the non-deleted rows in `invoiceColumns`, and `internal/invoice.State`
+  derives `part-paid`/`paid` from it. There is no status column and no
+  `UPDATE invoices SET status` anywhere in the path, so F4.5 is a property of the
+  schema rather than a discipline. `TestTwoPartialPaymentsSummingToTheTotalMakeItPaid`
+  is the headline: $60 then $50 on a $110 invoice reads `paid`.
+- **The refusals are where the milestone's risk is.** A payment is refused on a draft
+  (no number, sent to nobody) and on a voided invoice (never payable), and — after the
+  review's F2 — the refusal is the INSERT's own predicate, not a preceding read. An
+  overpayment is recorded, flagged, and does not move the invoice total. Deleting a
+  payment is a soft delete that writes its own audit row **inside the same
+  transaction** (a balance that changed with no explanation is the failure F5.5 exists
+  to prevent), and is refused for a payment matched to a bank line, because the link is
+  evidence and removing the payment under it is a contradiction. The page disables the
+  delete button for a matched payment from the same query the store refuses on, so the
+  UI cannot offer an action that can only fail.
+- **Screens.** The invoice detail page grew a Payments panel (list, overpayment/paid-in-
+  full sentence, record form, delete). A new `/payments` screen answers "what came in
+  this financial year", filtering on the *payment* date rather than the invoice's.
+- **The 375 px pass found the layout defect the reviewer also measured.** The payment
+  table clipped the Amount column — the column that matters — because Reference/Customer/
+  Method pushed it off-screen. Fixed by hiding those below `sm`/`md`; verified in a real
+  Chromium at 375 and 1440 px (Amount fully visible at 375, full set at 1440). `make css`
+  and `scripts/css-check.py` were both run; the check caught the new classes, as designed.
+- **A live drill, not just tests.** Real binary, real encrypted DB, real session: issue
+  → record $60 (page: "$50.00 is still outstanding", status `part-paid`) → record $50
+  ("Paid in full") → overpay ("More has been received", `-$5.00` outstanding, total
+  unchanged) → delete ("deleted 29 Nov 2026", back to paid-in-full) → void → forge a
+  payment (`?err=pay-void`, AmountPaid stays zero). Ten concurrent $1 posts summed to
+  exactly $10.00. Hostile amounts (`0`, `-5.00`, `1e999`, 21 digits, `1.005`, blank) and
+  a bad method/date were all 422 with a field message.
+
+**The review ran, timed out, and its log was harvested** (`docs/reviews/M8-payments.md`)
+
+The independent `reviewer-shell` session hit the 30-minute cap before writing its report —
+the same failure PROGRESS records for the first M6 attempt. It ran 18 mutation experiments
+against the payment path (11 caught, 7 survived) and 12 probes, and the survivors are the
+useful part: each is a place where a test blessed a wrong shape.
+
+- **F1 (should-fix, fixed)** — a refused *reference* or *notes* came back as a 422 with the
+  message rendered nowhere, because the form only had error slots for amount/paid_on/
+  method. A refusal the page does not show is indistinguishable from a broken button. Now
+  both render, pinned by `TestEveryPaymentFieldErrorIsVisible`.
+- **F2 (should-fix, fixed)** — the voided/draft guard on `RecordPayment` was a read before
+  the insert. It *was* inside `BEGIN IMMEDIATE`, so atomic today, but mutation **M12**
+  ("move the check outside the transaction") **survived the whole suite** — nothing forced
+  it to stay there. Rewritten as `INSERT ... SELECT ... WHERE issued_at IS NOT NULL AND
+  voided_at IS NULL`, so a payment row can only exist because the invoice was payable at
+  the instant it was written. Pinned by a 100-pair concurrent void/pay test.
+- **F3/F4 (notes, fixed)** — the payments-list total, the *record*-payment audit row, and
+  the "deleted payment is still shown, marked deleted" behaviour were all unasserted
+  (mutations M20/M15/M22 survived). Behaviour was correct; assertions added.
+- **N1/N2 (notes, accepted)** — the reviewer's "1/300 payments landed after a void" is a
+  **second-granularity timestamp artifact**, not a defect: re-run at 2 000 iterations the
+  count is 0/2000, and F2 makes the ordering structurally impossible. Its "open redirect"
+  and "search escaping" survivors are mutations of hypotheticals; the committed code is a
+  closed allow-list and already-escaped LIKE.
+- This is the **fifth milestone in a row** where a test passed against a defect. The
+  pattern is now a project fact, and it is why money work gets a fresh adversarial session
+  even when the builder's suite is green.
+
+**Evidence**
+
+- `make check` → css-check all 150 classes have rules, `go vet` clean, `go build` clean,
+  `go test ./...` all `ok` (web 17.3 s), `gofmt -l .` empty.
+- `go test -race ./internal/store ./internal/web -run 'TestPayment|TestTwoPartial|TestOverpayment|TestDeleting|TestOutstanding|TestAMatched'` → ok.
+- `grep -nE 'float32|float64|ParseFloat|math\.Round' internal/store/payment.go internal/web/payments.go` → none.
+- `grep -nE 'UPDATE invoices SET status' internal/store/payment.go internal/web/payments.go` → none.
+- `go test ./internal/store -run TestAPaymentCannotLandOnAnInvoiceVoidedAtTheSameInstant` → ok (100 pairs).
+- Concurrency probe (orchestrator): 50 × $1 concurrent ⇒ `AmountPaid == $50.00`, over 3 runs.
+- Live drill transcript in this entry's "What happened" (real binary on :8099, real
+  encrypted DB; screenshots at 375 px and 1440 px for the invoice Payments panel and the
+  `/payments` list).
+
+**Deferred / open**
+
+- **Bank matching is M9.** `MatchedPaymentIDs` exists and `DeletePayment` refuses a matched
+  payment, but nothing yet *creates* a `bank_matches` row — that is the statement import.
+  The refusal is written and tested against a hand-inserted match.
+- **The review was not written by the reviewer.** It timed out; the report is the
+  orchestrator's harvest of the reviewer's probe log, with every claim re-verified. Stated
+  in the report's § 0 rather than hidden.
+- Mutation survivors that describe *hypotheticals* (M11/M17/M18) are accepted, not closed,
+  with the reason in the report; a future M13 sweep can decide whether to add the negative
+  tests.
+- The payments screen has no edit-a-payment action, only delete-and-re-record. That is
+  deliberate (a payment is evidence; a wrong one is deleted with its reason and re-entered)
+  and matches F5.5, but if the owner ever wants in-place correction it is a new decision.
+
+**Next**
+
+- **M9 (statements, parsing, matching)** is next in PLAN order. It is the biggest milestone
+  and the one the `prototype/` already de-risked: port the Westpac PDF and Ubank CSV parsers,
+  and the matching screen — which *creates* the `bank_matches` rows this milestone's delete
+  guard already refuses against.

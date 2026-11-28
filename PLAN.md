@@ -607,7 +607,10 @@ silently dropped.
 **Review focus (adversarial, mandatory):** can a payment be attached to a voided
 invoice, can the same bank line be matched twice, negative or zero payments,
 concurrent payment inserts, and whether deletion can corrupt the derived status.
-- [x] Review executed: `docs/reviews/M8-payments.md`. See its § Resolution.
+- [x] Review executed: `docs/reviews/M8-payments.md`. No blocker; two should-fix
+  findings, both fixed — a refused payment's reference/notes error was rendered nowhere
+  on the page, and the voided/draft guard on `RecordPayment` was a read that a mutation
+  showed nothing forced inside the transaction (now an `INSERT ... SELECT` predicate).
 
 ---
 

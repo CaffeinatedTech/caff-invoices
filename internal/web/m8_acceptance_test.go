@@ -125,6 +125,28 @@ func TestRecordingPaymentsThroughTheFormMovesTheStatus(t *testing.T) {
 	if !strings.Contains(body, "matched") && !strings.Contains(body, "Delete") {
 		t.Error("the payments panel does not list the recorded payments")
 	}
+
+	// The payments screen total is the sum of what is shown, so a wrong total is a
+	// number nobody can reconcile. The review's M20 mutation (sum the wrong field /
+	// drop PaymentTotal) survived, which is why this is pinned here.
+	rec := env.do(http.MethodGet, "/payments", nil, cookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /payments: status = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "$110.00") {
+		t.Errorf("the payments list total is not $110.00:\n%s", rec.Body.String())
+	}
+
+	// Recording a payment writes an audit row (the review's M15 mutation survived).
+	var audits int
+	if err := env.store.DB().QueryRow(
+		`SELECT count(*) FROM audit_log WHERE entity = 'invoice' AND entity_id = ? AND action = 'payment-recorded'`,
+		id).Scan(&audits); err != nil {
+		t.Fatalf("count audit rows: %v", err)
+	}
+	if audits != 2 {
+		t.Errorf("payment-recorded audit rows = %d, want 2 (one per payment)", audits)
+	}
 }
 
 // TestOverpaymentIsShownAsAFlagNotAnError is F5.3 at the screen.
@@ -288,6 +310,18 @@ func TestDeletingAPaymentRestoresTheStatus(t *testing.T) {
 	if got := env.storeInvoice(id); got.Status != invoice.StatusIssued {
 		t.Errorf("Status after deleting the only payment = %q, want issued", got.Status)
 	}
+
+	// The soft-deleted payment is still on the page, marked deleted (F5.5): a row that
+	// vanished would make "it used to say paid" unanswerable, and the form must come
+	// back so the invoice can be paid again. The independent M8 review's M22 mutation
+	// (never mark a payment deleted on the page) survived, which is why this is pinned.
+	body := env.invoicePage(cookies, id)
+	if !strings.Contains(body, "deleted ") {
+		t.Error("the deleted payment is not shown as deleted on the invoice page")
+	}
+	if !strings.Contains(body, "Record a payment") {
+		t.Error("the payment form did not come back after the only payment was deleted")
+	}
 }
 
 // TestPaymentsListShowsTheTotalAndLinksToInvoices: the screen a payment list exists
@@ -338,4 +372,40 @@ func (e *testEnv) onlyPaymentID(invoiceID int64) int64 {
 		e.t.Fatalf("live payments for invoice %d = %d, want 1", invoiceID, len(live))
 	}
 	return live[0].ID
+}
+
+// TestEveryPaymentFieldErrorIsVisible pins what the independent M8 review found:
+// a too-long reference or note returned a 422 with the message nowhere on the page,
+// because the template only rendered errors for amount/paid_on/method. A refusal
+// the page does not show is indistinguishable from a broken form.
+func TestEveryPaymentFieldErrorIsVisible(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+	id := env.issueThroughTheForm(cookies, cust, "Job", "1", "100.00")
+
+	cases := []struct{ name, field, value, want string }{
+		{"reference", "reference", strings.Repeat("A", 250), "reference must be"},
+		{"notes", "notes", strings.Repeat("n", 2100), "Notes must be"},
+	}
+	for _, c := range cases {
+		form := url.Values{
+			"amount":  {"10.00"},
+			"paid_on": {"2026-12-01"},
+			"method":  {"cash"},
+			c.field:   {c.value},
+		}
+		rec := env.postC("/invoices/"+id64(id)+"/payments", form, cookies)
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("%s: status = %d, want 422", c.name, rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, c.want) {
+			t.Errorf("%s: the refusal message %q is not rendered on the page", c.name, c.want)
+		}
+		if !strings.Contains(body, `id="f_payment_`+c.field+`"`) || !strings.Contains(body, `id="f_payment_`+c.field+`_err"`) {
+			t.Errorf("%s: the error is not associated with the field (aria-describedby)", c.name)
+		}
+	}
 }

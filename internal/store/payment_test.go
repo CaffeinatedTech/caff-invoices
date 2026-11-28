@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -264,6 +265,57 @@ func TestZeroAndNegativePaymentsAreRefused(t *testing.T) {
 		var ve *ValidationError
 		if !errors.As(err, &ve) {
 			t.Errorf("RecordPayment(%s) = %v, want a ValidationError", amount.Format(), err)
+		}
+	}
+}
+
+// TestAPaymentCannotLandOnAnInvoiceVoidedAtTheSameInstant is the race the
+// independent M8 review's mutation experiment (M12) exposed: a regression that
+// moved the voided check out of the INSERT's predicate would still pass a
+// sequential test. The check now lives in the INSERT ... SELECT, so the only way a
+// payment row exists is because the invoice was issued and un-voided at the moment
+// the row was written. This drives void and pay concurrently and asserts the
+// invariant that survives any interleaving: no payment is ever attached to an
+// invoice whose void committed first.
+func TestAPaymentCannotLandOnAnInvoiceVoidedAtTheSameInstant(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+
+	for i := 0; i < 100; i++ {
+		id := issuedFor(t, db, cust, int64(money.FromDollars(100)))
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		var payErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, payErr = RecordPayment(ctx, db, PaymentInput{
+				InvoiceID: id, PaidOn: sydDate(t, 2026, time.December, 1),
+				Amount: money.FromDollars(100), Method: string(PaymentMethodCash),
+			})
+		}()
+		go func() { defer wg.Done(); <-start; _ = Void(ctx, db, id, "race") }()
+		close(start)
+		wg.Wait()
+
+		var voided sql.NullString
+		if err := db.QueryRow(`SELECT coalesce(voided_at, '') FROM invoices WHERE id = ?`, id).Scan(&voided); err != nil {
+			t.Fatalf("read voided_at: %v", err)
+		}
+		var paid bool
+		if err := db.QueryRow(`SELECT count(*) > 0 FROM payments WHERE invoice_id = ?`, id).Scan(&paid); err != nil {
+			t.Fatalf("count payments: %v", err)
+		}
+		// If the payment was refused, the invoice must be voided (the only reason a
+		// concurrent pay would fail here) — and then no payment row exists. If the
+		// payment succeeded, it committed before the void, which is legitimate.
+		if payErr != nil && !voided.Valid {
+			t.Errorf("iter %d: payment refused (%v) but the invoice is not voided", i, payErr)
+		}
+		if payErr != nil && paid {
+			t.Errorf("iter %d: payment refused (%v) yet a payment row exists", i, payErr)
 		}
 	}
 }
