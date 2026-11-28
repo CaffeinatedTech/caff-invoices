@@ -1578,3 +1578,131 @@ $ restore it
 repo. That is deliberate — it is a developer tool, and pinning a tool the CI does not use
 adds a file to maintain for no correctness gain. If it ever becomes part of a documented
 onboarding step, pin it then.
+
+## 2026-11-28 — M6: the stored invoice document
+
+Milestone: 6 (PDF invoices)   Status: done
+
+### What happened
+
+`internal/pdf` renders the invoice, `internal/store/invoice_document.go` stores the
+bytes, the issue handler renders on issue, and the detail page gains a Document
+section with a download and a re-render. Migration v3 adds `invoice_documents`.
+
+**ADR-003 resolved: `phpdave11/gofpdf` v1.4.3.** Its root package imports nothing
+outside the standard library — the best answer to S12 available — so it beat
+`maroto/v2` (which reaches `pdfcpu` and several others) and `signintech/gopdf`
+(three non-stdlib deps and it silently drops CJK glyphs). The full measured
+comparison is `docs/research/pdf-library-spike.md`. Two traps, both found by
+running code rather than reading docs:
+
+1. **gofpdf is not deterministic by default and a two-render check cannot tell.**
+   It writes the font resource catalog from a Go map, so identical input serialises
+   differently run to run. Twenty identical renders gave **four** distinct hashes
+   without `SetCatalogSort(true)`, and one hash with it, including across five
+   separate processes. Its Info dates also default to `time.Now()`. Both fixed in
+   `internal/pdf`, both pinned by tests that fail when the fix is reverted.
+2. **It panics on any rune above U+FFFF** — an emoji in a customer name indexes a
+   `[65536]int` out of range. Measured with DejaVu, Liberation and Noto, so it is
+   not a font choice. `internal/pdf/text.go` replaces those runes with U+FFFD and
+   `Render` has a `recover` backstop, so a defect is a refused issue rather than a
+   dropped connection.
+
+The two fonts (~1.3 MB of TTF) and their Bitstream Vera license are committed under
+`internal/pdf/fonts/`, because the runtime must not depend on system fonts; gofpdf
+subsets, so a page is ~32 KB.
+
+### Evidence
+
+- `go build ./... && go vet ./... && gofmt -l .` → clean. `go test ./...` → all ok.
+  `go test -race ./...` → all ok.
+- Determinism: `TestRenderIsDeterministic` (10 renders, one hash),
+  `TestRenderIsDeterministicAcrossAChangedClock` (1.1 s apart, identical). Mutation
+  `SetCatalogSort(true)` removed → 4 hashes in 20 renders, test fails. Mutation
+  wall-clock dates → `…AcrossAChangedClock` fails. Both reverted.
+- Money: `TestEachLineTotalIsTheStoredOne` and
+  `TestEveryFigureOnThePageComesFromTheDocument`. Mutation "recompute qty×price at
+  render" → the stored $142.49 is not printed, test fails.
+- Stored-not-rendered: `TestDownloadServesTheStoredBytes` overwrites the stored row
+  with a payload no render can produce. Mutation "route re-renders" → returns 25376
+  bytes instead of the 61-byte marker, test fails.
+- Append-not-replace: `TestAReissueAppendsRatherThanReplaces`,
+  `TestDifferentBytesAtTheSameGeneratorVersionAreBothStored`. Mutation "key identity
+  on generator version" → the second document is refused, test fails.
+- Filename: `TestFilenameShapeFollowsF93` → `2026-0001-Acme-Pty-Ltd-INV.pdf`.
+  Mutation "return invoice.pdf" → fails. Accent folding per letter
+  (`TestFilenameFoldsAccentsInASCII`).
+- Validity: `TestPDFPassesAValidityCheck` (qpdf + pdfinfo). The live download ran
+  `pdfinfo` clean and `pdftotext -layout` extracted every figure.
+- Committed sample: `docs/reviews/fixtures/invoice-sample.pdf`, re-rendered by the
+  suite and compared byte-for-byte (`UPDATE_FIXTURES=1` regenerates it).
+
+### The live drill, and the bug it found
+
+`internal/pdf`'s tests all passed, so I ran the real thing: migrate a throwaway
+encrypted DB, bootstrap, log in over HTTP, create a customer, draft and issue an
+invoice, download the PDF. It rendered in **11 ms** and served
+`Content-Disposition: attachment; filename="2026-0001-Acme-Pty-Ltd-INV.pdf"`.
+
+Then I registered the business (`CAFF_GST_REGISTERED=true`) and re-rendered — and
+**nothing changed**: the handler skipped the re-render because the generator
+version matched, and the stored document still said "GST not collected". The store
+keyed identity on `(invoice, generator_version)`, but a config change alters the
+bytes without altering the layout. The owner would have been stuck with a PDF that
+disagreed with their own invoice, and their only recourse a void-and-reissue.
+
+Fixed by keying document identity on the **content hash**: different bytes append a
+version, identical bytes are idempotent. Re-drilled from scratch on a clean DB:
+v1 says "Invoice / GST not collected $0.00", v2 after registration says "Tax
+invoice / GST $100.00 / Total $1,100.00", and downloading `?version=1` returns v1's
+bytes unchanged (`cmp` identical). A second, smaller bug fell out of the same drill:
+the detail page showed "version 1" for both documents because the view used the
+generator version — fixed to the display ordinal.
+
+This is the M5 lesson repeating: **the tests passed and the feature was wrong.** The
+automated re-render test compared generator versions, so it was testing the buggy
+rule and green.
+
+### Mutation audit (what I broke in a `/tmp` copy, and what caught it)
+
+| Mutation | Caught by |
+|---|---|
+| `SetCatalogSort(true)` removed | `TestRenderIsDeterministic` (4 hashes in 20) |
+| Info dates → `time.Now()` | `TestRenderIsDeterministicAcrossAChangedClock` |
+| Recompute line total at render | `TestEachLineTotalIsTheStoredOne` |
+| Download route re-renders | `TestDownloadServesTheStoredBytes` (after rewrite, see below) |
+| Document identity = generator version | `TestDifferentBytesAtTheSameGeneratorVersionAreBothStored` |
+| Delete old versions on re-render | `TestAReissueAppendsRatherThanReplaces` |
+| Drop the hash check on read | `TestACorruptStoredDocumentIsRefused` |
+| `Filename` returns `invoice.pdf` | `TestFilenameIsNeverJustInvoicePDF` |
+| Detail page version = generator version | `TestTheDetailPageShowsDistinctVersionsAfterAReRender` |
+| Store allows a draft document | `TestADraftHasNoDocument` (store) |
+| Web re-render allows a draft | `TestADraftCannotBeRendered` (handler guard) |
+
+One mutation **survived** and forced a test rewrite: `TestDownloadServesTheStoredBytes`
+originally compared the response to `CurrentDocument`'s bytes, and because rendering
+is deterministic a re-rendering route returns identical bytes, so the test passed
+against the bug. Rewritten to a marker payload; the mutation now fails. Same class as
+M5's F3: a test at the wrong layer proves nothing about the layer the bug is in.
+
+### Deferred / open
+
+- **The M6 review was self-review.** M2/M3/M5 had a fresh adversarial session; this
+  one had me with a shell. `docs/reviews/M6-documents.md` says so plainly, and
+  recommends an independent review before M7 ships the stored bytes — M7's
+  attachment is produced here, so a defect here becomes a wrong document in a
+  customer's inbox. This is the milestone's real process debt.
+- The detail page's Document section was checked by reading the extracted text after
+  the drill, not screenshotted at 375 px. The PDF itself is fixed A4 and does not
+  reflow, so the breakpoint check belongs to the page, not the document — still
+  owed.
+- The `recover` in `Render` is not exercised by a forced-panic test; the sanitiser
+  test proves input never reaches a panicking path, and a forced panic would test
+  the test.
+
+### Next
+
+- **M7 (email).** It attaches exactly these bytes, so the independent M6 review
+  should happen first, or at least alongside. The stored document gives M7 its
+  attachment, the filename and the `Content-Disposition` already; the message
+  construction, the queue and the bounce handling are the new work.

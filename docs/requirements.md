@@ -356,9 +356,21 @@ Explicitly out of scope, and the UI must not ask for them:
 
 - **F9.1** Invoices are rendered to a PDF that is stored, not re-rendered on download.
   The stored PDF is what was emailed; reissuing renders a new version and keeps the old.
+  - **Identity is the content, not the layout.** A stored document is keyed on
+    (invoice, SHA-256 of its bytes), and a render that produces different bytes appends a
+    version instead of replacing the current one. This is not pedantry: a configuration
+    change (flipping `GST_REGISTERED`) changes every figure and the heading without
+    changing the layout, so a layout-version key would refuse the corrected document as a
+    duplicate. Found by a live drill, recorded in `docs/reviews/M6-documents.md`.
 - **F9.2** Rendering is deterministic: the same invoice renders byte-identical output
   for the same generator version (no timestamps inside the PDF beyond the invoice's own
   dates, no random document IDs re-randomised per render).
+  - Pinned by test, including **across processes** and **across a second boundary**,
+    because the two ways this breaks are invisible to a naive "render twice and compare"
+    check: the chosen library serialises its resource catalog from a Go map (randomised
+    iteration order, so identical input differs run to run until `SetCatalogSort` is
+    set), and it defaults the Info dates to the wall clock. Both fixes are applied and
+    both have a test that fails when reverted. See `research/pdf-library-spike.md`.
 - **F9.3** The PDF filename is `2026-0001-<Customer>-INV.pdf` — descriptive and
   customer-identifying. Never `invoice.pdf`.
 - **F9.4** The document embeds the business identity, ABN, and payment details: **BSB and

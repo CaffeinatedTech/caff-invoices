@@ -435,20 +435,43 @@ requirements.
   details (BSB, account number, account name, **PayID**). With `GST_REGISTERED=true`
   the heading becomes "Tax invoice", GST is 1/11, and the $1,000 buyer-detail rule
   applies. **Both modes tested.**
-- Storage: render on issue, store the bytes, key it by invoice + generator version.
-  Re-render creates a new version; the emailed bytes are never silently replaced.
-- Determinism (F9.2): no wall-clock, no random document ID per render. Tested by
-  rendering twice and comparing bytes.
+- Storage: render on issue, store the bytes. **Identity is the content hash**, not
+  the generator version — a config change alters the document without altering the
+  layout, and a layout-version key would refuse the corrected document. Re-render
+  appends a version; the emailed bytes are never silently replaced.
+- Determinism (F9.2): no wall-clock, no random document ID per render, and the
+  library's map-ordered resource catalog sorted. Tested by rendering twice, across
+  a second boundary, and across processes.
 - Filename: `2026-0001-Acme-Pty-Ltd-INV.pdf` (F9.3), sanitised, RFC 2231-safe.
 
 **Acceptance criteria**
-- Rendering the same invoice twice yields **byte-identical** output. Tested.
-- The PDF passes a validity check (`pdfinfo`/`qpdf --check`) and opens in a viewer.
-- A generated sample is committed under `docs/reviews/fixtures/` (synthetic data only)
-  and visually inspected; `PROGRESS.md` records what was looked at.
-- Amounts in the PDF match the store exactly, including the GST line.
-- The $1,000 threshold path is tested: buyer details present above, absent below.
-- Render time < 200 ms for a 20-line invoice (Q3). Measured and recorded.
+- [x] Rendering the same invoice twice yields **byte-identical** output. Tested
+  (`TestRenderIsDeterministic`, `…AcrossAChangedClock`); a removed `SetCatalogSort`
+  fails it (mutation-verified).
+- [x] The PDF passes a validity check (`pdfinfo`/`qpdf --check`) and opens in a
+  viewer. `TestPDFPassesAValidityCheck`; live download ran `pdfinfo` clean.
+- [x] A generated sample is committed under `docs/reviews/fixtures/` (synthetic data
+  only) and visually inspected; `PROGRESS.md` records what was looked at.
+  `docs/reviews/fixtures/invoice-sample.pdf` + a rasterised check of both GST modes.
+- [x] Amounts in the PDF match the store exactly, including the GST line.
+  `TestEachLineTotalIsTheStoredOne`, `TestEveryFigureOnThePageComesFromTheDocument`;
+  recompute-at-render mutation fails.
+- [x] The $1,000 threshold path is tested: buyer details present above, absent
+  below. `TestBuyerDetailsAppearOnlyWhenRequired` + live drill.
+- [x] Render time < 200 ms for a 20-line invoice (Q3). Measured: ~1 ms; the suite
+  asserts < 200 ms with a 5× note in `TestRenderIsUnder200ms`.
+- [x] ADR-003 spike resolved: `phpdave11/gofpdf` v1.4.3, with evidence in
+  `docs/research/pdf-library-spike.md` and the resolution appended to ADR-003.
+- [x] **Adversarial review run and resolved.** `docs/reviews/M6-documents.md`: one
+  blocker (a configuration change could not be re-rendered, so the stored document
+  disagreed with the invoice — found by the live drill) and one should-fix (the page
+  showed the same version twice), both fixed with mutation-verified tests. The
+  review records its own process weakness: it was self-review, not a fresh session.
+
+**Known gap, recorded rather than claimed:** the M6 review was the orchestrator
+reviewing its own work, which the protocol calls worthless. An independent M6
+review is recommended before M7 ships the stored bytes, since M7's attachment is
+produced here.
 
 **Review focus:** is the document actually a valid tax invoice (check against
 `requirements.md` F4.10 line by line), and does any amount on the page come from

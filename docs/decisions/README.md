@@ -115,6 +115,34 @@
   `html/template` to PDF with a headless browser **in a separate build-stage-only
   tool**, never the runtime image, keeping the runtime distroless.
 
+## ADR-003 resolution — M6 (2026-11-28)
+
+**Decided: `github.com/phpdave11/gofpdf` v1.4.3**, exact-pinned. Evidence and the
+full comparison are in `docs/research/pdf-library-spike.md`; the headline facts:
+
+- Its **root package imports nothing outside the standard library.** That is the
+  strongest possible answer to S12, and it is what eliminated `maroto/v2` (which
+  reaches `pdfcpu`, `gofpdf`, `gopdf`, `google/uuid` and more) despite its nicer
+  API. `signintech/gopdf` has three non-stdlib dependencies and silently drops CJK
+  glyphs; gofpdf renders the scripts a customer list is likely to contain.
+- It is **not deterministic out of the box**, which F9.2 needs. Its resource
+  catalog is written by iterating a Go map, so the same document serialises its
+  font references in a different order run to run — measured, **four distinct byte
+  streams from twenty identical renders**. One call, `SetCatalogSort(true)`, fixes
+  it, and the renderer also pins the two dates gofpdf otherwise takes from the wall
+  clock. Both are in `internal/pdf` with a test that fails when the fix is
+  reverted.
+- It **panics on any rune above U+FFFF** (an index into a `[65536]int`), which an
+  emoji in a customer name triggers — measured with DejaVu, Liberation and Noto, so
+  it is not a font choice. `internal/pdf/text.go` replaces those runes with U+FFFD
+  before they reach the library, and `Render` has a `recover` backstop so a defect
+  is a refused issue rather than a dropped connection.
+
+Consequence worth carrying forward: the stored-document identity in the database is
+the **content hash**, not `GeneratorVersion`, because a configuration change (GST
+registration) changes the document without changing the layout. This was found by a
+live drill, not by reasoning — see `docs/reviews/M6-documents.md`.
+
 # ADR-004 — Bank data by PDF/CSV statement parsing, not an API
 
 - Status: accepted (2026-11-27)

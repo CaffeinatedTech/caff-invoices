@@ -67,7 +67,7 @@ a bug — say which.
 | Sessions | server-side rows + opaque cookie, hash-only storage (ADR-005) |
 | Passwords | Argon2id (`golang.org/x/crypto/argon2`) |
 | TOTP | stdlib `crypto/hmac` + `encoding/base32` + `crypto/rand` |
-| PDF | pure-Go library, pinned (ADR-003) |
+| PDF | `github.com/phpdave11/gofpdf` v1.4.3, pinned (ADR-003). Zero non-stdlib deps; two determinism fixes and an astral-plane guard in `internal/pdf` are load-bearing — see `docs/research/pdf-library-spike.md` |
 | Email | `github.com/wneessen/go-mail`, SMTP to Stalwart |
 | Money | `int64` cents (ADR-006) |
 | Logging | `log/slog`, structured, redacted |

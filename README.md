@@ -4,12 +4,14 @@ Single-user invoicing, expense tracking and bank income/expense matching for one
 Australian business. Go + HTMX + Tailwind + SQLite, one binary, one container, encrypted
 at rest.
 
-**Status: M4 — customers and vendors.** Encrypted database, migrations and
-backup/restore (M1); one account, server-side sessions, CSRF on every mutating request,
-login rate limiting and optional TOTP (M2); money core and invoice numbering (M3); and
-now customer and vendor management with search, archival and the shared form/template
-idiom. Invoices are next (M5). `prototype/` contains a working bank-statement parser from
-the research phase.
+**Status: M6 — PDF invoices.** Encrypted database, migrations and backup/restore
+(M1); one account, server-side sessions, CSRF on every mutating request, login rate
+limiting and optional TOTP (M2); money core and invoice numbering (M3); customers and
+vendors with search and archival (M4); issuing, voiding and the immutable legal document
+(M5); and now the stored PDF — rendered on issue, deterministic, keyed by its own
+content so a re-render keeps the old version, and downloadable exactly as it was stored.
+Email is next (M7). `prototype/` contains a working bank-statement parser from the
+research phase.
 
 ## Losing `CAFF_DB_KEY` is permanent, total data loss
 
