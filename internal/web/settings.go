@@ -39,6 +39,11 @@ type settingsPage struct {
 	// Message and Error are set after a POST redirect.
 	Message string
 	Error   string
+	// EmailConfigured and EmailMissing are the SMTP preflight, surfaced here rather than
+	// only at the moment a send fails (F10: "a visible warning in the UI when it is
+	// unconfigured").
+	EmailConfigured bool
+	EmailMissing    []string
 }
 
 // handleSettings renders the settings page.
@@ -47,6 +52,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	model := settingsPage{
 		page:       s.shell(r, "Settings"),
 		BreakGlass: s.auth.TwoFactorDisabled(),
+	}
+	// The mail preflight lives on this page because "is email configured?" is a question
+	// the owner asks from Settings, not from an invoice they just tried to send.
+	if s.sender != nil {
+		model.EmailConfigured = s.sender.SMTPConfigured()
+		model.EmailMissing = s.sender.MissingConfig()
 	}
 
 	creds, err := store.CredentialsForUsernameFirst(ctx, s.st.DB())

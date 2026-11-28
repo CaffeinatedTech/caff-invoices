@@ -215,6 +215,104 @@
 </section>
 {{end}}
 
+{{/* Email (M7, F10.1). Three things this panel must not do: claim "delivered" for an
+     accepted message, hide the reason a send was refused, or offer a send that will fail.
+     The wording distinguishes "accepted by the mail server" from "delivered" because F10.8
+     is explicit that SMTP acceptance is not inbox placement. */}}
+{{with .Email}}
+{{if not $.Invoice.IsDraft}}
+<section class="mt-6 rounded-lg border border-slate-200 bg-white p-5">
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div>
+      <h2 class="text-lg font-semibold tracking-tight">Email</h2>
+      <p class="mt-1 text-sm text-slate-600">
+        {{if .Recipient}}Sends the stored PDF to <strong>{{.Recipient}}</strong>.{{else}}This customer has no billing email.{{end}}
+        The body carries the invoice number, amount, due date, reference and payment details.
+      </p>
+    </div>
+  </div>
+
+  {{if .Blocking}}
+  <p class="mt-3 rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="alert">
+    Cannot send: {{.Blocking}}
+  </p>
+  {{else if .WarnBounce}}
+  <div class="mt-3 rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="alert">
+    <p class="font-medium">A previous send to this address hard-bounced.</p>
+    <p class="mt-1">The mail server said: {{.WarnBounce}}</p>
+    <p class="mt-1">Check the address with the customer before sending again. Confirming below sends anyway.</p>
+  </div>
+  {{end}}
+
+  {{if and (not .HasDocument) (not .Blocking)}}
+  <p class="mt-3 rounded border border-slate-300 bg-slate-50 p-3 text-sm text-slate-700">
+    There is no stored PDF to attach. Render the document above first.
+  </p>
+  {{end}}
+
+  {{if not .Blocking}}
+  <div class="mt-4 flex flex-wrap items-end gap-3">
+    <form method="post" action="/invoices/{{$.Invoice.ID}}/email" class="flex flex-wrap items-end gap-3">
+      <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+      <div>
+        <label for="f_email_variant" class="block text-xs font-medium text-slate-600">Send</label>
+        <select id="f_email_variant" name="variant"
+                class="mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm">
+          {{range .VariantOptions}}
+          <option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+          {{end}}
+        </select>
+      </div>
+      {{if .WarnBounce}}
+      <label class="flex items-center gap-2 text-sm text-amber-900">
+        <input type="checkbox" name="override_bounce" value="1" class="rounded border-slate-400">
+        Send anyway despite the hard bounce
+      </label>
+      {{end}}
+      <button type="submit"{{if not .HasDocument}} disabled{{end}}
+              class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50">
+        Queue email
+      </button>
+    </form>
+    <a href="/invoices/{{$.Invoice.ID}}/email/preview"
+       class="rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-100">
+      Preview the message
+    </a>
+  </div>
+  <p class="mt-2 text-xs text-slate-500">
+    Queueing sends it from the worker, not this page. An accepted message is not a delivered
+    message: check the bounce mailbox if a customer says it did not arrive.
+  </p>
+  {{end}}
+
+  {{if .Sent}}
+  <div class="mt-5 border-t border-slate-100 pt-3">
+    <h3 class="text-xs uppercase tracking-wide text-slate-500">Attempts</h3>
+    <ul class="mt-2 divide-y divide-slate-100 text-sm">
+      {{range .Sent}}
+      <li class="py-2">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <span>
+            <span class="font-medium">{{.Status}}</span>
+            <span class="text-slate-600">· {{.Variant}} · {{.Recipient}}</span>
+          </span>
+          <span class="text-xs text-slate-500">{{.When}}</span>
+        </div>
+        {{if .Detail}}<p class="mt-1 text-xs {{if .Failed}}text-red-800{{else}}text-slate-500{{end}}">{{.Detail}}</p>{{end}}
+        <p class="mt-1 break-all font-mono text-[11px] text-slate-400">{{.MessageID}}</p>
+      </li>
+      {{end}}
+    </ul>
+    <p class="mt-2 text-xs text-slate-500">
+      "Accepted by the mail server" means the server took the message. It does not mean it
+      reached the inbox; a bounce will appear as a failed attempt if one comes back.
+    </p>
+  </div>
+  {{end}}
+</section>
+{{end}}
+{{end}}
+
 <section class="mt-6 rounded-lg border border-slate-200 bg-white p-5">
   <h2 class="text-lg font-semibold tracking-tight">What the document says</h2>
   <p class="mt-1 text-sm text-slate-600">

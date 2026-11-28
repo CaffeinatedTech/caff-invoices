@@ -375,6 +375,12 @@ type invoiceDetailPage struct {
 	// DocumentHistory is every stored rendering, newest version first, so a
 	// re-render is visibly additive rather than a replacement (F9.1).
 	DocumentHistory []storedDocument
+	// Email is the send panel (M7, F10.1): what would be sent, whether it may be, and
+	// every attempt so far.
+	Email *emailSection
+	// HardBounceReason is carried from a refused send so the warning on the page is the
+	// actual diagnostic, not a paraphrase (F10.8).
+	HardBounceReason string
 }
 
 // storedDocument is the view of one stored rendering. It carries the formatted
@@ -444,6 +450,7 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.loadDocumentHistory(r, inv, &model)
+	s.loadEmailSection(r, inv, &model)
 
 	switch r.URL.Query().Get("msg") {
 	case "issued":
@@ -455,7 +462,9 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 	case "updated":
 		model.Message = "Draft saved."
 	case "rendered":
-		model.Message = fmt.Sprintf("Document rendered. The previous version is kept, so nothing already emailed was replaced.")
+		model.Message = "Document rendered. The previous version is kept, so nothing already emailed was replaced."
+	case "unchanged":
+		model.Message = "Nothing to render: the stored document is already what the invoice produces now. No new version was added."
 	}
 	switch r.URL.Query().Get("err") {
 	case "not-draft":
@@ -476,6 +485,24 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 		model.Error = "That document could not be rendered. The reason is in the server log; the invoice is unchanged."
 	case "not-issued":
 		model.Error = "A draft has no document. Issue the invoice first."
+	case "voided":
+		model.Error = "That invoice is voided, so its document is fixed at what was sent. To correct it, issue a new invoice."
+	case "suppressed":
+		model.Error = "That address asked not to be emailed, so nothing was queued. Clear the suppression in Settings if the customer now wants invoices by email."
+	case "hard-bounce":
+		model.Error = "Nothing was queued: a previous send to this address hard-bounced. Confirm the address with the customer, then send with the override."
+		model.HardBounceReason = r.URL.Query().Get("reason")
+	case "no-address":
+		model.Error = "That customer has no billing email address, so there is nothing to send. Add one on the customer first."
+	case "not-sendable":
+		model.Error = "That invoice cannot be emailed: a draft has no document, and a voided invoice is not payable."
+	case "preview-failed":
+		model.Error = "The message could not be built for a preview. The reason is in the server log; nothing was queued."
+	case "smtp-unconfigured":
+		model.Error = "Email is not configured on this server, so nothing can be sent. Set the CAFF_SMTP_* variables and restart."
+	}
+	if r.URL.Query().Get("msg") == "email-queued" {
+		model.Message = "Queued. The worker sends it from here, and the attempt appears below with whether the mail server accepted it."
 	}
 	s.renderPage(w, r, "invoice_detail.html", http.StatusOK, model)
 }
@@ -706,6 +733,18 @@ func (s *Server) handleInvoiceRerender(w http.ResponseWriter, r *http.Request) {
 		s.redirectInvoiceError(w, r, id, "not-issued")
 		return
 	}
+	// A voided invoice keeps the document it was issued with (it is the evidence of what was
+	// sent) and must never acquire a newer one: the correction for a withdrawn invoice is a
+	// void and a reissue with a new number (AGENTS.md 3). The store refuses this too; this
+	// check exists so the answer is a sentence rather than an error page.
+	//
+	// Found by the independent M6 review, which voided an invoice and then re-rendered it
+	// with GST registered: it produced a downloadable "Tax invoice" v2 on a withdrawn
+	// invoice.
+	if inv.IsVoid() {
+		s.redirectInvoiceError(w, r, id, "voided")
+		return
+	}
 
 	// Whether a re-render is needed is decided by the content, not by a version
 	// number. The store is idempotent on the bytes: if rendering now produces the
@@ -722,7 +761,20 @@ func (s *Server) handleInvoiceRerender(w http.ResponseWriter, r *http.Request) {
 	stored, err := s.renderAndStoreDocument(r.Context(), inv)
 	switch {
 	case errors.Is(err, store.ErrDocumentExists):
-		s.redirectIssue(w, r, id, "rendered")
+		// Nothing was written: the current document already *is* what this render would
+		// produce. Saying "rendered, the previous version is kept" would be false, so the
+		// page says the truthful thing instead.
+		if aerr := store.Audited(r.Context(), s.st.DB(), "invoice", id, "document-render-skipped",
+			fmt.Sprintf("v%d is already current", stored.Version)); aerr != nil {
+			s.logger.WarnContext(r.Context(), "audit the skipped render", "err", aerr)
+		}
+		s.redirectIssue(w, r, id, "unchanged")
+		return
+	case errors.Is(err, store.ErrInvoiceVoided):
+		s.redirectInvoiceError(w, r, id, "voided")
+		return
+	case errors.Is(err, store.ErrInvoiceNotIssued):
+		s.redirectInvoiceError(w, r, id, "not-issued")
 		return
 	case err != nil:
 		s.logger.ErrorContext(r.Context(), "re-render the invoice document", "invoice", id, "err", err)
@@ -753,6 +805,12 @@ func (s *Server) loadDocument(r *http.Request, id int64) (store.InvoiceDocument,
 	}
 	version, err := strconv.Atoi(raw)
 	if err != nil || version < 1 {
+		// A malformed ?version= still has a document to deliver, so it serves the current
+		// one — but it says so in the log. The independent M6 review's F3: serving current
+		// silently makes a link that said `?version=abc` indistinguishable from one that
+		// said nothing, which defeats the parameter's forensic purpose.
+		s.logger.InfoContext(r.Context(), "invoice document: unparseable version, serving the current document",
+			"invoice", id, "version", raw)
 		return store.CurrentDocument(r.Context(), s.st.DB(), id)
 	}
 	return store.DocumentAtVersion(r.Context(), s.st.DB(), id, version)

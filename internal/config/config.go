@@ -36,6 +36,7 @@ const (
 	envSMTPPass         = "CAFF_SMTP_PASS"
 	envSMTPFrom         = "CAFF_SMTP_FROM"
 	envSMTPEnvelopeFrom = "CAFF_SMTP_ENVELOPE_FROM"
+	envSMTPReplyTo      = "CAFF_SMTP_REPLY_TO"
 
 	envBounceIMAPHost    = "CAFF_BOUNCE_IMAP_HOST"
 	envBounceIMAPPort    = "CAFF_BOUNCE_IMAP_PORT"
@@ -133,6 +134,11 @@ type SMTP struct {
 	// the transport use From's address. A display name in MAIL FROM is invalid
 	// SMTP, so this one is deliberately reduced.
 	EnvelopeFrom string
+	// ReplyTo is the monitored mailbox a customer's reply goes to (F10.4). It is a
+	// full mailbox with the business display name, because a reply addressed to a
+	// person reads better than a bare address. It defaults to the business email,
+	// which is the address the owner already reads.
+	ReplyTo string
 }
 
 // BounceIMAP is the mailbox polled for delivery-status notifications. Empty
@@ -402,6 +408,11 @@ func (l *loader) smtp() SMTP {
 	s.Pass = l.secret(envSMTPPass)
 	s.From = l.mailbox(envSMTPFrom)
 	s.EnvelopeFrom = l.address(envSMTPEnvelopeFrom)
+	// ReplyTo defaults to the business email: the invoice's sender address is a
+	// send-only mailbox, and a customer replying to it would otherwise go nowhere.
+	// It is read even when SMTP is unconfigured so the value is available to a
+	// preview.
+	s.ReplyTo = l.optional(envSMTPReplyTo, "")
 	if s.Host == "" {
 		return SMTP{}
 	}
@@ -418,6 +429,25 @@ func (l *loader) smtp() SMTP {
 		l.failf(envSMTPFrom, "required when %s is set", envSMTPHost)
 	}
 	return s
+}
+
+// ReplyToMailbox resolves the Reply-To, defaulting to the business email. It is a
+// method rather than a field assignment in Load because the default depends on which
+// of two optional values the operator set, and computing it in one place keeps the
+// mail path from having the same fallback twice.
+func (c Config) ReplyToMailbox() string {
+	if r := strings.TrimSpace(c.SMTP.ReplyTo); r != "" {
+		return r
+	}
+	if e := strings.TrimSpace(c.Business.Email); e != "" {
+		// Prefer the business name as the display name, since the business email is a
+		// bare address.
+		if name := strings.TrimSpace(c.Business.Name); name != "" && !strings.ContainsAny(name, `"<>,;:\`) {
+			return `"` + name + `" <` + e + `>`
+		}
+		return e
+	}
+	return ""
 }
 
 func (l *loader) bounceIMAP() BounceIMAP {

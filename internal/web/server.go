@@ -13,6 +13,7 @@ import (
 	"github.com/CaffeinatedTech/caff-invoices/internal/auth"
 	"github.com/CaffeinatedTech/caff-invoices/internal/health"
 	"github.com/CaffeinatedTech/caff-invoices/internal/invoice"
+	"github.com/CaffeinatedTech/caff-invoices/internal/mail"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 	webassets "github.com/CaffeinatedTech/caff-invoices/web"
 )
@@ -83,7 +84,13 @@ type Server struct {
 	// allocator hands out invoice numbers. It is built once at startup and shared,
 	// because it remembers every number this process has issued (F4.8).
 	allocator *invoice.Allocator
-	handler   http.Handler
+	// sender queues invoice email (M7). It is nil when the process has no mail
+	// configured, and the invoice screen says so rather than offering a dead button.
+	sender *mail.Sender
+	// mailer is the seam the handlers use for queueing, so a test can drive the panel
+	// without an SMTP server. It is the same object as sender in production.
+	mailer  mailer
+	handler http.Handler
 }
 
 // sessionTTLs is what the cookie sizing and the auth service agree on.
@@ -112,6 +119,10 @@ type Deps struct {
 	// Sequencer is the invoice-number source (ADR-007). It is injected so the
 	// allocator is built here rather than the web package reaching for SQL.
 	Sequencer invoice.Sequencer
+	// Sender queues invoice email (M7). Nil means mail is not configured in this
+	// process: the invoice screen shows the SMTP preflight warning and refuses to
+	// queue, rather than failing at a click.
+	Sender *mail.Sender
 }
 
 // New builds a Server and its routing table.
@@ -155,6 +166,10 @@ func New(deps Deps) (*Server, error) {
 		turnstile: deps.Turnstile,
 	}
 	s.allocator = alloc
+	s.sender = deps.Sender
+	if deps.Sender != nil {
+		s.mailer = deps.Sender
+	}
 	s.handler = s.routes(staticFS)
 	return s, nil
 }
@@ -225,10 +240,17 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("GET /invoices/{id}/document.pdf", s.handleInvoiceDocumentDownload)
 	// Re-render appends a new generator version (F9.1), so it writes and is a POST.
 	mux.HandleFunc("POST /invoices/{id}/document", s.handleInvoiceRerender)
+	// Email (M7, F10). Queueing is a POST (it causes an outward action); the preview is
+	// a GET because it builds a message and sends nothing.
+	mux.HandleFunc("POST /invoices/{id}/email", s.handleInvoiceEmail)
+	mux.HandleFunc("GET /invoices/{id}/email/preview", s.handleInvoiceEmailPreview)
 	mux.HandleFunc("POST /invoices/totals", s.handleInvoiceTotals)
 
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("GET /settings/sessions", s.handleSessions)
+	mux.HandleFunc("GET /settings/suppressions", s.handleSuppressions)
+	mux.HandleFunc("POST /settings/suppressions", s.handleSuppressionAdd)
+	mux.HandleFunc("POST /settings/suppressions/{id}/clear", s.handleSuppressionClear)
 	mux.HandleFunc("POST /settings/sessions/{id}/revoke", s.handleRevokeSession)
 	mux.HandleFunc("POST /settings/password", s.handleChangePassword)
 	mux.HandleFunc("POST /settings/2fa/enable", s.handleEnable2FA)

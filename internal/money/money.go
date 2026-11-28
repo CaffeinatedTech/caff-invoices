@@ -37,6 +37,11 @@ func (a Cents) IsZero() bool { return a == 0 }
 // overpayment.
 func (a Cents) IsNegative() bool { return a < 0 }
 
+// IsPositive reports whether a is greater than zero. It exists so a caller cannot
+// write `!a.IsZero()` and silently treat an overpayment's negative outstanding as
+// money still owed: the two questions are different, and the names say which.
+func (a Cents) IsPositive() bool { return a > 0 }
+
 // Compare returns -1 if a < b, 0 if a == b and 1 if a > b, matching
 // cmp.Compare's sign convention.
 func (a Cents) Compare(b Cents) int {
