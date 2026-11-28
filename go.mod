@@ -4,6 +4,7 @@ go 1.27
 
 require (
 	github.com/ncruces/go-sqlite3 v0.38.1
+	github.com/phpdave11/gofpdf v1.4.3
 	golang.org/x/crypto v0.59.0
 	golang.org/x/term v0.48.0
 )

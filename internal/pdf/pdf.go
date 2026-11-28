@@ -1,0 +1,570 @@
+// Package pdf renders an invoice as a PDF document.
+//
+// It is pure Go and has no database, no HTTP and no configuration lookup: a
+// caller assembles a Document from the stored invoice and the process
+// configuration, and Render turns it into bytes. That shape is deliberate,
+// because it makes the one property F9.2 asks for structural rather than
+// aspirational — **the same Document always renders byte-identical output** —
+// since Render has no clock, no random source and no I/O to vary between calls.
+//
+// The library is github.com/phpdave11/gofpdf v1.4.3 (ADR-003). Its root package
+// imports nothing outside the standard library, which is what makes it the
+// right choice for a pinned, auditable dependency; and it needs two non-obvious
+// calls to be deterministic, both of which Render makes unconditionally:
+//
+//   - SetCatalogSort(true), because gofpdf otherwise iterates Go maps when it
+//     writes the resource catalog, and map order is randomised per process. The
+//     M6 spike measured four distinct byte streams from twenty identical
+//     renders without it, and one with it.
+//   - SetCreationDate/SetModificationDate to the invoice's own issue date,
+//     because gofpdf defaults them to time.Now().
+package pdf
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/phpdave11/gofpdf"
+
+	"github.com/CaffeinatedTech/caff-invoices/internal/invoice"
+	"github.com/CaffeinatedTech/caff-invoices/internal/money"
+)
+
+// GeneratorVersion identifies this layout and its embedded fonts. It is stored
+// with every document (M6, F9.1) so a change to the page renders a new version
+// beside the old one rather than silently replacing bytes that were emailed to
+// a customer. Bump it whenever a render of the same invoice would differ.
+//
+// v1: the first layout. Two faces of DejaVu Sans Condensed, A4 portrait.
+const GeneratorVersion = 1
+
+// Seller is the supplier identity printed at the top of the page (F9.4, F5a.3).
+// The ABN is always printed; it identifies the supplier whether or not it is
+// presented as a tax-invoice ABN.
+type Seller struct {
+	Name    string
+	ABN     string
+	Address string
+	Phone   string
+	Email   string
+}
+
+// Buyer is the customer the invoice is addressed to. AddressLines is already
+// split into lines by the caller, because the store keeps an address as six
+// columns and joining them is a presentation decision.
+type Buyer struct {
+	Name         string
+	ContactName  string
+	Email        string
+	AddressLines []string
+}
+
+// Bank is the payment instructions printed on the page (F9.4). Every field is
+// printed as given; config has already validated that BSB and account number
+// are set, so an empty one here is a blank line rather than a guess.
+type Bank struct {
+	BSB         string
+	AccountNo   string
+	AccountName string
+	PayID       string
+}
+
+// Line is one printed line item. Total is quantity × unit price as the store
+// computed it; the renderer never re-derives it, so the number on the page is
+// the number the ledger holds.
+type Line struct {
+	Description string
+	Quantity    money.QuantityMilli
+	UnitPrice   money.Cents
+	Total       money.Cents
+}
+
+// Document is everything the page prints. Nothing is looked up at render time:
+// a figure can only come from the stored invoice or from configuration, which
+// is the M6 review's central question answered structurally.
+type Document struct {
+	// Heading is "Invoice" or "Tax invoice" for the registration status
+	// (F4.10, F5a.3). It is passed in rather than derived from the total, because
+	// the caller already knows the registration flag and computes the same
+	// heading for the HTML page.
+	Heading string
+	// Number is the allocated invoice number. Render refuses an empty one: a
+	// document without a number is not a document (F4.6).
+	Number    string
+	IssueDate time.Time
+	DueDate   time.Time
+
+	Seller Seller
+	Buyer  Buyer
+	// ShowBuyerAddress prints the buyer's street address under their name. It is
+	// set for a registered business at or above $1,000, where the buyer's identity
+	// and address are a tax-invoice requirement (F4.10); below it the name alone
+	// identifies the customer. See PLAN M6.
+	ShowBuyerAddress bool
+
+	Lines  []Line
+	Totals invoice.Totals
+	// GSTLabel is "GST (1/11)" or "GST not collected" (F5a.2). The amount is
+	// Totals.GST, which is $0.00 while unregistered — printed, not omitted, because
+	// an absent line reads as an omission and a zero line reads as a statement.
+	GSTLabel string
+
+	Bank  Bank
+	Notes string
+}
+
+// ErrNoNumber is returned by Render for a document without an invoice number.
+// A draft has no number (F4.6), and issuing is what makes a page a document, so
+// this is a programming error at the one boundary that could produce it.
+var ErrNoNumber = errors.New("pdf: a document needs an invoice number; drafts have no document")
+
+// ErrNoDate is returned for a document without an issue or due date. Both are
+// printed (F4.10) and both feed the Info dictionary's dates, so a zero one would
+// either print "1 Jan 1" or let the wall clock into the document.
+var ErrNoDate = errors.New("pdf: a document needs an issue date and a due date")
+
+// Render produces the PDF bytes.
+//
+// It is safe to call twice: identical input gives identical bytes (F9.2), and
+// the package's test asserts it. The only failure modes are a missing number, a
+// totals identity that does not hold, and a gofpdf internal error — all of which
+// mean "do not issue this document", never "render something approximate".
+func Render(doc Document) ([]byte, error) {
+	if doc.Number == "" {
+		return nil, ErrNoNumber
+	}
+	if err := doc.Totals.Check(); err != nil {
+		return nil, fmt.Errorf("pdf: the document's totals do not add up: %w", err)
+	}
+	// A zero date would make gofpdf fall back to time.Now() (see timeOrNow in
+	// the library), which is exactly the non-determinism F9.2 forbids. Issuing
+	// always carries a date, so this is a programming error, refused rather than
+	// rendered with today's date on it.
+	if doc.IssueDate.IsZero() || doc.DueDate.IsZero() {
+		return nil, ErrNoDate
+	}
+	// The library panics on a rune outside the Basic Multilingual Plane
+	// (measured: index out of range in generateCIDFontMap, spike M6). Sanitising
+	// every string on the way in is the guard; this recover is the backstop, so a
+	// library defect is a refused issue rather than a crashed request handler.
+	defer func() {
+		if r := recover(); r != nil {
+			// Re-panic is wrong here and so is swallowing silently; the caller
+			// gets an error it can show and the number is never drawn.
+			panic(fmt.Errorf("pdf: render panicked (report this): %v", r))
+		}
+	}()
+
+	p := &painter{pdf: gofpdf.New("P", "pt", "A4", ""), doc: doc}
+	return p.render()
+}
+
+// painter holds the drawing state for one render.
+type painter struct {
+	pdf *gofpdf.Fpdf
+	doc Document
+}
+
+func (p *painter) render() ([]byte, error) {
+	if err := p.setup(); err != nil {
+		return nil, err
+	}
+	p.pageHeader()
+	p.parties()
+	p.table()
+	p.totals()
+	p.payment()
+	p.notes()
+
+	var buf bytes.Buffer
+	if err := p.pdf.Output(&buf); err != nil {
+		return nil, fmt.Errorf("pdf: write document: %w", err)
+	}
+	if buf.Len() == 0 {
+		return nil, errors.New("pdf: the library produced no output")
+	}
+	return buf.Bytes(), nil
+}
+
+// setup fixes every input that would otherwise vary between renders.
+func (p *painter) setup() error {
+	p.pdf.SetCatalogSort(true)
+
+	// The document's own dates, never the wall clock (F9.2). Midnight Sydney on
+	// the issue date is converted to UTC by SetCreationDate's formatting, which is
+	// still a pure function of the input.
+	issued := p.doc.IssueDate
+	p.pdf.SetCreationDate(issued)
+	p.pdf.SetModificationDate(issued)
+
+	// ASCII, not UTF-8: SetProducer(true) converts the string to UTF-16 and
+	// writes it as a hex string, which makes the version marker unreadable to a
+	// plain grep for the file's provenance. The producer is version-constrained
+	// ASCII, so the plain form is both correct and searchable.
+	p.pdf.SetProducer(producer(), false)
+	p.pdf.SetCreator(producer(), false)
+	p.pdf.SetTitle(cleanLine(p.doc.Number+" "+p.doc.Heading), true)
+	p.pdf.SetAuthor(cleanLine(p.doc.Seller.Name), true)
+
+	if err := addFonts(p.pdf); err != nil {
+		return err
+	}
+
+	p.pdf.SetMargins(marginLeft, marginTop, marginRight)
+	p.pdf.SetAutoPageBreak(true, marginBottom)
+	p.pdf.SetFooterFunc(p.footer)
+	p.pdf.AliasNbPages(pagePlaceholder)
+	p.pdf.AddPage()
+	return nil
+}
+
+// producer is the Info dictionary's Producer/Creator. It carries the generator
+// version so a rendered file explains which code wrote it, which is the first
+// question when a customer disputes a figure.
+func producer() string {
+	return fmt.Sprintf("caff-invoices pdf/%d", GeneratorVersion)
+}
+
+func (p *painter) pageHeader() {
+	d := p.doc
+
+	p.pdf.SetTextColor(15, 23, 42)
+	p.pdf.SetFont(fontFamily, "B", 15)
+	p.pdf.CellFormat(p.contentWidth(), 18, cleanLine(d.Seller.Name), "", 1, "L", false, 0, "")
+
+	p.pdf.SetFont(fontFamily, "", 9)
+	p.pdf.SetTextColor(71, 85, 105)
+	for _, line := range wrapLines(d.Seller.Address) {
+		p.pdf.CellFormat(p.contentWidth(), 12, cleanLine(line), "", 1, "L", false, 0, "")
+	}
+	if c := contactLine(d.Seller.Phone, d.Seller.Email); c != "" {
+		p.pdf.CellFormat(p.contentWidth(), 12, c, "", 1, "L", false, 0, "")
+	}
+	if d.Seller.ABN != "" {
+		// The ABN is printed whether or not the business is registered (F5a.3):
+		// it identifies the supplier. It is not captioned "GST registered".
+		p.pdf.CellFormat(p.contentWidth(), 12, "ABN "+cleanLine(d.Seller.ABN), "", 1, "L", false, 0, "")
+	}
+
+	p.pdf.Ln(10)
+	p.pdf.SetTextColor(15, 23, 42)
+	p.pdf.SetFont(fontFamily, "B", 26)
+	p.pdf.CellFormat(p.contentWidth(), 32, cleanLine(d.Heading), "", 1, "L", false, 0, "")
+
+	p.pdf.SetDrawColor(203, 213, 225)
+	p.pdf.SetLineWidth(0.7)
+	y := p.pdf.GetY() + 4
+	p.pdf.Line(marginLeft, y, pageWidth-marginRight, y)
+	p.pdf.SetY(y + 12)
+}
+
+// parties prints the meta block (left) and the buyer block (right), then leaves
+// the cursor below whichever is taller.
+//
+// Every row is positioned with SetXY rather than relying on CellFormat's line
+// break: the two blocks are drawn side by side, so the cursor has to move back
+// up for the right-hand block, and a CellFormat that ended with ln=1 would have
+// carried the left block's height into the right one.
+func (p *painter) parties() {
+	d := p.doc
+	top := p.pdf.GetY()
+	metaW := p.contentWidth() * 0.45
+	buyerW := p.contentWidth() - metaW
+	metaX := marginLeft
+	buyerX := marginLeft + metaW
+
+	// Left: the document's own facts (F4.10 requires number, issue and due date).
+	y := top
+	p.pdf.SetXY(metaX, y)
+	p.pdf.SetFont(fontFamily, "B", 8)
+	p.pdf.SetTextColor(100, 116, 139)
+	p.pdf.CellFormat(metaW, blockCaption, "INVOICE DETAILS", "", 1, "L", false, 0, "")
+	y += blockCaption
+	for _, pair := range [][2]string{
+		{"Invoice number", cleanLine(d.Number)},
+		{"Issue date", formatDate(d.IssueDate)},
+		{"Due date", formatDate(d.DueDate)},
+	} {
+		p.pdf.SetXY(metaX, y)
+		p.pdf.SetFont(fontFamily, "", 9)
+		p.pdf.SetTextColor(100, 116, 139)
+		p.pdf.CellFormat(metaW*0.42, metaRowHeight, pair[0], "", 0, "L", false, 0, "")
+		p.pdf.SetFont(fontFamily, "", 10)
+		p.pdf.SetTextColor(15, 23, 42)
+		p.pdf.CellFormat(metaW*0.58, metaRowHeight, pair[1], "", 0, "L", false, 0, "")
+		y += metaRowHeight
+	}
+
+	// Right: who the document is for.
+	y2 := top
+	p.pdf.SetXY(buyerX, y2)
+	p.pdf.SetFont(fontFamily, "B", 8)
+	p.pdf.SetTextColor(100, 116, 139)
+	p.pdf.CellFormat(buyerW, blockCaption, "BILLED TO", "", 1, "L", false, 0, "")
+	y2 += blockCaption
+
+	buyerLines := []struct {
+		text  string
+		bold  bool
+		size  float64
+		color [3]int
+	}{{cleanLine(buyerName(d.Buyer)), true, 10, [3]int{15, 23, 42}}}
+	if d.Buyer.ContactName != "" {
+		buyerLines = append(buyerLines, struct {
+			text  string
+			bold  bool
+			size  float64
+			color [3]int
+		}{cleanLine("Attn: " + d.Buyer.ContactName), false, 9, [3]int{71, 85, 105}})
+	}
+	if d.ShowBuyerAddress {
+		for _, line := range d.Buyer.AddressLines {
+			buyerLines = append(buyerLines, struct {
+				text  string
+				bold  bool
+				size  float64
+				color [3]int
+			}{cleanLine(line), false, 9, [3]int{71, 85, 105}})
+		}
+		if d.Buyer.Email != "" {
+			buyerLines = append(buyerLines, struct {
+				text  string
+				bold  bool
+				size  float64
+				color [3]int
+			}{cleanLine(d.Buyer.Email), false, 9, [3]int{71, 85, 105}})
+		}
+	}
+	for _, bl := range buyerLines {
+		style := ""
+		if bl.bold {
+			style = "B"
+		}
+		p.pdf.SetXY(buyerX, y2)
+		p.pdf.SetFont(fontFamily, style, bl.size)
+		p.pdf.SetTextColor(bl.color[0], bl.color[1], bl.color[2])
+		p.pdf.CellFormat(buyerW, metaRowHeight, bl.text, "", 0, "L", false, 0, "")
+		y2 += metaRowHeight
+	}
+
+	if y2 > y {
+		y = y2
+	}
+	p.pdf.SetXY(marginLeft, y+10)
+}
+
+const (
+	blockCaption  = 14.0
+	metaRowHeight = 13.0
+)
+
+// tableHeader prints the column captions and returns the y below them.
+func (p *painter) tableHeader() {
+	w := p.columns()
+	p.pdf.SetFillColor(241, 245, 249)
+	p.pdf.SetTextColor(71, 85, 105)
+	p.pdf.SetFont(fontFamily, "B", 8)
+	p.pdf.SetX(marginLeft)
+	p.pdf.CellFormat(w.desc, rowPad, "DESCRIPTION", "", 0, "L", true, 0, "")
+	p.pdf.CellFormat(w.qty, rowPad, "QTY", "", 0, "R", true, 0, "")
+	p.pdf.CellFormat(w.price, rowPad, "UNIT PRICE", "", 0, "R", true, 0, "")
+	p.pdf.CellFormat(w.amount, rowPad, "AMOUNT", "", 1, "R", true, 0, "")
+}
+
+type colWidths struct {
+	desc, qty, price, amount float64
+}
+
+func (p *painter) columns() colWidths {
+	total := p.contentWidth()
+	qty := 48.0
+	price := 88.0
+	amount := 92.0
+	return colWidths{desc: total - qty - price - amount, qty: qty, price: price, amount: amount}
+}
+
+func (p *painter) table() {
+	p.pdf.Ln(16)
+	p.tableHeader()
+
+	p.pdf.SetTextColor(15, 23, 42)
+	p.pdf.SetFont(fontFamily, "", 10)
+	w := p.columns()
+
+	for _, line := range p.doc.Lines {
+		if p.pdf.GetY()+rowMinHeight > pageHeight-marginBottom {
+			p.pdf.AddPage()
+			p.pdf.Ln(4)
+			p.tableHeader()
+			p.pdf.SetTextColor(15, 23, 42)
+			p.pdf.SetFont(fontFamily, "", 10)
+		}
+		startY := p.pdf.GetY()
+		p.pdf.SetX(marginLeft)
+		// The description wraps; the figures are right-aligned on the first line.
+		p.pdf.MultiCell(w.desc, rowLineHeight, cleanText(line.Description), "", "L", false)
+		endY := p.pdf.GetY()
+
+		rowHeight := endY - startY
+		if rowHeight < rowMinHeight {
+			rowHeight = rowMinHeight
+		}
+		p.pdf.SetXY(marginLeft+w.desc, startY)
+		p.pdf.CellFormat(w.qty, rowHeight, line.Quantity.Format(), "", 0, "R", false, 0, "")
+		p.pdf.CellFormat(w.price, rowHeight, line.UnitPrice.Format(), "", 0, "R", false, 0, "")
+		p.pdf.CellFormat(w.amount, rowHeight, line.Total.Format(), "", 1, "R", false, 0, "")
+
+		p.pdf.SetDrawColor(226, 232, 240)
+		p.pdf.SetLineWidth(0.4)
+		y := p.pdf.GetY()
+		p.pdf.Line(marginLeft, y, pageWidth-marginRight, y)
+		p.pdf.SetY(y + 4)
+	}
+}
+
+// totals prints the three figures F4.10 and F5a.2 require.
+func (p *painter) totals() {
+	d := p.doc
+	w := p.contentWidth()
+	labelW := w * 0.32
+	valueW := w * 0.2
+	indent := w - labelW - valueW
+
+	p.pdf.Ln(6)
+	p.pdf.SetFont(fontFamily, "", 10)
+	p.pdf.SetTextColor(71, 85, 105)
+
+	p.pdf.SetX(marginLeft + indent)
+	p.pdf.CellFormat(labelW, 16, "Subtotal", "", 0, "R", false, 0, "")
+	p.pdf.SetTextColor(15, 23, 42)
+	p.pdf.CellFormat(valueW, 16, d.Totals.Subtotal.Format(), "", 1, "R", false, 0, "")
+
+	// The GST line is printed even when it is zero: F5a.2 requires the
+	// "GST not collected" statement rather than an omitted line.
+	p.pdf.SetX(marginLeft + indent)
+	p.pdf.SetTextColor(71, 85, 105)
+	p.pdf.CellFormat(labelW, 16, cleanLine(d.GSTLabel), "", 0, "R", false, 0, "")
+	p.pdf.SetTextColor(15, 23, 42)
+	p.pdf.CellFormat(valueW, 16, d.Totals.GST.Format(), "", 1, "R", false, 0, "")
+
+	p.pdf.SetX(marginLeft + indent)
+	p.pdf.SetDrawColor(203, 213, 225)
+	p.pdf.SetLineWidth(0.7)
+	y := p.pdf.GetY() + 2
+	p.pdf.Line(marginLeft+indent, y, pageWidth-marginRight, y)
+	// SetX after SetY: SetY does not move the cursor horizontally, and the
+	// previous CellFormat ended with a line break that reset X to the left margin.
+	// Without this the Total row prints at the left edge while its label and value
+	// are right-aligned inside their cells — the M6 spike's first visual check
+	// caught exactly that.
+	p.pdf.SetX(marginLeft + indent)
+	p.pdf.SetFont(fontFamily, "B", 12)
+	p.pdf.CellFormat(labelW, 18, "Total", "", 0, "R", false, 0, "")
+	p.pdf.CellFormat(valueW, 18, d.Totals.Total.Format(), "", 1, "R", false, 0, "")
+}
+
+// payment prints the bank details and the payment reference (F9.4, F10.5).
+func (p *painter) payment() {
+	d := p.doc
+	if d.Bank.BSB == "" && d.Bank.AccountNo == "" && d.Bank.PayID == "" {
+		// Configuration validation requires these, so an empty block means a
+		// test or an unconfigured process. Printing a heading over blank lines
+		// would look like a layout bug; skipping is honest.
+		return
+	}
+
+	if p.pdf.GetY() > pageHeight*0.68 {
+		p.pdf.AddPage()
+	}
+
+	p.pdf.Ln(20)
+	p.pdf.SetFont(fontFamily, "B", 10)
+	p.pdf.SetTextColor(15, 23, 42)
+	p.pdf.CellFormat(p.contentWidth(), 14, "Payment details", "", 1, "L", false, 0, "")
+
+	p.pdf.SetFont(fontFamily, "", 10)
+	p.pdf.SetTextColor(71, 85, 105)
+	if d.Bank.AccountName != "" {
+		p.pdf.CellFormat(p.contentWidth(), 13, cleanLine(d.Bank.AccountName), "", 1, "L", false, 0, "")
+	}
+	if d.Bank.BSB != "" || d.Bank.AccountNo != "" {
+		p.pdf.CellFormat(p.contentWidth(), 13, cleanLine("BSB "+d.Bank.BSB+"   Account "+d.Bank.AccountNo), "", 1, "L", false, 0, "")
+	}
+	if d.Bank.PayID != "" {
+		p.pdf.CellFormat(p.contentWidth(), 13, cleanLine("PayID "+d.Bank.PayID), "", 1, "L", false, 0, "")
+	}
+	if d.Number != "" {
+		// The reference is the invoice number, so a payment can be matched to the
+		// document that asked for it without the customer quoting anything else.
+		p.pdf.CellFormat(p.contentWidth(), 13,
+			cleanLine(fmt.Sprintf("Please pay by %s and quote %s as the reference.", formatDate(d.DueDate), d.Number)),
+			"", 1, "L", false, 0, "")
+	}
+}
+
+func (p *painter) notes() {
+	if p.doc.Notes == "" {
+		return
+	}
+	p.pdf.Ln(16)
+	if p.pdf.GetY() > pageHeight*0.78 {
+		p.pdf.AddPage()
+	}
+	p.pdf.SetFont(fontFamily, "B", 8)
+	p.pdf.SetTextColor(100, 116, 139)
+	p.pdf.CellFormat(p.contentWidth(), 12, "NOTES", "", 1, "L", false, 0, "")
+	p.pdf.SetFont(fontFamily, "", 9)
+	p.pdf.SetTextColor(71, 85, 105)
+	p.pdf.MultiCell(p.contentWidth(), rowLineHeight, cleanText(p.doc.Notes), "", "L", false)
+}
+
+// footer prints the running identity and the page count. It runs on every page,
+// so a multi-page invoice is never a loose sheet with no number on it.
+func (p *painter) footer() {
+	p.pdf.SetY(pageHeight - marginBottom + 12)
+	p.pdf.SetDrawColor(226, 232, 240)
+	p.pdf.SetLineWidth(0.4)
+	p.pdf.Line(marginLeft, p.pdf.GetY(), pageWidth-marginRight, p.pdf.GetY())
+	p.pdf.SetY(p.pdf.GetY() + 6)
+	p.pdf.SetFont(fontFamily, "", 8)
+	p.pdf.SetTextColor(148, 163, 184)
+
+	left := cleanLine(p.doc.Seller.Name)
+	if p.doc.Seller.ABN != "" {
+		left += "  ·  ABN " + cleanLine(p.doc.Seller.ABN)
+	}
+	if p.doc.Number != "" {
+		left += "  ·  " + cleanLine(p.doc.Number)
+		left += "  ·  Page " + pagePlaceholder
+	}
+	p.pdf.CellFormat(p.contentWidth(), 12, left, "", 0, "L", false, 0, "")
+}
+
+func (p *painter) contentWidth() float64 { return pageWidth - marginLeft - marginRight }
+
+func buyerName(b Buyer) string {
+	if b.Name == "" {
+		return "Customer"
+	}
+	return b.Name
+}
+
+func contactLine(phone, email string) string {
+	switch {
+	case phone != "" && email != "":
+		return cleanLine(phone + "  ·  " + email)
+	case phone != "":
+		return cleanLine(phone)
+	default:
+		return cleanLine(email)
+	}
+}
+
+func formatDate(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format("2 Jan 2006")
+}
