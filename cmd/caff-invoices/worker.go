@@ -24,7 +24,9 @@ import (
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/config"
 	"github.com/CaffeinatedTech/caff-invoices/internal/invoice"
+	"github.com/CaffeinatedTech/caff-invoices/internal/invoicedoc"
 	"github.com/CaffeinatedTech/caff-invoices/internal/mail"
+	"github.com/CaffeinatedTech/caff-invoices/internal/pdf"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 	"github.com/CaffeinatedTech/caff-invoices/internal/worker"
 )
@@ -87,9 +89,29 @@ func cmdWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	recurringSender := mail.NewRecurringSender(smtpConfigFrom(cfg))
 
+	// The document renderer, in the generation transaction (M12's P0). The pdf bytes are
+	// produced here because internal/store must not import internal/pdf, and stored through
+	// the same seam so an invoice and its PDF commit together.
+	// It receives the invoice generation just wrote (not an id): reading it back would need a
+	// query, and a pool read inside the write lock cannot see the uncommitted row — that was
+	// the first version of this fix, and the drill showed it failing with "store: not found".
+	renderDoc := func(ctx context.Context, ex store.Execer, inv store.Invoice) error {
+		data, filename, err := invoicedoc.Render(inv, workerIdentity(cfg), cfg.GSTRegistered)
+		if err != nil {
+			return err
+		}
+		_, _, err = store.StoreDocumentIn(ctx, ex, store.DocumentInput{
+			InvoiceID:        inv.ID,
+			GeneratorVersion: pdf.GeneratorVersion,
+			Filename:         filename,
+			Bytes:            data,
+		})
+		return err
+	}
+
 	deps := worker.Deps{Store: st, Sender: sender, Poller: poller, Logger: logger,
 		Intervals: worker.DefaultIntervals(),
-		Allocator: alloc, Recurring: recurringSender}
+		Allocator: alloc, Recurring: recurringSender, RenderDocument: renderDoc}
 	if *interval > 0 {
 		deps.Intervals.EmailQueue = *interval
 	}
@@ -136,6 +158,23 @@ func smtpConfigFrom(cfg config.Config) mail.SMTPConfig {
 		ReplyTo:      cfg.ReplyToMailbox(),
 		Timeout:      30 * time.Second,
 		HELO:         heloName(cfg.BaseURL),
+	}
+}
+
+// workerIdentity maps the configuration to the seller details the renderer prints. It mirrors
+// the web layer's invoiceIdentity, which is the price of the two entry points having separate
+// config structs; the alternative (web importing worker or vice versa) is worse.
+func workerIdentity(cfg config.Config) invoicedoc.Identity {
+	return invoicedoc.Identity{
+		Name:        cfg.Business.Name,
+		ABN:         cfg.Business.ABN,
+		Address:     cfg.Business.Address,
+		Email:       cfg.Business.Email,
+		Phone:       cfg.Business.Phone,
+		BSB:         cfg.Bank.BSB,
+		AccountNo:   cfg.Bank.AccountNo,
+		AccountName: cfg.Bank.AccountName,
+		PayID:       cfg.Bank.PayID,
 	}
 }
 

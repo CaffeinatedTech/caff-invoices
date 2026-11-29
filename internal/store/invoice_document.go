@@ -84,14 +84,53 @@ type DocumentInput struct {
 // A caller that gets ErrDocumentExists should read the stored document with
 // CurrentDocument and use that.
 func StoreDocument(ctx context.Context, db *sql.DB, in DocumentInput) (InvoiceDocument, error) {
+	var (
+		doc        InvoiceDocument
+		existingID int64
+	)
+	err := inTx(ctx, db, func(ex execer) error {
+		var err error
+		doc, existingID, err = StoreDocumentIn(ctx, ex, in)
+		return err
+	})
+	if err != nil {
+		return InvoiceDocument{}, err
+	}
+	if existingID != 0 {
+		// These bytes were already stored (and, if they were superseded, are now current
+		// again). The transaction is committed, so the caller's ErrDocumentExists means
+		// "nothing new was written" and not "nothing happened".
+		stored, _, rerr := DocumentAtVersion(ctx, db, in.InvoiceID, 0)
+		if rerr != nil {
+			return InvoiceDocument{}, rerr
+		}
+		return stored, fmt.Errorf("%w: document v%d is already stored", ErrDocumentExists, stored.Version)
+	}
+	return doc, nil
+}
+
+// StoreDocumentIn is StoreDocument on a caller-supplied transaction seam (M12).
+//
+// It exists so a generated recurring invoice can store its PDF **in the transaction that
+// issues it and queues its email** (F11.7). The M12 review found the gap as a P0: the queue
+// row pointed at no document, the first drain failed permanently, and the failed row then
+// hid the invoice from the "issued but not emailed" list — the milestone's own compensating
+// control, defeated by its own happy path.
+//
+// existing is non-zero when these exact bytes were already stored. StoreDocument reports that
+// as ErrDocumentExists after committing, because the re-mark of an earlier version is a write
+// that must survive; a generation path has just created the invoice, so it cannot be a
+// repeat.
+func StoreDocumentIn(ctx context.Context, ex execer, in DocumentInput) (InvoiceDocument, int64, error) {
+	// The body below is unchanged; only the return values gained the `existing` id.
 	if len(in.Bytes) == 0 {
-		return InvoiceDocument{}, errors.New("store: refusing to store an empty document")
+		return InvoiceDocument{}, 0, errors.New("store: refusing to store an empty document")
 	}
 	if in.GeneratorVersion < 1 {
-		return InvoiceDocument{}, fmt.Errorf("store: generator version %d is not valid", in.GeneratorVersion)
+		return InvoiceDocument{}, 0, fmt.Errorf("store: generator version %d is not valid", in.GeneratorVersion)
 	}
 	if err := checkDocumentFilename(in.Filename); err != nil {
-		return InvoiceDocument{}, err
+		return InvoiceDocument{}, 0, err
 	}
 
 	doc := InvoiceDocument{
@@ -111,7 +150,7 @@ func StoreDocument(ctx context.Context, db *sql.DB, in DocumentInput) (InvoiceDo
 	// undone and "current" stayed on the superseded version.)
 	var existingID int64
 
-	err := inTx(ctx, db, func(ex execer) error {
+	run := func() error {
 		// The invoice must be issued and not voided. Both are read here rather than
 		// trusted from the caller's earlier read, because a handler is not the place an
 		// invariant lives (this file says so at the top, and the independent M6 review
@@ -217,23 +256,13 @@ func StoreDocument(ctx context.Context, db *sql.DB, in DocumentInput) (InvoiceDo
 		}
 		doc.Version = int(nextVersion)
 		return nil
-	})
-	if err != nil {
-		return InvoiceDocument{}, err
 	}
-	if existingID != 0 {
-		// These bytes were already stored (and, if they were superseded, are now current
-		// again). The transaction is committed, so the caller's ErrDocumentExists means
-		// "nothing new was written" and not "nothing happened".
-		stored, _, rerr := DocumentAtVersion(ctx, db, in.InvoiceID, 0)
-		if rerr != nil {
-			return InvoiceDocument{}, rerr
-		}
-		return stored, fmt.Errorf("%w: document v%d is already stored", ErrDocumentExists, stored.Version)
+	if err := run(); err != nil {
+		return InvoiceDocument{}, 0, err
 	}
 	doc.RenderedAt = time.Now()
 	doc.CreatedAt = doc.RenderedAt
-	return doc, nil
+	return doc, existingID, nil
 }
 
 // CurrentDocument reads the document new sends should use: the current row for

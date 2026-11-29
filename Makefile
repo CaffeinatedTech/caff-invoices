@@ -11,7 +11,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 
 TAILWIND ?= tailwindcss
 
-.PHONY: build test vet fmt fmt-check css run dev clean check vuln log-redaction
+.PHONY: build test vet fmt fmt-check css run dev clean check vuln log-redaction at-rest restore-drill
 
 ## build: compile the single binary
 build:
@@ -82,6 +82,16 @@ check: fmt-check css-check vet build test
 ##   attempted send, then grep the log for every secret type. Requires `make build` first.
 log-redaction: build
 	@scripts/log-redaction-drill.sh
+
+## at-rest: M13/S2 proof — scan the database and WAL for a known plaintext marker.
+## restore-drill: M13/F12.5 — seed, back up, destroy, restore, verify with a decrypting read.
+##   Both need `make build` first. They are the executed evidence M13 requires, and both print
+##   what they do NOT prove.
+at-rest: build
+	@scripts/at-rest-proof.sh
+
+restore-drill: build
+	@scripts/restore-drill.sh
 
 ## vuln: govulncheck over the module (S12). Needs the tool installed:
 ##   go install golang.org/x/vuln/cmd/govulncheck@latest

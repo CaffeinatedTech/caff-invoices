@@ -16,126 +16,29 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
-	"github.com/CaffeinatedTech/caff-invoices/internal/invoice"
+	"github.com/CaffeinatedTech/caff-invoices/internal/invoicedoc"
 	"github.com/CaffeinatedTech/caff-invoices/internal/pdf"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 )
 
-// documentFor turns a stored invoice into the printable document.
-//
-// gstRegistered and the business identity come from configuration; every figure
-// and every name comes from inv. Nothing is looked up, which is what makes the
-// document a record of the invoice rather than a second opinion about it.
-func (s *Server) documentFor(inv store.Invoice) pdf.Document {
-	lines := make([]pdf.Line, 0, len(inv.Lines))
-	for _, l := range inv.Lines {
-		lines = append(lines, pdf.Line{
-			Description: l.Description,
-			Quantity:    l.Quantity,
-			UnitPrice:   l.UnitPrice,
-			Total:       l.Total,
-		})
-	}
-
-	return pdf.Document{
-		Heading:   invoice.Heading(s.cfg.GSTRegistered),
-		Number:    inv.Number,
-		IssueDate: inv.IssueDate,
-		DueDate:   inv.DueDate,
-		Seller: pdf.Seller{
-			Name:    s.cfg.Business.Name,
-			ABN:     s.cfg.Business.ABN,
-			Address: s.cfg.Business.Address,
-			Phone:   s.cfg.Business.Phone,
-			Email:   s.cfg.Business.Email,
-		},
-		Buyer:            buyerFrom(inv.Customer),
-		ShowBuyerAddress: inv.BuyerDetailsRequired,
-		Lines:            lines,
-		Totals:           inv.Totals,
-		GSTLabel:         invoice.GSTLabel(s.cfg.GSTRegistered),
-		Bank: pdf.Bank{
-			BSB:         s.cfg.Business.BSB,
-			AccountNo:   s.cfg.Business.AccountNo,
-			AccountName: s.cfg.Business.AccountName,
-			PayID:       s.cfg.Business.PayID,
-		},
-		Notes: inv.Notes,
-	}
-}
-
-// buyerFrom maps the customer's address columns to the lines a printed address
-// uses. The join is here rather than in the PDF layout so an address that only
-// half exists (a suburb and no street) still prints sensibly.
-func buyerFrom(c store.Customer) pdf.Buyer {
-	b := pdf.Buyer{
-		Name:        c.Name,
-		ContactName: c.ContactName,
-		Email:       c.EmailDisplay,
-	}
-	if b.Email == "" {
-		b.Email = c.Email
-	}
-
-	if street := strings.Join(nonEmpty(c.AddressLine1, c.AddressLine2), ", "); street != "" {
-		b.AddressLines = append(b.AddressLines, street)
-	}
-	locality := strings.Join(nonEmpty(c.Suburb, c.State, c.Postcode), " ")
-	if locality != "" {
-		b.AddressLines = append(b.AddressLines, locality)
-	}
-	// Only print a country that is not the default: an Australian customer's
-	// invoice does not need "AU" under their address, and printing it on every
-	// document trains the reader to ignore the line.
-	if c.Country != "" && !strings.EqualFold(c.Country, "AU") {
-		b.AddressLines = append(b.AddressLines, c.Country)
-	}
-	return b
-}
-
-// nonEmpty returns the values that are not blank, in order.
-func nonEmpty(values ...string) []string {
-	out := make([]string, 0, len(values))
-	for _, v := range values {
-		if t := strings.TrimSpace(v); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
 // renderAndStoreDocument renders the invoice's PDF and stores it as the current
-// document. It is called from the issue handler, inside the request that made the
-// invoice immutable, because F9.1's document belongs to the issued invoice.
-//
-// A rendering failure does **not** un-issue the invoice: the number is already
-// allocated and the row is immutable, so rolling that back would either reuse the
-// number or lose the document. The caller reports the failure and offers a
-// re-render, which is exactly what the generator-version key is for.
+// document.
 func (s *Server) renderAndStoreDocument(ctx context.Context, inv store.Invoice) (store.InvoiceDocument, error) {
-	doc := s.documentFor(inv)
-	data, err := pdf.Render(doc)
+	data, filename, err := invoicedoc.Render(inv, s.invoiceIdentity(), s.cfg.GSTRegistered)
 	if err != nil {
-		return store.InvoiceDocument{}, fmt.Errorf("render the document: %w", err)
+		return store.InvoiceDocument{}, err
 	}
 	stored, err := store.StoreDocument(ctx, s.st.DB(), store.DocumentInput{
 		InvoiceID:        inv.ID,
 		GeneratorVersion: pdf.GeneratorVersion,
-		Filename:         pdf.Filename(inv.Number, inv.Customer.Name),
+		Filename:         filename,
 		Bytes:            data,
 	})
 	if errors.Is(err, store.ErrDocumentExists) {
 		// The identical rendering is already stored. The stored copy is the one to use, and
-		// an error would invite a retried request to be treated as a failure.
-		//
-		// The sentinel is returned to the caller rather than swallowed (the independent M6
-		// review's F2). Swallowing it made `handleInvoiceRerender`'s ErrDocumentExists branch
-		// unreachable, so two no-op re-renders wrote two audit rows saying a document was
-		// rendered and told the user "nothing already emailed was replaced" — false for a
-		// request that rendered nothing. The audit log is what settles "what did we send
-		// when"; rows for renders that did not happen are worse than no rows.
+		// an error would invite a retried request to be treated as a failure. The sentinel is
+		// returned to the caller rather than swallowed (the independent M6 review's F2).
 		existing, _, rerr := store.CurrentDocument(ctx, s.st.DB(), inv.ID)
 		if rerr != nil {
 			return store.InvoiceDocument{}, rerr
@@ -143,6 +46,23 @@ func (s *Server) renderAndStoreDocument(ctx context.Context, inv store.Invoice) 
 		return existing, fmt.Errorf("%w: document v%d is already current", store.ErrDocumentExists, existing.Version)
 	}
 	return stored, err
+}
+
+// invoiceIdentity maps the server's configuration to the seller details the renderer prints.
+// It is the one place the two structs meet, so the document and the email cannot disagree
+// about which account number a customer should pay into.
+func (s *Server) invoiceIdentity() invoicedoc.Identity {
+	return invoicedoc.Identity{
+		Name:        s.cfg.Business.Name,
+		ABN:         s.cfg.Business.ABN,
+		Address:     s.cfg.Business.Address,
+		Email:       s.cfg.Business.Email,
+		Phone:       s.cfg.Business.Phone,
+		BSB:         s.cfg.Business.BSB,
+		AccountNo:   s.cfg.Business.AccountNo,
+		AccountName: s.cfg.Business.AccountName,
+		PayID:       s.cfg.Business.PayID,
+	}
 }
 
 // loadDocumentHistory fills the detail page's document fields: the current PDF's

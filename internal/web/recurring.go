@@ -121,8 +121,12 @@ func (s *Server) handleRecurringList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	model := recurringPage{
-		page:             s.shell(r, "Recurring invoices"),
-		SenderConfigured: s.sender == nil || s.sender.SMTPConfigured(),
+		page: s.shell(r, "Recurring invoices"),
+		// True only when a sender exists AND it is configured. The first version wrote
+		// `s.sender == nil || …`, which reported "configured" in exactly the configuration
+		// where the warning matters most, so the banner was suppressed whenever there was no
+		// mail setup at all — found by the M12 review, P2.
+		SenderConfigured: s.sender != nil && s.sender.SMTPConfigured(),
 	}
 	var nextRun time.Time
 	for _, t := range templates {

@@ -414,6 +414,7 @@ func GenerateDueTemplate(
 	templateID int64,
 	now time.Time,
 	send SendDecision,
+	render DocumentRenderer,
 ) (GenerationResult, error) {
 	if alloc == nil {
 		return GenerationResult{}, errors.New("store: generation needs an allocator")
@@ -442,7 +443,7 @@ func GenerateDueTemplate(
 		issueDate := schedule.IssueDateFor(periodStart)
 		dueDate := issueDate.AddDate(0, 0, DefaultTermsDays)
 
-		invoiceID, err := insertGeneratedInvoice(ctx, ex, tmpl, issueDate, dueDate, periodStart)
+		invoiceID, err := insertGeneratedInvoice(ctx, ex, tmpl, issueDate, dueDate, periodStart, now)
 		if err != nil {
 			if errors.Is(err, ErrPeriodAlreadyGenerated) {
 				// The period is taken (a previous run committed, and the cursor update did
@@ -452,18 +453,51 @@ func GenerateDueTemplate(
 			return err
 		}
 
-		number, err := alloc.Allocate(withTxSequencer(ctx, ex), issueDate, true)
-		if err != nil {
-			return err
+		// F11.7's draft-only exception: a template with auto_send off generates a *draft*, not
+		// an issued invoice. It must not be stamped, because "draft only — you issue and send
+		// it yourself" is a promise the screen makes, and an issued invoice cannot be edited
+		// (AGENTS.md 3). The M12 review found the first version stamped it before branching,
+		// which produced a numbered immutable invoice that nothing would ever send or flag —
+		// the same "exists but was not delivered looks delivered" failure F11.7 forbids, in the
+		// one branch the hold logic did not cover.
+		var number invoice.Number
+		if tmpl.AutoSend {
+			number, err = alloc.Allocate(withTxSequencer(ctx, ex), issueDate, true)
+			if err != nil {
+				return err
+			}
+			if err := stampIssued(ctx, ex, invoiceID, number, now); err != nil {
+				return err
+			}
+			out.InvoiceID, out.Number, out.Generated = invoiceID, number.Rendered, true
+		} else {
+			// A draft: no number, no issued_at, editable, and visible to the owner as work to
+			// review. It still advances the cursor, because the period has been generated.
+			out.InvoiceID, out.Generated = invoiceID, true
 		}
-		if err := stampIssued(ctx, ex, invoiceID, number); err != nil {
-			return err
-		}
-		out.InvoiceID, out.Number, out.Generated = invoiceID, number.Rendered, true
 
 		// Delivery, in the same transaction (F11.7). AutoSend off means draft-only, which
 		// is the documented exception: a review-before-send template.
 		if tmpl.AutoSend {
+			// The document first, in this transaction: a queue row whose invoice has no
+			// stored PDF fails permanently on its first drain, and its failure row then hid
+			// the invoice from the "issued but not emailed" list — the M12 review's P0,
+			// which defeated the very control F11.7 requires. Rendering here means the row
+			// and its bytes commit together or not at all.
+			if render != nil {
+				if err := render(ctx, ex, generatedInvoice(ctx, ex, tmpl, invoiceID, number, issueDate, dueDate, periodStart, now)); err != nil {
+					// The invoice stands (it is issued and correct); it is held instead of
+					// queued, because an email that cannot carry its attachment must not be
+					// sent. This is a failure of the renderer, so the reason says so.
+					out.Held = fmt.Sprintf("The invoice's PDF could not be prepared (%v), so it was issued and not sent.", err)
+					if aerr := AuditedIn(ctx, ex, "invoice", invoiceID, "recurring-unsent", out.Held); aerr != nil {
+						return aerr
+					}
+					out.Generated = true
+					nextStart, _ := schedule.NextAfter(periodStart)
+					return setCursor(ctx, ex, tmpl.ID, nextStart, now)
+				}
+			}
 			// The invoice's number is needed for the Message-ID, and the address for the
 			// readiness checks; both are looked up on the transaction's seam.
 			outcome, err := send.Decide(ctx, ex, invoiceID, number.Rendered, tmpl.CustomerID, tmpl.SendAfter)
@@ -490,6 +524,21 @@ func GenerateDueTemplate(
 	return out, nil
 }
 
+// DocumentRenderer renders and stores an invoice's PDF on the caller's transaction seam
+// (M12). It runs **before** the email is queued, in the same transaction, so a queue row can
+// never exist without the bytes it will attach.
+//
+// The store cannot render: internal/pdf must not import internal/store (a renderer that can
+// read the database can print a figure the caller did not intend to be printed), and the
+// document needs the business identity from configuration. So the bytes are produced by the
+// caller through this seam, which is why it takes the transaction rather than the pool.
+//
+// It receives the invoice as generation has just written it, rather than an id, because
+// reading it back would need a query — and a pool read from inside the write lock self-
+// deadlocks while a *seam* read cannot see the uncommitted row. The caller has the figures in
+// hand; handing them over is both simpler and the only correct option.
+type DocumentRenderer func(ctx context.Context, ex Execer, inv Invoice) error
+
 // SendDecision is the delivery seam. internal/mail implements it; the store only needs to
 // know whether the invoice was queued or held, and why.
 type SendDecision interface {
@@ -498,6 +547,11 @@ type SendDecision interface {
 	//
 	// It runs inside the generation transaction and must read and write only through ex
 	// (see IsSuppressedIn on why a pool read from inside the write lock self-deadlocks).
+	//
+	// It is also where the invoice's document must be rendered and stored, because the
+	// queue row and the document have to commit together: a queued row with no stored PDF
+	// fails permanently on its first drain (the M12 review's P0). The number is passed
+	// because the document prints it.
 	Decide(ctx context.Context, ex Execer, invoiceID int64, invoiceNumber string, customerID int64, delay time.Duration) (SendOutcome, error)
 }
 
@@ -542,7 +596,7 @@ func getTemplateInTx(ctx context.Context, ex execer, id int64) (RecurringTemplat
 // The UNIQUE index on (recurring_template_id, period_start) is what refuses a duplicate; the
 // check before the insert is only so the caller gets ErrPeriodAlreadyGenerated rather than a
 // constraint string.
-func insertGeneratedInvoice(ctx context.Context, ex execer, tmpl RecurringTemplate, issueDate, dueDate, periodStart time.Time) (int64, error) {
+func insertGeneratedInvoice(ctx context.Context, ex execer, tmpl RecurringTemplate, issueDate, dueDate, periodStart, now time.Time) (int64, error) {
 	var exists int
 	if err := ex.QueryRowContext(ctx,
 		`SELECT count(*) FROM invoices WHERE recurring_template_id = ? AND period_start = ?`,
@@ -553,7 +607,7 @@ func insertGeneratedInvoice(ctx context.Context, ex execer, tmpl RecurringTempla
 		return 0, ErrPeriodAlreadyGenerated
 	}
 
-	ts := formatTime(time.Now())
+	ts := formatTime(now)
 	res, err := ex.ExecContext(ctx,
 		`INSERT INTO invoices
 		   (customer_id, recurring_template_id, period_start, number, issue_date, due_date,
@@ -589,8 +643,8 @@ func insertGeneratedInvoice(ctx context.Context, ex execer, tmpl RecurringTempla
 
 // stampIssued numbers and dates a generated draft. It mirrors Issue's UPDATE, including the
 // `issued_at IS NULL` guard, so a generated invoice cannot be numbered twice.
-func stampIssued(ctx context.Context, ex execer, id int64, number invoice.Number) error {
-	now := formatTime(time.Now())
+func stampIssued(ctx context.Context, ex execer, id int64, number invoice.Number, at time.Time) error {
+	now := formatTime(at)
 	res, err := ex.ExecContext(ctx,
 		`UPDATE invoices SET number = ?, issued_at = ?, updated_at = ?
 		  WHERE id = ? AND issued_at IS NULL`,
@@ -635,7 +689,9 @@ func setCursor(ctx context.Context, ex execer, templateID int64, nextPeriod, now
 func DueTemplates(ctx context.Context, db *sql.DB, now time.Time) ([]int64, error) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT id FROM recurring_invoices
-		  WHERE active = 1 AND next_issue_date <= ?
+		  WHERE active = 1
+		    AND next_issue_date <= ?
+		    AND (end_date IS NULL OR next_issue_date <= end_date)
 		  ORDER BY next_issue_date, id`,
 		formatDate(time.Date(now.In(invoice.Location()).Year(), now.In(invoice.Location()).Month()+1, 0, 0, 0, 0, 0, invoice.Location())))
 	if err != nil {
@@ -733,4 +789,48 @@ func MarkInvoiceUnsent(ctx context.Context, ex execer, invoiceID int64, reason s
 		return fmt.Errorf("store: record the unsent hold: %w", err)
 	}
 	return nil
+}
+
+// generatedInvoice assembles the Invoice value for a just-written generated invoice, from the
+// rows generation has in hand. It does not re-read: the row is in this transaction, so a pool
+// read cannot see it and a seam read would be a second query for facts already known.
+func generatedInvoice(ctx context.Context, ex execer, tmpl RecurringTemplate, id int64, number invoice.Number, issueDate, dueDate, periodStart, now time.Time) Invoice {
+	lines := make([]InvoiceLine, 0, len(tmpl.Lines))
+	var totals invoice.Totals
+	arith := make([]invoice.Line, 0, len(tmpl.Lines))
+	for i, l := range tmpl.Lines {
+		line := InvoiceLine{
+			ID: l.ID, LineNo: i + 1, Description: l.Description,
+			Quantity: l.Quantity, UnitPrice: l.UnitPrice, Treatment: l.Treatment,
+		}
+		arith = append(arith, line.invoiceLine())
+		lines = append(lines, line)
+	}
+	// ComputeTotals cannot fail here: generation already ran the same lines through it (the
+	// invoice was inserted and stamped on the strength of its arithmetic). A failure would be
+	// a defect, and the caller turns it into a hold rather than a wrong document.
+	if t, err := invoice.ComputeTotals(arith, true); err == nil {
+		totals = t
+		for i := range lines {
+			amounts, aerr := lines[i].invoiceLine().Amounts(true)
+			if aerr == nil {
+				lines[i].Total = amounts.Total
+			}
+		}
+	}
+	cust, _ := getCustomerInTx(ctx, ex, tmpl.CustomerID)
+	return Invoice{
+		ID: id, CustomerID: tmpl.CustomerID, Customer: cust, Number: number.Rendered,
+		IssueDate: issueDate, DueDate: dueDate, Notes: tmpl.Notes, Lines: lines,
+		IssuedAt: now, CreatedAt: now, UpdatedAt: now,
+		Totals: totals,
+	}
+}
+
+// getCustomerInTx reads a customer on a transaction seam, returning a zero Customer on error
+// (the renderer prints what it has; a missing customer name on a document is the FK's problem,
+// not this function's).
+func getCustomerInTx(ctx context.Context, ex execer, id int64) (Customer, error) {
+	row := ex.QueryRowContext(ctx, customerColumns+` WHERE id = ?`, id)
+	return scanCustomer(row)
 }

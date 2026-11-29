@@ -223,3 +223,54 @@ Guidance that keeps this safe:
   delete one specific object.
 - Consider enabling object lock / versioning on the bucket so an accidental `rm` is
   recoverable. That is cheaper than discipline.
+
+---
+
+## Restore drill — RE-EXECUTED 2026-11-29 (M13), as a script
+
+The M1 drill was a manual sequence. M13 makes it repeatable: `scripts/restore-drill.sh`
+(`make restore-drill`) seeds a database **through the HTTP API** — three customers, an issued
+invoice with a stored PDF, and a payment — backs it up with the binary's own subcommand,
+destroys the live copy, restores the archive into a clean directory, and verifies with a
+decrypting read. Observed output:
+
+```
+=== 1. migrate and seed ===                      schema v0 -> v5, account created,
+                                                 customers = 3, invoices = 1,
+                                                 invoice_documents = 1, payments = 1
+=== 2. backup ===
+backup: /tmp/restore-drill/backup/app.db (323584 bytes, mode 0600)
+backup took 0.0146 s
+backup is ciphertext: yes                        grep -a 'CREATE TABLE' found nothing
+=== 3. destroy the live copy ===                 rm -rf live/ — only backup/ and restored/ remain
+=== 4. restore ===                               tar -czf | tar -xzf into restored/
+healthcheck -v → schema_version = 5, all row counts identical, exit 0
+=== 5. a wrong key on the restored file ===
+unhealthy: sqlite3: file is not a database       exit=1
+size before/after: 323584/323584                 nothing was written
+```
+
+What this proves: the backup is a consistent, restorable, keyed copy, the archive round-trips,
+and a wrong key fails closed without touching the file. What it does **not** prove: the live
+StorJ path. There is no bucket and no credentials here; that remains **PENDING OWNER**
+(deployment runbook § G), and `scripts/backup.sh` is still inspection-only for the same reason.
+
+## At-rest proof — EXECUTED 2026-11-29 (M13)
+
+`scripts/at-rest-proof.sh` (`make at-rest`) creates a customer named
+`ZZTOPSECRETCUSTOMERNAME`, stops the server, and scans the database, WAL and SHM for it and for
+schema text:
+
+```
+app.db:        marker absent
+app.db-wal:    absent (checkpointed on clean shutdown)
+app.db-shm:    absent
+app.db: 'CREATE TABLE' absent
+app.db: 'customers' absent
+app.db: 'invoice_sequences' absent
+```
+
+The schema-text scan matters as much as the marker: ciphertext that leaked table names would
+tell an attacker what to look for. Stated in the script's own output, so nobody has to infer it:
+**this does not cover expense receipts** (`<data>/blobs/`, plaintext by decision, S11) and
+**does not cover statement files** (deleted after import, F12.8).

@@ -226,7 +226,7 @@ func TestPauseThroughTheFormStopsGeneration(t *testing.T) {
 	// A paused template generates nothing, a year later.
 	send := &fakeRecurringSender{}
 	res, err := store.GenerateDueTemplate(context.Background(), env.store.DB(), env.allocator, id,
-		time.Now().AddDate(1, 0, 0), send)
+		time.Now().AddDate(1, 0, 0), send, nil)
 	if err != nil {
 		t.Fatalf("GenerateDueTemplate() error = %v", err)
 	}
@@ -264,7 +264,7 @@ func TestHeldInvoiceIsVisibleOnTheInvoicePageAndTheList(t *testing.T) {
 	// Generate with a hold: the customer has no email address, which is the most common real
 	// cause and needs no suppression fixture.
 	res, err := store.GenerateDueTemplate(context.Background(), env.store.DB(), env.allocator,
-		templates[0].ID, time.Now(), &holdingSender{reason: "No billing email address for this customer."})
+		templates[0].ID, time.Now(), &holdingSender{reason: "No billing email address for this customer."}, nil)
 	if err != nil {
 		t.Fatalf("GenerateDueTemplate() error = %v", err)
 	}
@@ -316,6 +316,18 @@ func TestHeldInvoiceIsVisibleOnTheInvoicePageAndTheList(t *testing.T) {
 		t.Fatal(err)
 	} else if reason != "" {
 		t.Errorf("the invoice still looks held (%q) after an email was queued", reason)
+	}
+	// And it leaves BOTH surfaces — the banner and the list. The M12 review found this
+	// property was the sentence a commit message leaned on and nothing asserted: the mutation
+	// that made the list ignore the email row survived the whole suite.
+	if page := env.invoicePage(cookies, res.InvoiceID); strings.Contains(page, "issued but not emailed") {
+		t.Error("the invoice page still shows the not-emailed banner after an email was queued")
+	}
+	if list := env.mustGet(cookies, "/recurring"); strings.Contains(list, "Issued but not emailed") {
+		t.Error("the recurring screen still lists the invoice after an email was queued")
+	}
+	if list := env.mustGet(cookies, "/recurring"); strings.Contains(list, res.Number) {
+		t.Error("the recurring screen still names a now-queued invoice in its held list")
 	}
 }
 
@@ -377,7 +389,7 @@ func TestRecurringTemplatesDoNotChangeIssuedInvoices(t *testing.T) {
 	}
 	id := templates[0].ID
 	res, err := store.GenerateDueTemplate(context.Background(), env.store.DB(), env.allocator, id,
-		time.Now(), &fakeRecurringSender{})
+		time.Now(), &fakeRecurringSender{}, nil)
 	if err != nil || !res.Generated {
 		t.Fatalf("GenerateDueTemplate() = generated %v, %v", res.Generated, err)
 	}
@@ -423,7 +435,7 @@ func TestRecurringGenerationProducesAValidInvoice(t *testing.T) {
 		t.Fatalf("ListRecurringTemplates() = %d, %v", len(templates), err)
 	}
 	res, err := store.GenerateDueTemplate(context.Background(), env.store.DB(), env.allocator,
-		templates[0].ID, time.Now(), &fakeRecurringSender{})
+		templates[0].ID, time.Now(), &fakeRecurringSender{}, nil)
 	if err != nil || !res.Generated {
 		t.Fatalf("GenerateDueTemplate() = generated %v, %v", res.Generated, err)
 	}
@@ -444,5 +456,28 @@ func TestRecurringGenerationProducesAValidInvoice(t *testing.T) {
 	// It is payable: not void, not a draft, and its derived status is issued-ish.
 	if inv.Status == invoice.StatusDraft || inv.Status == invoice.StatusVoid {
 		t.Errorf("status = %s, want a payable status", inv.Status)
+	}
+}
+
+// TestRecurringListWarnsWhenThereIsNoSenderAtAll is the M12 review's P2 banner inversion.
+// `SenderConfigured: s.sender == nil || …` reported "configured" when there was no sender at
+// all, so the "Email is not configured on this server" banner was suppressed in exactly the
+// configuration where it is most true.
+//
+// The harness builds a server with no sender (mail is unconfigured by default in tests), so
+// this asserts the banner appears in that state.
+func TestRecurringListWarnsWhenThereIsNoSenderAtAll(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+	csrf := env.csrfToken(cookies)
+	if rec := env.do(http.MethodPost, "/recurring", recurringFormValues(csrf, cust, "Retainer", "monthly", "1", true), cookies); rec.Code != http.StatusSeeOther {
+		t.Fatalf("create: status = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	body := env.mustGet(cookies, "/recurring")
+	if !strings.Contains(body, "Email is not configured on this server") {
+		t.Error("the warning is missing with no sender configured, which is exactly when it matters")
 	}
 }

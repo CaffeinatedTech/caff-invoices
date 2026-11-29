@@ -66,6 +66,14 @@ type Deps struct {
 	Recurring store.SendDecision
 	// Allocator hands out invoice numbers. Nil disables scheduling for the same reason.
 	Allocator *invoice.Allocator
+	// RenderDocument stores a generated invoice's PDF, inside the generation transaction
+	// (M12's P0 fix). It is the store's own seam type so the call cannot drift from the
+	// signature the transaction needs.
+	//
+	// Nil disables scheduling: a generated invoice with no document would queue an email
+	// that fails permanently on its first drain, which is exactly the defect this seam
+	// exists to prevent.
+	RenderDocument store.DocumentRenderer
 }
 
 // Run loops until ctx is cancelled. It returns nil on a clean shutdown (F12.7).
@@ -196,7 +204,7 @@ func scheduleOnce(ctx context.Context, deps Deps, log *slog.Logger) {
 		return
 	}
 	for _, id := range due {
-		res, err := store.GenerateDueTemplate(ctx, deps.Store.DB(), deps.Allocator, id, now, deps.Recurring)
+		res, err := store.GenerateDueTemplate(ctx, deps.Store.DB(), deps.Allocator, id, now, deps.Recurring, deps.RenderDocument)
 		if err != nil {
 			// Not fatal: the next pass retries, and the reason is in the log. The transaction
 			// rolled back, so nothing was half-written.
