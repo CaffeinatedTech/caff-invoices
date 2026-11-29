@@ -19,6 +19,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -277,4 +278,321 @@ func TestDuplicateCustomerNameWarns(t *testing.T) {
 	if !strings.Contains(body, "warning, not a block") {
 		t.Error("the warning does not say it is advisory")
 	}
+}
+
+// htmxAttrs returns, for every element carrying an hx-post, the swap contract it declares:
+// the target selector, the selector used to pick content out of the response, and the swap
+// style. A triggering element's own hx-target/hx-select override the enclosing form's, which
+// is the rule that made "Add a line" delete the table.
+func htmxAttrs(root *html.Node) []map[string]string {
+	var out []map[string]string
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && attr(n, "hx-post") != "" {
+			out = append(out, map[string]string{
+				"tag":    n.Data,
+				"label":  describeElement(n),
+				"post":   attr(n, "hx-post"),
+				"target": attr(n, "hx-target"),
+				"select": attr(n, "hx-select"),
+				"swap":   attr(n, "hx-swap"),
+			})
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(root)
+	return out
+}
+
+// TestTheRecalculationSwapsTheLinesEditorAndNothingElse is the regression test for the defect
+// the owner hit on 2026-11-29: clicking "Add a line" removed the whole line-item table and
+// left the totals floating where it had been.
+//
+// The cause was a mismatch between what the server returns and what the client selects.
+// /invoices/totals answers with the whole `invoice_lines_editor` block — the table, the
+// datalist and the totals `<dl>` — so a request that selects only `#invoice-totals` gets a
+// bare `<dl>`, and a request whose target is `#invoice-lines` then replaces the table with it.
+// The form declared exactly that pair, and the Add-a-line button inherited the form's
+// `hx-select` while overriding the target.
+//
+// A handler test cannot see this: it POSTs to the handler and inspects the response, which
+// was always correct. The bug lived entirely in the attributes, so the assertion is on the
+// attributes — for every htmx-triggering element on the page, because the next control added
+// to this form will inherit the same rules.
+func TestTheRecalculationSwapsTheLinesEditorAndNothingElse(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	env.seedItem("GATE-01", "Gate frame", money.FromDollars(110))
+
+	body := env.do(http.MethodGet, "/invoices/new", nil, cookies).Body.String()
+	nodes := htmxAttrs(parseHTML(t, body))
+	if len(nodes) == 0 {
+		t.Fatal("no hx-post element on the invoice editor; the recalculation is missing")
+	}
+
+	for _, n := range nodes {
+		if n["post"] != "/invoices/totals" {
+			continue
+		}
+		// The response is the whole editor block, so anything that posts there must select
+		// that block. Selecting a fragment of it is the defect.
+		if got := n["select"]; got != "#invoice-lines" {
+			t.Errorf("%s posts to /invoices/totals with hx-select=%q, want #invoice-lines: "+
+				"the response is the whole lines editor, so selecting anything else swaps "+
+				"a fragment for the table", n["label"], got)
+		}
+		if got := n["target"]; got != "#invoice-lines" {
+			t.Errorf("%s posts to /invoices/totals with hx-target=%q, want #invoice-lines", n["label"], got)
+		}
+	}
+}
+
+// TestTheRecalculationResponseMatchesTheSelection is the other half: the two attributes above
+// are only correct if the handler really does return the block they name. A future handler
+// that trimmed its response to just the totals would leave the page looking unchanged again,
+// and this is the assertion that notices.
+func TestTheRecalculationResponseMatchesTheSelection(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	rec := env.postC("/invoices/totals", url.Values{
+		"customer_id":      {id64(cust)},
+		"issue_date":       {"2026-11-29"},
+		"due_date":         {"2026-12-13"},
+		"line_description": {"Welding"},
+		"line_quantity":    {"2"},
+		"line_unit_price":  {"95.00"},
+		"line_treatment":   {"gst"},
+		"add_line":         {"1"},
+	}, cookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	doc := parseHTML(t, rec.Body.String())
+	block := findByID(doc, "invoice-lines")
+	if block == nil {
+		t.Fatal("the recalculation response has no #invoice-lines, so the hx-select in the template selects nothing")
+	}
+	if findTag(block, "table") == nil {
+		t.Error("the recalculation response's #invoice-lines contains no table: Add a line would still lose the rows")
+	}
+	if findTag(block, "datalist") == nil {
+		t.Error("the recalculation response's #invoice-lines has no datalist: the item picker would vanish on the first edit")
+	}
+	if findByID(block, "invoice-totals") == nil {
+		t.Error("the recalculation response's #invoice-lines has no #invoice-totals")
+	}
+	// Two rows: the one with a value, plus the empty row Add a line asked for.
+	if got := len(findAllTag(block, "textarea")); got != 2 {
+		t.Errorf("line rows = %d, want 2 (the filled row and the new one)", got)
+	}
+}
+
+// describeElement names an element for a failure message: its own text when it is a button
+// (which is what a person would call it), and its tag otherwise. A form has no text of its
+// own worth printing — its descendants' text is the whole page.
+func describeElement(n *html.Node) string {
+	if n.Data == "button" {
+		if t := strings.TrimSpace(textOf(n)); t != "" {
+			return "button " + strconv.Quote(t)
+		}
+	}
+	if id := attr(n, "id"); id != "" {
+		return n.Data + "#" + id
+	}
+	if cls := attr(n, "class"); cls != "" {
+		return n.Data + "." + strings.Fields(cls)[0]
+	}
+	return n.Data
+}
+
+// findByID returns the first element with the given id.
+func findByID(root *html.Node, id string) *html.Node {
+	if root.Type == html.ElementNode && attr(root, "id") == id {
+		return root
+	}
+	for c := root.FirstChild; c != nil; c = c.NextSibling {
+		if n := findByID(c, id); n != nil {
+			return n
+		}
+	}
+	return nil
+}
+
+// findTag returns the first element with the given tag name.
+func findTag(root *html.Node, tag string) *html.Node {
+	if root.Type == html.ElementNode && root.Data == tag {
+		return root
+	}
+	for c := root.FirstChild; c != nil; c = c.NextSibling {
+		if n := findTag(c, tag); n != nil {
+			return n
+		}
+	}
+	return nil
+}
+
+// findAllTag returns every element with the given tag name.
+func findAllTag(root *html.Node, tag string) []*html.Node {
+	var out []*html.Node
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == tag {
+			out = append(out, n)
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(root)
+	return out
+}
+
+// TestLineDescriptionIsAMultilineField pins the owner's 2026-11-29 feedback: a line's
+// description is a textarea, not a single-line input, and the stored newlines come back into
+// it. Both halves matter — the control (so it can be typed in) and the round trip (so what
+// was typed is what is shown). The recurring form is asserted too, because a template's lines
+// become an invoice's (F11.2) and the two forms drifting apart is how a template starts
+// rejecting text an invoice accepts.
+func TestLineDescriptionIsAMultilineField(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+
+	for _, path := range []string{"/invoices/new", "/recurring/new"} {
+		t.Run(path, func(t *testing.T) {
+			doc := parseHTML(t, env.do(http.MethodGet, path, nil, cookies).Body.String())
+			areas := findAllTag(doc, "textarea")
+			var found *html.Node
+			for _, a := range areas {
+				if attr(a, "name") == "line_description" {
+					found = a
+				}
+			}
+			if found == nil {
+				t.Fatalf("%s: no textarea named line_description", path)
+			}
+			if rows := attr(found, "rows"); rows == "" || rows == "1" {
+				t.Errorf("%s: rows = %q, want at least 2 so a two-line description is visible", path, rows)
+			}
+			// An <input> with the same name would shadow the textarea on submit.
+			for _, in := range findAllTag(doc, "input") {
+				if attr(in, "name") == "line_description" {
+					t.Errorf("%s: line_description is also an <input>, so the browser posts it twice", path)
+				}
+			}
+		})
+	}
+}
+
+// TestAStoredMultilineDescriptionRendersIntoTheTextarea: a draft saved with newlines shows
+// them again when reopened, so editing does not silently flatten a description.
+func TestAStoredMultilineDescriptionRendersIntoTheTextarea(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	const desc = "Fabrication of a gate frame, 4.2m\nhot-dip galvanised\ndelivered and installed"
+	rec := env.postC("/invoices", url.Values{
+		"customer_id":      {id64(cust)},
+		"issue_date":       {"2026-11-29"},
+		"due_date":         {"2026-12-13"},
+		"line_description": {desc},
+		"line_quantity":    {"1"},
+		"line_unit_price":  {"95.00"},
+		"line_treatment":   {"gst"},
+	}, cookies)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303 (%s)", rec.Code, rec.Body.String())
+	}
+	id := lastPathID(t, rec.Header().Get("Location"))
+
+	body := env.do(http.MethodGet, "/invoices/"+id64(id)+"/edit", nil, cookies).Body.String()
+	if !strings.Contains(body, desc) {
+		t.Errorf("the stored description's line breaks are not preserved in the editor; body:\n%s", body)
+	}
+	// And the detail page keeps them visible rather than collapsing them to one line.
+	detail := env.do(http.MethodGet, "/invoices/"+id64(id), nil, cookies).Body.String()
+	if !strings.Contains(detail, "whitespace-pre-line") {
+		t.Error("the detail page does not preserve the line's own line breaks")
+	}
+}
+
+// TestTheRecalculationSaysWhereTheCaretGoes covers the cost of swapping the whole lines
+// block: the element the owner was typing in is replaced, so the handler has to name a field
+// to restore. Without it, tabbing out of a description dropped focus to the top of the page
+// (measured: document.activeElement became BODY).
+//
+// The name is also a trust boundary — it is echoed from the request into a `data-focus`
+// attribute — so the handler must accept only names this editor renders, and must not pass
+// an arbitrary posted string through.
+func TestTheRecalculationSaysWhereTheCaretGoes(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	base := url.Values{
+		"customer_id":      {id64(cust)},
+		"issue_date":       {"2026-11-29"},
+		"due_date":         {"2026-12-13"},
+		"line_description": {"Welding"},
+		"line_quantity":    {"1"},
+		"line_unit_price":  {"95.00"},
+		"line_treatment":   {"gst"},
+	}
+
+	t.Run("the changed field is echoed back", func(t *testing.T) {
+		form := cloneValues(base)
+		form.Set("focus_field", "line_unit_price")
+		body := env.postC("/invoices/totals", form, cookies).Body.String()
+		if !strings.Contains(body, `data-focus="line_unit_price"`) {
+			t.Errorf("the response does not name the field that changed; body:\n%s", body)
+		}
+	})
+
+	t.Run("Add a line targets the new row", func(t *testing.T) {
+		form := cloneValues(base)
+		form.Set("add_line", "1")
+		doc := parseHTML(t, env.postC("/invoices/totals", form, cookies).Body.String())
+		block := findByID(doc, "invoice-lines")
+		if block == nil {
+			t.Fatal("no #invoice-lines")
+		}
+		// Two rows, so the caret belongs in the second: index 1 of line_description.
+		if got := attr(block, "data-focus"); got != "line_description" {
+			t.Errorf("data-focus = %q, want line_description", got)
+		}
+		if got := attr(block, "data-focus-index"); got != "1" {
+			t.Errorf("data-focus-index = %q, want 1 (the row that was just added)", got)
+		}
+	})
+
+	t.Run("an arbitrary name is refused", func(t *testing.T) {
+		form := cloneValues(base)
+		form.Set("focus_field", `"><script>alert(1)</script>`)
+		doc := parseHTML(t, env.postC("/invoices/totals", form, cookies).Body.String())
+		block := findByID(doc, "invoice-lines")
+		if block == nil {
+			t.Fatal("no #invoice-lines")
+		}
+		if got := attr(block, "data-focus"); got != "" {
+			t.Errorf("data-focus = %q for an unrecognised field name, want empty", got)
+		}
+	})
+}
+
+// cloneValues copies a url.Values so a subtest cannot mutate another's form.
+func cloneValues(v url.Values) url.Values {
+	out := make(url.Values, len(v))
+	for k, vs := range v {
+		out[k] = append([]string(nil), vs...)
+	}
+	return out
 }

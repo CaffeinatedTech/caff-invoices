@@ -91,7 +91,7 @@
           {{range .Form.Lines}}
           {{$row := .}}
           <tr>
-            <td class="px-3 py-2">
+            <td class="px-3 py-2 align-top">
               <label class="sr-only" for="f_line_{{.Index}}_item_code">Item code</label>
               <input id="f_line_{{.Index}}_item_code" name="line_item_code" value="{{.ItemCode}}"
                      list="item-codes" autocomplete="off" placeholder="Code"
@@ -99,24 +99,26 @@
             </td>
             <td class="px-3 py-2">
               <label class="sr-only" for="f_line_{{.Index}}_description">Description</label>
-              <input id="f_line_{{.Index}}_description" name="line_description" value="{{.Description}}"
-                     {{if .RowError}}aria-invalid="true" aria-describedby="f_line_{{.Index}}_err"{{end}}
-                     class="block w-full rounded-md border border-slate-300 px-2 py-1 text-sm">
+              {{/* The same textarea the invoice editor uses: a template's lines become an
+                   invoice's lines (F11.2), so the control must accept the same text. */}}
+              <textarea id="f_line_{{.Index}}_description" name="line_description" rows="2"
+                        {{if .RowError}}aria-invalid="true" aria-describedby="f_line_{{.Index}}_err"{{end}}
+                        class="block w-full rounded-md border border-slate-300 px-2 py-1 text-sm">{{.Description}}</textarea>
               {{with .RowError}}<p id="f_line_{{$row.Index}}_err" class="mt-1 text-xs text-red-700" role="alert">{{.}}</p>{{end}}
             </td>
-            <td class="px-3 py-2">
+            <td class="px-3 py-2 align-top">
               <label class="sr-only" for="f_line_{{.Index}}_quantity">Quantity</label>
               <input id="f_line_{{.Index}}_quantity" name="line_quantity" value="{{.Quantity}}" inputmode="decimal"
                      {{if .RowError}}aria-invalid="true"{{end}}
                      class="block w-20 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
             </td>
-            <td class="px-3 py-2">
+            <td class="px-3 py-2 align-top">
               <label class="sr-only" for="f_line_{{.Index}}_unit_price">Unit price</label>
               <input id="f_line_{{.Index}}_unit_price" name="line_unit_price" value="{{.UnitPrice}}" inputmode="decimal"
                      {{if .RowError}}aria-invalid="true"{{end}}
                      class="block w-28 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
             </td>
-            <td class="px-3 py-2">
+            <td class="px-3 py-2 align-top">
               <label class="sr-only" for="f_line_{{.Index}}_treatment">GST treatment</label>
               <select id="f_line_{{.Index}}_treatment" name="line_treatment"
                       class="rounded-md border border-slate-300 px-2 py-1 text-sm">

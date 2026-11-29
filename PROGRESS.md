@@ -3203,3 +3203,74 @@ nothing reads them, no CSS referenced them — so they were removed.
 **Deferred, deliberately:** stock levels, units of measure, per-customer pricing, item
 categories, and an item picker on the expense form (expenses record a total and a GST
 amount, not lines, so a code has nothing to attach to). Nothing asked for them.
+
+### M15 follow-up — two defects from the owner's first real use (2026-11-29)
+
+Same session, two reports:
+
+> The line item description should be a multi-line textarea.
+
+> Clicking add a line removes the whole line item table.
+
+**(1) Add a line deleted the table.** Reproduced in a real browser before changing
+anything: click "Add a line" on `/invoices/new` and `#invoice-lines` disappears, leaving the
+totals `<dl>` in its place.
+
+The cause was in the HTMX attributes, not the handler. `/invoices/totals` answers with the
+whole `invoice_lines_editor` block — table, datalist and totals. The form declared
+`hx-target="#invoice-totals" hx-select="#invoice-totals" hx-swap="outerHTML"`, and the Add
+button overrode only the target (`hx-target="#invoice-lines"`) while inheriting the form's
+selection. So the response was cut down to a bare `<dl>` that the server never sends on its
+own, and that fragment replaced the table. A triggering element's own `hx-target` wins over
+the enclosing form's; that interaction is the whole bug.
+
+Fixed by making the swap contract honest — select the block that comes back and replace it:
+`hx-target="#invoice-lines" hx-select="#invoice-lines" hx-swap="outerHTML"`, stated
+explicitly on the Add button too.
+
+**A second defect fell out of the same line.** The old contract also meant per-row totals
+never moved: they live in the table, which was never re-rendered, so the summary showed
+$190.00 while every row showed "—". The new swap fixes that (verified: row `$95.00`, summary
+`Total $95.00`, in the same render).
+
+**The cost of the fix, and what it required.** Swapping the block destroys the focused
+element, so every change dropped the caret to `BODY` — measured, and it contradicts the
+promise the template's own comment made ("focus stays in the field being edited"). So the
+handler echoes back the changed field (`focus_field`, validated against the editor's own
+field names, never passed through), Add-a-line names the *new* row
+(`data-focus-index`), and `app.js` restores the caret and puts it at the end of the value.
+Verified end to end by real typing: fill the description, Tab (row total updates, caret
+stays in the price field), Tab, then Add a line — table intact, typed row preserved, caret
+in the new row.
+
+Pinned by four tests, all structural because a handler test could not see any of it:
+`TestTheRecalculationSwapsTheLinesEditorAndNothingElse` (every `hx-post` to `/invoices/totals`
+must select `#invoice-lines`), `TestTheRecalculationResponseMatchesTheSelection` (the
+response must actually contain that id, a table, a datalist and two rows after Add),
+`TestTheRecalculationSaysWhereTheCaretGoes`, and the response's own `data-focus`. Reverting
+the template to the old pair makes the first one fail with a message naming the form — run to
+confirm, then restored.
+
+**(2) The description is a textarea now.** `line_description` is a `<textarea rows="2">` in
+both the invoice editor and the recurring form (a template's lines become an invoice's, so
+the two must accept the same text). The other cells in a row are `align-top` so the figures
+line up with the first line of a wrapped description, the detail page renders the stored
+text with `whitespace-pre-line`, and `web/input.css` scopes a `resize: vertical` rule to that
+one field — a horizontally resizable description would push the Qty and price columns out of
+the table. Scoped by name so the Notes textarea keeps its size and the 44px touch floor.
+
+The PDF is deliberately different: `internal/pdf` folds whitespace runs before laying out a
+`MultiCell`, so newlines print as spaces and the column re-wraps. That is documented
+existing behaviour and the right one — a PDF column has its own measure, and honouring an
+author's line breaks there would produce ragged half-lines.
+
+Two existing tests asserted on `value="…"`, which a textarea does not have; both were
+corrected to assert on element text (`>…</textarea>`) rather than loosened. New tests pin
+the control (`rows` ≥ 2, no shadowing `<input>`) and the round trip (a stored multi-line
+description comes back into the editor and the detail page keeps its breaks).
+
+Evidence: `gofmt -l .`, `go vet ./...`, `go build ./...`, `go test ./...` clean and offline;
+`make check` passes (`css-check` 193 classes, 4 print rules). Browser pass at 375 px and
+1440 px on a live server against the dev database: no sideways scroll, 44px targets, the
+table scrolling inside its own wrapper, the two-row textarea at 52px, and a multi-line
+description printing on an issued PDF.

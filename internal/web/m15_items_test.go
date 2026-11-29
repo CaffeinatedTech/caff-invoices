@@ -172,7 +172,7 @@ func TestAddItemFromTheEditorFillsTheRow(t *testing.T) {
 	if !strings.Contains(body, `value="GATE-01"`) {
 		t.Error("the returned editor does not carry the new code in a line")
 	}
-	if !strings.Contains(body, `value="Existing line"`) {
+	if !strings.Contains(body, ">Existing line</textarea>") {
 		t.Error("the returned editor lost the line that was already typed")
 	}
 	if !strings.Contains(body, "GATE-01 added to the catalogue") {
@@ -226,7 +226,9 @@ func TestAddItemRefusesADuplicateButStillFillsTheRow(t *testing.T) {
 	if !strings.Contains(body, `value="GATE-01"`) {
 		t.Error("the existing item's code was not filled into the row")
 	}
-	if !strings.Contains(body, `value="Gate frame, galvanised"`) {
+	// The description is a <textarea> now (owner feedback), so its content is element text
+	// rather than a value attribute.
+	if !strings.Contains(body, ">Gate frame, galvanised</textarea>") {
 		t.Error("the existing item's description was not filled into the row")
 	}
 	// The typed duplicate attempt is echoed back into the expander (Q5: a refusal keeps

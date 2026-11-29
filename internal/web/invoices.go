@@ -356,7 +356,34 @@ func (s *Server) handleInvoiceTotals(w http.ResponseWriter, r *http.Request) {
 	// so a datalist that only existed in the first render would vanish the first time a
 	// price changed.
 	model.Items = s.itemPicks(r)
+	// Which field to put the caret back in. The response replaces the whole lines block, so
+	// the element the owner was typing in is destroyed; without this, tabbing out of a
+	// description dropped focus to the top of the page. The name is echoed from a hidden
+	// field app.js fills, and validated against the field names this editor renders, so a
+	// posted value cannot name an element that does not exist (or a selector).
+	model.FocusField = focusFieldName(r.FormValue("focus_field"))
+	// Add a line grows the table, so the useful caret is in the *new* row rather than in
+	// whichever field happened to be focused — the owner clicked Add and then has to hunt for
+	// the row that appeared. FocusIndex picks the nth match by that name.
+	if r.Form.Has("add_line") && len(model.Lines) > 0 {
+		model.FocusField = "line_description"
+		model.FocusIndex = len(model.Lines) - 1
+	}
 	s.renderPartial(w, r, "invoice_lines_editor", model)
+}
+
+// focusFieldName accepts only the field names the line editor renders, so the value that
+// reaches the page as `data-focus` is one of a known set rather than caller-supplied text.
+//
+// It returns "" for anything else: the cost of a wrong name is a caret in the wrong field,
+// and the cost of passing it through is an attribute value chosen by the request.
+func focusFieldName(name string) string {
+	switch name {
+	case "line_description", "line_quantity", "line_unit_price", "line_item_code",
+		"line_treatment", "customer_id", "issue_date", "due_date", "notes":
+		return name
+	}
+	return ""
 }
 
 // invoiceDetailPage is the model for invoice_detail.html.

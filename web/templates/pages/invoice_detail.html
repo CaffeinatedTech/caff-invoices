@@ -106,13 +106,18 @@
     </thead>
     <tbody class="divide-y divide-slate-100">
       {{range .Invoice.Lines}}
+      {{/* align-top, and whitespace-pre-line on the description: a line's description is
+           entered in a textarea (M15) and may carry the owner's own line breaks. Collapsing
+           them here while the editor showed them would make the saved line look different
+           from what was typed. The PDF re-wraps the text within its column, which is a
+           different medium and a deliberate difference. */}}
       <tr>
-        {{if $.ShowItemCodes}}<td class="px-4 py-2 font-mono text-xs text-slate-600">{{.ItemCode}}</td>{{end}}
-        <td class="px-4 py-2">{{.Description}}</td>
-        <td class="px-4 py-2 text-right tabular-nums">{{.Quantity.Format}}</td>
-        <td class="px-4 py-2 text-right tabular-nums">{{.UnitPrice.Format}}</td>
-        <td class="px-4 py-2 text-slate-600">{{.Treatment}}</td>
-        <td class="px-4 py-2 text-right tabular-nums">{{.Total.Format}}</td>
+        {{if $.ShowItemCodes}}<td class="px-4 py-2 align-top font-mono text-xs text-slate-600">{{.ItemCode}}</td>{{end}}
+        <td class="px-4 py-2 align-top whitespace-pre-line">{{.Description}}</td>
+        <td class="px-4 py-2 text-right align-top tabular-nums">{{.Quantity.Format}}</td>
+        <td class="px-4 py-2 text-right align-top tabular-nums">{{.UnitPrice.Format}}</td>
+        <td class="px-4 py-2 align-top text-slate-600">{{.Treatment}}</td>
+        <td class="px-4 py-2 text-right align-top tabular-nums">{{.Total.Format}}</td>
       </tr>
       {{end}}
     </tbody>

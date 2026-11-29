@@ -84,3 +84,49 @@ function findItem(code) {
   }
   return null;
 }
+
+// Caret restoration after the line-editor swap (M15).
+//
+// The recalculation replaces the whole `#invoice-lines` block, because that is what the
+// server answers with and what carries the per-row totals. Replacing the block destroys the
+// element the owner was typing in, so without this every change dropped the caret to the top
+// of the page — measured: tabbing out of a description left document.activeElement as BODY.
+//
+// Two halves, both delegated:
+//   1. before a request, record which field triggered it in the hidden `focus_field` input;
+//   2. after the swap, put the caret back in the element with that name.
+//
+// The name is re-validated on the server before it reaches `data-focus`, so it is one of the
+// editor's own field names rather than anything from the page.
+document.addEventListener('change', function (event) {
+  var field = event.target;
+  if (!(field instanceof HTMLElement) || !field.name) return;
+  var hidden = document.querySelector('input[name="focus_field"]');
+  if (hidden) hidden.value = field.name;
+}, true);
+
+document.addEventListener('htmx:afterSwap', function (event) {
+  var block = document.getElementById('invoice-lines');
+  if (!block || !block.contains(event.target) && block !== event.target) return;
+  var name = block.getAttribute('data-focus');
+  if (!name) return;
+  // A line field repeats once per row; data-focus-index names which one (-1 or absent for
+  // the first). querySelectorAll rather than a selector built from the index, so nothing
+  // from the attribute is ever parsed as CSS.
+  var matches = block.querySelectorAll('[name="' + name + '"]');
+  var index = parseInt(block.getAttribute('data-focus-index'), 10);
+  if (isNaN(index) || index < 0) index = 0;
+  var target = matches[Math.min(index, matches.length - 1)];
+  if (!target) return;
+  // The caret goes to the end of the value rather than to position 0: the owner has just
+  // been typing there.
+  target.focus();
+  if (typeof target.setSelectionRange === 'function' && typeof target.value === 'string') {
+    try {
+      target.setSelectionRange(target.value.length, target.value.length);
+    } catch (e) {
+      // setSelectionRange throws for input types that do not support it (date, number);
+      // focusing is the part that matters.
+    }
+  }
+});

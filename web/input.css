@@ -47,6 +47,26 @@ button,
   }
 }
 
+/* A line's description is a textarea (owner feedback, 2026-11-29), and the 44px floor above
+   is a *touch target* rule, not a minimum height worth applying to a control that already
+   has two rows: measured at 375px, the floor plus the default padding made every line row
+   88px tall, so three lines filled the viewport. A textarea is already comfortably larger
+   than 44px, so the floor adds nothing here; it is reset rather than removed, so the Notes
+   textarea (which the owner reaches with the same thumb) keeps it.
+
+   Resize is vertical only: a horizontally resizable description would let one row push the
+   Qty and price columns off the table. Scoped by name so nothing else changes. */
+textarea[name="line_description"] {
+  resize: vertical;
+  min-height: 0;
+  line-height: 1.5;
+}
+@media (max-width: 640px) {
+  textarea[name="line_description"] {
+    min-height: 0;
+  }
+}
+
 /* Only on a narrow viewport: at desktop the roomy line-height is fine, and forcing
    every link to 44px would space out prose for no benefit. */
 @media (min-width: 641px) {

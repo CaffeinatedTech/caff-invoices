@@ -57,6 +57,12 @@ type invoiceEditor struct {
 	// quick-create form and echoed back, so the round trip fills the row the owner was
 	// working on rather than the last one.
 	NextLine int
+	// FocusField is the name of the input the recalculation should put the caret back in.
+	// Empty on a full-page render: there is nothing to restore until the page swaps itself.
+	FocusField string
+	// FocusIndex selects the nth input with that name (-1 for the first). A line field
+	// repeats once per row, so a bare name would always restore the first row's caret.
+	FocusIndex int
 
 	// Errors maps a field name to its message.
 	Errors  map[string]string
@@ -155,6 +161,7 @@ func (s *Server) blankEditor(r *http.Request, customerID int64) invoiceEditor {
 		Lines:         []lineRow{blankLine(0)},
 		Errors:        map[string]string{},
 		GSTRegistered: s.cfg.GSTRegistered,
+		FocusIndex:    -1,
 	}
 }
 
@@ -182,6 +189,7 @@ func (s *Server) editorFromInvoice(r *http.Request, inv store.Invoice) invoiceEd
 		Customer:      inv.Customer,
 		Errors:        map[string]string{},
 		GSTRegistered: s.cfg.GSTRegistered,
+		FocusIndex:    -1,
 	}
 	for i, l := range inv.Lines {
 		model.Lines = append(model.Lines, lineRow{
@@ -209,6 +217,7 @@ func (s *Server) editorInput(r *http.Request) (store.InvoiceDraftInput, invoiceE
 		page:          s.shell(r, "Invoice"),
 		Errors:        map[string]string{},
 		GSTRegistered: s.cfg.GSTRegistered,
+		FocusIndex:    -1,
 	}
 
 	in := store.InvoiceDraftInput{Notes: r.FormValue("notes")}

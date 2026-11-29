@@ -149,8 +149,9 @@ func TestRecurringRefusalKeepsTheAutoSendChoice(t *testing.T) {
 	if !strings.Contains(body, "A name is required") && !strings.Contains(body, "Give the template a name") {
 		t.Error("the refusal does not say what is wrong")
 	}
-	// The line the owner typed is still there.
-	if !strings.Contains(body, `value="Monthly retainer"`) {
+	// The line the owner typed is still there. The description is a textarea, so its content
+	// is element text rather than a value attribute.
+	if !strings.Contains(body, ">Monthly retainer</textarea>") {
 		t.Error("the refused form lost the line description")
 	}
 }

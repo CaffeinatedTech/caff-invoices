@@ -192,6 +192,11 @@ product code, the way InvoiceNinja calls a line's "item" as well as its descript
 - **F4.2b** A line may also carry an **item code** (F3a.2), an optional catalogue
   label. It is a snapshot of what was written, not a foreign key, and the line's own
   unit price remains the authority for the money (F3a.3, ADR-018).
+- **F4.2c** A line's **description is a multi-line field** in the invoice editor and the
+  recurring-template form, and the line breaks the owner types are stored and shown back
+  in the editor and on the invoice detail page. The PDF re-wraps the description within
+  its column, so it may break in different places there — the text is the same, the
+  layout is the document's. Added 2026-11-29 from the same owner testing session as F3a.
 - **F4.3** Money is stored as **integer cents** in SQLite, never floats. All arithmetic
   happens in `int64` cents or `shopspring`-style decimal-free code we own. Rounding is
   half-up to the cent, applied at the documented point (per line, then summed) and

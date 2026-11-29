@@ -1151,6 +1151,12 @@ Decision: ADR-018.
   duplicate, auth+CSRF, CRUD).
 - [x] Browser pass at 375 px and 1440 px: the fix for a pre-existing sideways-scroll defect
   at 375 px (`sr-only` labels escaping the table's scroll container) is included.
+- [x] Owner feedback round two (same session): the line description is a **textarea**
+  (F4.2c), and **Add a line no longer deletes the table** — the recalculation selected a
+  bare `<dl>` out of a response that never contains one on its own, and a triggering
+  element's `hx-target` overrode the form's. Both are pinned by structural tests in
+  `template_structure_test.go` (the swap contract, the response shape, the field type and
+  the stored-newline round trip), and the caret is restored after each swap.
 - [x] `make check` clean; `docs/requirements.md`, ADR-018, `PLAN.md`, `PROGRESS.md` updated.
 
 ---

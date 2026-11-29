@@ -11,16 +11,36 @@
     that the amounts cannot be changed.
   </p>
 
-  {{/* hx-* here is the live recalculation: a change in any field posts the whole
-       form to /invoices/totals, which returns the same page's totals block and
-       nothing else, so the figures are always the server's arithmetic (F4.4) and
-       focus stays in the field being edited. A change event rather than input, so
-       the request happens on blur and not once per keystroke. The form still
-       submits normally — this is an enhancement, not the mechanism (Q1). */}}
+  {{/* A change in a field posts the whole form to /invoices/totals, which answers with the
+       complete `invoice_lines_editor` block: the table, the datalist and the totals <dl>.
+
+       The swap contract is therefore "select that block, replace that block":
+
+         hx-target="#invoice-lines" hx-select="#invoice-lines" hx-swap="outerHTML"
+
+       The previous form was `hx-target="#invoice-totals" hx-select="#invoice-totals"
+       hx-swap="outerHTML"`, which selected a bare <dl> out of a response that does not
+       contain one on its own, and replaced the *lines editor* — the target a triggering
+       element's own attributes win over the form's, see "Add a line" — with it. Result:
+       clicking Add a line deleted the whole line-item table and left the totals floating.
+       Reported by the owner on 2026-11-29; the handler was always correct.
+
+       Replacing the block is also what makes the per-row totals move: they live in the
+       table, so a swap that touched only the <dl> left every row showing "—" while the
+       summary showed a real figure. The cost is that swapping the block destroys the
+       focused element, so the handler echoes back which field to refocus (data-focus) and
+       app.js puts the caret back. Without that, typing a description and tabbing out
+       dropped the caret to the top of the page.
+
+       A change event rather than input, so the request happens on blur and not once per
+       keystroke. The form still submits normally — this is an enhancement (Q1). */}}
   <form method="post" action="{{if .IsEdit}}/invoices/{{.ID}}{{else}}/invoices{{end}}" class="mt-4"
-        hx-post="/invoices/totals" hx-trigger="change" hx-target="#invoice-totals"
-        hx-select="#invoice-totals" hx-swap="outerHTML" hx-include="closest form">
+        hx-post="/invoices/totals" hx-trigger="change" hx-target="#invoice-lines"
+        hx-select="#invoice-lines" hx-swap="outerHTML" hx-include="closest form">
     <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    {{/* The field that triggered the recalculation, so the handler can name it back and
+         app.js can put the caret where the owner left it. Empty on a plain page load. */}}
+    <input type="hidden" name="focus_field" value="" hx-preserve="true">
 
     <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
       <div class="sm:col-span-3">
@@ -114,7 +134,7 @@
      too, so the figures a user sees while typing are the figures that would be
      stored (F4.4: the total is never client-authoritative). */}}
 {{define "invoice_lines_editor" -}}
-<div id="invoice-lines" class="mt-6">
+<div id="invoice-lines" class="mt-6"{{with .FocusField}} data-focus="{{.}}" data-focus-index="{{$.FocusIndex}}"{{end}}>
   <div class="flex items-center justify-between gap-3">
     <h2 class="text-sm font-medium">Lines</h2>
     {{/* The button posts the whole form plus add_line, and the handler returns the
@@ -123,8 +143,8 @@
          next render), so the control is not inert. */}}
     <button type="submit" name="add_line" value="1"
             formaction="/invoices/totals" formmethod="post" formnovalidate
-            hx-post="/invoices/totals" hx-target="#invoice-lines" hx-swap="outerHTML"
-            hx-include="closest form"
+            hx-post="/invoices/totals" hx-target="#invoice-lines" hx-select="#invoice-lines"
+            hx-swap="outerHTML" hx-include="closest form"
             class="rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100">
       Add a line
     </button>
@@ -164,7 +184,7 @@
         {{range .Lines}}
         {{$row := .}}
         <tr>
-          <td class="px-3 py-2">
+          <td class="px-3 py-2 align-top">
             <label class="sr-only" for="f_line_{{.Index}}_item_code">Item code</label>
             {{/* list= is the picker; data-item-code is what the autofill listens for. Both
                  work with JavaScript off: the datalist is drawn by the browser, and a posted
@@ -178,31 +198,38 @@
           </td>
           <td class="px-3 py-2">
             <label class="sr-only" for="f_line_{{.Index}}_description">Description</label>
-            <input id="f_line_{{.Index}}_description" name="line_description" value="{{.Description}}"
-                   {{if .RowError}}aria-invalid="true" aria-describedby="f_line_{{.Index}}_err"{{end}}
-                   class="block w-full rounded-md border border-slate-300 px-2 py-1 text-sm">
+            {{/* A textarea, not an input: a line's description is often two or three lines
+                 ("Fabrication of a gate frame, 4.2m, hot-dip galvanised / delivered and
+                 installed"), and in a single-line input the owner cannot see what they
+                 wrote. The PDF already re-wraps a description within its column, and
+                 internal/pdf folds whitespace runs before laying it out, so a newline here
+                 prints as a space rather than as an odd gap. It starts at two rows; the
+                 figures in the other cells are top-aligned to its first line. */}}
+            <textarea id="f_line_{{.Index}}_description" name="line_description" rows="2"
+                      {{if .RowError}}aria-invalid="true" aria-describedby="f_line_{{.Index}}_err"{{end}}
+                      class="block w-full rounded-md border border-slate-300 px-2 py-1 text-sm">{{.Description}}</textarea>
             {{with .RowError}}<p id="f_line_{{$row.Index}}_err" class="mt-1 text-xs text-red-700" role="alert">{{.}}</p>{{end}}
           </td>
-          <td class="px-3 py-2">
+          <td class="px-3 py-2 align-top">
             <label class="sr-only" for="f_line_{{.Index}}_quantity">Quantity</label>
             <input id="f_line_{{.Index}}_quantity" name="line_quantity" value="{{.Quantity}}" inputmode="decimal"
                    {{if .RowError}}aria-invalid="true"{{end}}
                    class="block w-20 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
           </td>
-          <td class="px-3 py-2">
+          <td class="px-3 py-2 align-top">
             <label class="sr-only" for="f_line_{{.Index}}_unit_price">Unit price</label>
             <input id="f_line_{{.Index}}_unit_price" name="line_unit_price" value="{{.UnitPrice}}" inputmode="decimal"
                    {{if .RowError}}aria-invalid="true"{{end}}
                    class="block w-28 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
           </td>
-          <td class="px-3 py-2">
+          <td class="px-3 py-2 align-top">
             <label class="sr-only" for="f_line_{{.Index}}_treatment">GST treatment</label>
             <select id="f_line_{{.Index}}_treatment" name="line_treatment"
                     class="rounded-md border border-slate-300 px-2 py-1 text-sm">
               {{range .Treatments}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
             </select>
           </td>
-          <td class="px-3 py-2 text-right tabular-nums text-slate-700">{{if .Total}}{{.Total}}{{else}}—{{end}}</td>
+          <td class="px-3 py-2 text-right align-top tabular-nums text-slate-700">{{if .Total}}{{.Total}}{{else}}—{{end}}</td>
         </tr>
         {{end}}
       </tbody>
