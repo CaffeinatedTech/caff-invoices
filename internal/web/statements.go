@@ -47,8 +47,6 @@ import (
 // and a 618-byte file can demand a million pages — see docs/reviews/M9-statements.md F1.
 const (
 	maxStatementBytes = 8 << 20
-	// maxStatementBody is the total request body: the file cap plus multipart framing.
-	maxStatementBody = maxStatementBytes + (1 << 20)
 )
 
 // statementsPage is the upload/import screen.
@@ -165,10 +163,8 @@ func (s *Server) handleStatements(w http.ResponseWriter, r *http.Request) {
 // of F7.9. The CSV confirmation step is different — it is part of the same POST, with
 // the balances typed on the form — so even the CSV never parks a file between requests.
 func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
-	// Bound the body before it is read, not after. ParseMultipartForm's argument is
-	// memory, so without this the whole upload is read and spooled before the size check
-	// (docs/reviews/M10-expenses.md F1).
-	r.Body = http.MaxBytesReader(w, r.Body, maxStatementBody)
+	// The body is already capped by authMiddleware (maxRequestBody), which is the only
+	// place the cap can work: the CSRF check reads the form before any handler runs.
 	if err := r.ParseMultipartForm(maxStatementBytes); err != nil {
 		s.renderStatementsError(w, r, "That upload could not be read. The file is probably larger than 8 MB.", nil)
 		return

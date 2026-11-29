@@ -7,6 +7,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -776,15 +777,18 @@ func TestARefusedCreateKeepsTheBankLineLink(t *testing.T) {
 //
 // ParseMultipartForm's argument is memory, not total bytes, so without MaxBytesReader the
 // whole body is read and spooled to the temp directory before any size check. The
-// assertion is on how much the handler actually read: a refusal that happens after a 40 MB
-// disk write is not a size limit.
+// assertion is therefore on how much of the body the handler actually *read*, not on the
+// status code: the store's own 10 MiB check refuses the receipt either way, so a status
+// assertion would pass with no cap at all (verified — it did).
+//
+// This is the shape the review used, and it is the only shape that can fail when the cap
+// is removed.
 func TestAnOversizedUploadBodyIsRefusedBeforeItIsRead(t *testing.T) {
 	env := newEnv(t)
 	env.createAccount()
 	cookies := env.login()
 	csrf := env.csrfToken(cookies)
 
-	// 12 MB of payload: over the 11 MB body cap, and the receipt itself is over 10 MB.
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	_ = mw.WriteField("csrf_token", csrf)
@@ -795,15 +799,17 @@ func TestAnOversizedUploadBodyIsRefusedBeforeItIsRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := bytes.Repeat([]byte("A"), 12<<20)
-	_, _ = fw.Write(append([]byte("%PDF-1.4\n"), payload...))
+	_, _ = fw.Write(append([]byte("%PDF-1.4\n"), bytes.Repeat([]byte("A"), 24<<20)...))
 	_ = mw.Close()
 
-	if body.Len() <= maxExpenseBody {
-		t.Fatalf("the test body (%d) is not over the cap (%d)", body.Len(), maxExpenseBody)
+	total := body.Len()
+	if total <= maxRequestBody {
+		t.Fatalf("the test body (%d) is not over the cap (%d)", total, maxRequestBody)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/expenses", &body)
+	counter := &countingReader{r: bytes.NewReader(body.Bytes())}
+	req := httptest.NewRequest(http.MethodPost, "/expenses", counter)
+	req.ContentLength = int64(total)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("Accept", "text/html")
 	req.Header.Set("Origin", testBaseURL)
@@ -820,6 +826,22 @@ func TestAnOversizedUploadBodyIsRefusedBeforeItIsRead(t *testing.T) {
 	if n, _ := store.ListExpenses(context.Background(), env.store.DB(), store.ExpenseFilters{}); len(n) != 0 {
 		t.Errorf("an oversized upload created %d expenses", len(n))
 	}
+	// The point: the handler stopped reading near the cap instead of swallowing the body.
+	if counter.n > maxRequestBody+(1<<20) {
+		t.Errorf("the handler read %d bytes of a %d-byte body before refusing; the middleware cap is not bounding the read", counter.n, total)
+	}
+}
+
+// countingReader counts what was actually read from the request body.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 // TestATamperedReceiptIsNotServed is the review's F2 pinned: the recorded checksum is what

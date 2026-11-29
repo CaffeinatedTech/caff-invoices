@@ -134,6 +134,18 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		session, err := s.auth.AuthenticateSession(r.Context(), token)
 		switch {
 		case err == nil:
+			// Cap the body HERE, before the CSRF check, because checkCSRF reads the form
+			// and reading the form parses (and spools) the whole body with Go's 32 MB
+			// default. A handler-level MaxBytesReader is too late: measured, the
+			// middleware had already read the full 25 MB body by the time the handler
+			// installed its own cap (docs/reviews/M10-expenses.md F1, which landed the
+			// handler cap and left this path open).
+			//
+			// The largest body any route accepts is a receipt (10 MiB) or a statement
+			// (8 MiB), so one constant covers every route with room for framing. A route
+			// that legitimately needs more should say so here rather than raise this
+			// silently for all of them.
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 			// A live session. Public routes still work for a logged-in user
 			// (visiting /login redirects to the app, which is handled there).
 			if !safeMethod(r.Method) && !checkCSRF(r, session.CSRFToken) {

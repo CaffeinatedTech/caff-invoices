@@ -36,10 +36,15 @@ import (
 // maxReceiptUpload bounds the multipart read; the store applies the same cap again.
 const maxReceiptUpload = 10 << 20
 
-// maxExpenseBody is the total request body a receipt upload may send: the receipt cap
-// plus room for the multipart framing and the other fields. It is enforced with
-// http.MaxBytesReader, which stops the read rather than trusting Content-Length.
-const maxExpenseBody = maxReceiptUpload + (1 << 20)
+// maxRequestBody is the largest request body any route accepts. It is installed by
+// authMiddleware, not by each handler, because the CSRF check reads the form and
+// therefore parses the body before any handler runs — a handler-level cap cannot stop a
+// read that already happened.
+//
+// 12 MiB: a receipt is 10 MiB and a statement 8 MiB, plus multipart framing and the other
+// form fields. Raising this raises it for every route, which is why it is one named
+// constant with the reason beside it rather than a literal in two places.
+const maxRequestBody = 12 << 20
 
 // expensesPage is the list.
 type expensesPage struct {
@@ -336,7 +341,6 @@ func (s *Server) handleExpenseCreate(w http.ResponseWriter, r *http.Request) {
 	// before the store's 10 MiB check can refuse it, which on a read-only-root container
 	// with only /data mounted is a way to fill the filesystem
 	// (docs/reviews/M10-expenses.md F1).
-	r.Body = http.MaxBytesReader(w, r.Body, maxExpenseBody)
 	if err := parseExpenseForm(r); err != nil {
 		s.renderExpenseFormError(w, r, 0, expenseForm{}, "That upload could not be read. A receipt must be 10 MB or smaller.")
 		return
@@ -385,7 +389,6 @@ func (s *Server) handleExpenseUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxExpenseBody)
 	if err := parseExpenseForm(r); err != nil {
 		s.renderExpenseFormError(w, r, id, expenseForm{}, "That upload could not be read. A receipt must be 10 MB or smaller.")
 		return
