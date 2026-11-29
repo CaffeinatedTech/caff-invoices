@@ -758,12 +758,30 @@ reconciliation-completeness notion.
 **Review focus:** upload handling, path traversal in the opaque key, and whether
 attachments are excluded from anything that might leak them.
 
-**Status: done and gate-clean, except the mandatory adversarial review, which is the
-next action.** No dependency of M11 is missing: the P&L needs `expenses` with GST and
-categories, which now exists and is tested at the FY boundary.
+**Status: done, reviewed, and gate-clean.** No dependency of M11 is missing: the P&L needs
+`expenses` with GST and categories, which exists and is tested at the FY boundary.
 
-- [ ] Review executed: `docs/reviews/M10-expenses.md`. Not yet run — M10 touches uploads
-  and money, so it is in the mandatory set (PLAN §0, item 5) and blocks M11.
+- [x] Review executed: `docs/reviews/M10-expenses.md`. **PASS WITH FIXES**, no blocker.
+  All six should-fix findings fixed and mutant-verified in `a61daff`, `b316688` and
+  `1689b48`:
+  - **F1 (uncapped upload body)** — and the report's prescribed fix did not work: the CSRF
+    check reads the form, so the body is parsed before any handler runs. The cap now lives
+    in `authMiddleware`. The test that was meant to pin it had passed for the wrong reason
+    (it asserted the refusal, which the store's own cap provides) and now counts bytes
+    read.
+  - **F2 (a checksum claimed but never checked)** — `ReadVerified` now verifies the
+    uploaded bytes' hash on the download path, and the metadata row attests to the upload
+    rather than to a re-read.
+  - **F3 (create-and-match lost the bank link on any refusal, silently recording an
+    unmatched expense)** — the context now survives a refused submit.
+  - **F4/F5/F6 (three load-bearing guards whose tests passed for the wrong reason)** —
+    `requireDebitLine`, `ValidBlobKey` and the served receipt filename each now have a
+    test that fails without them.
+  - **N-7 (an empty receipt silently became "no attachment")** — fixed, because it was
+    silent data loss.
+  Three notes are carried as stated debt: N-2 (`receipt_blobs` rows are never pruned),
+  N-3 (the closed-list `business` value has no pin), N-4 (expense deletion is hard, with no
+  audit row — flagged for M13).
 
 ---
 

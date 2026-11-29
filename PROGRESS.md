@@ -2335,3 +2335,82 @@ in the order the review recommended.
 
 - **Run `docs/reviews/M10-expenses.md`**, fix or accept in writing, then **M11 (reports)**,
   which now has everything it needs: issued invoices, payments, and expenses with GST.
+
+---
+
+## 2026-11-29 — M10 review: PASS WITH FIXES, and the prescribed fix that didn't work
+
+`docs/reviews/M10-expenses.md` came back **PASS WITH FIXES** — no blocker, which is the
+first clean headline on a money milestone since M5. The reviewer confirmed independently:
+money exact cents end to end, GST unable to exceed the amount on any path (form, store,
+raw SQL), the opaque-key design surviving every traversal attempt against a live server,
+receipts never served unauthenticated or inline, and no edit path destroying a receipt.
+
+Six should-fix findings, all fixed (`a61daff`, `b316688`, `1689b48`), each checked against
+its own mutant:
+
+**F1 is the entry worth reading.** The report said: add `http.MaxBytesReader` to the three
+upload handlers. I did exactly that — and it did nothing. The test I wrote to pin it passed
+for the wrong reason, asserting the *refusal* (which the store's own 10 MiB check provides)
+rather than the *read bound*. Rewriting the test to count bytes actually read from the body
+showed the handler swallowing all 25 MB with its cap installed. Cause: `authMiddleware`
+validates CSRF with `r.FormValue`, which parses — and spools — the whole body with Go's
+32 MB default, so a cap inside a handler is installed after the read it is meant to prevent.
+The cap now lives in the middleware, immediately before the CSRF check, for the same reason
+the CSRF check does.
+
+That is the third time this project's reviews have found "the test passed for the wrong
+reason" (M07's no-balances test, M03/M04's column totals, now F1's own pin). It is the most
+repeatable defect class in the codebase and it is worth naming as such: a test that asserts
+an outcome reachable by two paths does not test either.
+
+**F2** was a comment promising a check that did not exist, in two places plus a migration
+header — a tampered receipt downloaded byte-for-byte. `ReadVerified` now compares against
+the hash of the *uploaded* bytes (not a re-read of the file, which is what the old metadata
+writer recorded).
+
+**F3** was silent: a refused create-and-match re-rendered the form without the bank-line
+link, so the retry succeeded and recorded an **unmatched** expense, with F7.6.2's single
+action quietly becoming two steps that looked like one.
+
+**F4/F5/F6** were three guards one deletion away from gone with the suite green —
+`requireDebitLine` (a forged `match_transaction` could turn a credit into an expense),
+`ValidBlobKey` (the only thing between a submitted key and a path), and the served receipt
+filename (swapping it for the upload shipped `../../evil.pdf` to the browser).
+
+**N-7** was fixed rather than deferred: a chosen-but-empty receipt was treated as "no
+attachment", so the expense saved without it and said nothing. Silent data loss beats a
+deferral.
+
+### Evidence
+
+- Gate: build, vet, gofmt clean; `go test ./...` all `ok` offline; `make css-check` 175/175.
+- **Nine mutants re-run in a `/tmp` copy, all CAUGHT**: the middleware cap, the checksum
+  comparison, the handler bypassing `ReadVerified`, the dropped match link, `requireDebitLine`,
+  `ValidBlobKey`, `Read`'s own key guard (after strengthening the test to assert the guard's
+  error type rather than any error), the served filename, and the store size cap.
+- One correction found by that process: `TestReadRefusesATraversalKey` initially accepted
+  *any* error, so deleting `Read`'s guard still "passed" via a not-found from the joined
+  path. It now requires the guard's `ValidationError`.
+
+### Carried as stated debt (not accepted as fine)
+
+- **N-2** `receipt_blobs` rows are never pruned: the bytes go, the row (with the supplier's
+  filename) stays. S11's minimisation is true of the bytes only.
+- **N-3** the closed-list `business` value is refused but unpinned; the mutant survives.
+- **N-4** `DeleteExpense` is a hard delete with no audit row, and it takes the receipt.
+  Not a spec violation (F12.8 forbids *automatic* deletion; F5.5's soft-delete rule is about
+  payments because they change an outstanding balance) but a misclick destroys a five-year
+  record. Flagged for **M13**, where the hardening pass belongs.
+- **N-5/N-6** the free-form match fallback needs an internal payment id the UI never shows,
+  and a fully-allocated payment is still suggested (honestly refused, but a dead option).
+  Both belong with the matching screen's keyboard work.
+- **N-10/N-11** duplicated `receiptDownloadName`, three scans per `/expenses` load, and
+  `content_type` trusted at the response — all better done with M11's single aggregate query
+  and the next touch of that handler.
+
+**Next**
+
+- **M11 (reports, P&L by FY).** Everything it needs now exists: issued invoices, payments,
+  and expenses with GST and categories. The FY boundary helpers (`invoice.FYFor`,
+  `FYBounds`, `FormatFYLabel`) are already tested, and expenses are filtered through them.
