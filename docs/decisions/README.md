@@ -627,3 +627,39 @@ and it is a different function whose name says so.
     PDF stays on `phpdave11/gofpdf` (ADR-003). Two libraries, two jobs, no overlap.
   - A future layout that defeats the geometry gets a new `Parser` implementation, not a
     change to this one (F7.2).
+
+---
+
+# ADR-016 — Recurring invoices: catch-up is one invoice computed arithmetically, never a loop
+
+- Status: accepted (2026-11-29), M12
+- Context: F11.5 requires that a container that was down across three periods produces
+  **one** catch-up invoice and an explicit warning listing the periods skipped — "never
+  back-fills several periods silently". F11.4 requires one invoice per period, for ever.
+  The obvious implementation is to walk the schedule forward from the template's stored
+  cursor, collecting the periods that have come due, and generate them. That is a flood by
+  construction: a template whose cursor was never advanced (a restore, a bug, a year of
+  downtime) generates N invoices in one tick, and the owner discovers it when customers
+  start replying.
+- Decision: the period arithmetic (`internal/invoice/recurrence.go`) **computes** the
+  answer instead of walking to it. `Schedule.Settle(cursor, now)` returns three things —
+  whether anything is due, the **last** due period, and how many earlier periods were
+  skipped — from a single subtraction on month or year indices (`stepsFrom`). The caller
+  generates exactly the period returned and reports the count. There is no function that
+  returns a list of missed periods, because a list is an invitation to iterate it.
+- Consequences:
+  - Catch-up is one invoice plus a count, and that is true *by construction*: the function
+    that decides what to generate cannot return more than one period.
+  - The count is bounded arithmetic, not a walk, so a cursor stuck in 2019 is one
+    subtraction rather than hundreds of thousands of loop iterations inside a scheduler
+    tick.
+  - The anchor day is clamped inside the month (`IssueDateFor`), so 31 April is 30 April
+    and a yearly template on 29 February issues on 28 February without drifting forward —
+    `time.Date`'s normalisation of an overflowing day is exactly the trap, and it is
+    avoided rather than relied on.
+  - The warning's count and the generated invoice cannot disagree, because both come from
+    the same call. A walk would have had two chances to differ.
+  - Rejected: a `recurring_generations` table (the period belongs on the invoice it
+    produced; a separate table stores a pointer that goes stale, against AGENTS.md's
+    derive-don't-store rule), and generating every missed period with a "catch-up" marker
+    (that is the flood, wearing a label).

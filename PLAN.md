@@ -801,18 +801,36 @@ printable.
 - A drill-through from a P&L line to the underlying invoices/expenses.
 
 **Acceptance criteria**
-- FY boundaries exact: an invoice issued 30 June 2026 is in FY2025-26 and one issued
-  1 July 2026 is in FY2026-27. Tested at the boundary.
-- Voided invoices are excluded from income; the test asserts it.
-- `sum(category totals) == total expenses` and `income − expenses == net` asserted in
-  tests over a seeded dataset.
-- Printable without JavaScript; CSV export matches the on-screen figures exactly
-  (same code path, tested).
-- Report explicitly labels accrual vs cash.
+- [x] FY boundaries exact: an invoice issued 30 June 2026 is in FY2025-26 and one issued
+  1 July 2026 is in FY2026-27. `TestReportFYBoundaryIsExact`, and
+  `TestReportUsesTheIssueDateNotTheIssueInstant` for a backdated invoice.
+- [x] Voided invoices are excluded from income; the test asserts it.
+  `TestReportExcludesDraftsAndVoidedInvoices` (a voided row keeps its number, so filtering
+  on `number IS NOT NULL` alone would have counted it).
+- [x] `sum(category totals) == total expenses` and `income − expenses == net` asserted in
+  tests over a seeded dataset. `TestReportArithmeticHolds`, including the uncategorised
+  row and a vendor-less expense; `TestTotalsForRowsAgreesWithASQLSum` cross-checks the
+  arithmetic against the database's own aggregate.
+- [x] Printable without JavaScript; CSV export matches the on-screen figures exactly
+  (same code path, tested). Both are rendered from one `store.ProfitAndLoss` value, so it
+  holds by construction; `TestReportCSVMatchesThePage` asserts the figures agree, and
+  `scripts/css-check.py` asserts the print rules are in the committed sheet.
+- [x] Report explicitly labels accrual vs cash. The page. Asserted in
+  `TestReportPageStatesItsBasis`.
+- [x] The report's per-invoice figures agree to the cent with the invoice's own arithmetic
+  (per-line GST summed, ADR-006), not a document-level 1/11.
+  `TestReportUsesPerLineGSTRounding`.
 
 **Review focus (adversarial, mandatory):** double counting between accrual income and
 payments received, GST accidentally included in income, voided/draft invoices leaking
 into totals, and timezone at the FY boundary.
+
+- [x] Review executed: `docs/reviews/M11-reports.md`, a fresh adversarial session. No
+  blocker in the arithmetic, but three P1s: the CSV omitted raw cents for exactly the four
+  cash figures a spreadsheet reader sums (contradicting the spec's own words); a vendor name
+  beginning `=` reached the file verbatim and would run on open (CWE-1236, now fixed and
+  pinned); and the income total's drill-through listed voided invoices the total excluded.
+  All eight findings closed with mutation-verified tests; see the report's § Resolution.
 
 ---
 
@@ -833,19 +851,46 @@ next available number.
   (suppressed, hard-bounced, no address). Draft-only is a per-template opt-out.
 
 **Acceptance criteria**
-- Running the scheduler twice for the same period generates **one** invoice. Tested
-  with a fake clock.
-- A monthly template over 12 fake months produces 12 invoices numbered `R<seq>` with
-  the sequence advancing normally for manual invoices in between. Tested.
-- Yearly on 29 February issues once on 28 February in a non-leap year. Tested.
-- Container down across two periods → one catch-up invoice and a warning listing the
+- [x] Running the scheduler twice for the same period generates **one** invoice. Tested
+  with a fake clock. `TestRecurringRunTwiceGeneratesOneInvoice`; the transaction makes the
+  UNIQUE index unreachable in normal operation, so `TestStaleCursorDoesNotDuplicateORRetryForever`
+  reaches it (a restored/rewound cursor) and proves the index — not the cursor check — is
+  the authority, and that a refusal advances the cursor instead of retrying for ever.
+- [x] A monthly template over 12 fake months produces 12 invoices numbered `R<seq>` with
+  the sequence advancing normally for manual invoices in between.
+  `TestTwelveMonthlyRunsProduceTwelveRInvoices` issues a manual invoice at month 6 and
+  asserts the last recurring number is not `RINV-2026-0012`.
+- [x] Yearly on 29 February issues once on 28 February in a non-leap year. Tested.
+  `TestYearlyOnLeapDayIssuesOnceOnTwentyEighth` (2024-02-29 then 2025-02-28, and the
+  invoice's own `issue_date` is the 28th, not 1 March), plus `TestYearlyOnLeapDayIssuesOnTheTwentyEighth`
+  on the pure arithmetic.
+- [x] Container down across two periods → one catch-up invoice and a warning listing the
   skipped period. Tested, and the behaviour matches F11.5 exactly.
-- Generated invoices snapshot the template's prices; editing the template afterwards
-  does not change them. Tested.
+  `TestCatchUpAcrossTwoPeriodsGeneratesOneAndWarns` (April generated, February and March
+  counted skipped, exactly two invoices in the table) and `TestSettleCatchesUpExactlyOnce`.
+- [x] Generated invoices snapshot the template's prices; editing the template afterwards
+  does not change them. Tested. `TestGeneratedInvoiceSnapshotsTheTemplatesPrices` (and the
+  next period does use the new price, so it is a snapshot rather than a stale copy) and
+  `TestRecurringTemplatesDoNotChangeIssuedInvoices` through the form.
+- [x] **F11.7's compensating control** — the criterion the plan calls its highest-risk
+  default: a generation that cannot be sent is issued and flagged, never skipped and never
+  sent to a bad address. `TestHeldInvoiceIsIssuedAndFlagged`, and
+  `TestHeldInvoiceIsVisibleOnTheInvoicePageAndTheList` proves it surfaces on both screens a
+  person looks at. `TestGenerationRollsBackWithTheSend` proves the same-transaction
+  promise: a failed delivery decision leaves no invoice and an un-advanced cursor.
+- [x] A paused template cannot fire, and a mis-typed price on the template form is a
+  refusal rather than a $0.00 line a template would then generate unattended monthly.
+  `TestPausedTemplateDoesNotFire`, `TestRecurringTemplateRefusesAMisTypedPrice`,
+  `TestRecurringRefusalKeepsTheAutoSendChoice`.
 
 **Review focus (adversarial):** double generation under a worker restart mid-run,
 timezone/DST at month boundaries, whether a disabled template can still fire, and
 whether catch-up can backfill a flood.
+
+**Design decision recorded in ADR-016:** catch-up is computed arithmetically
+(`Schedule.Settle` returns the last due period plus a skipped count), never by walking and
+collecting. That is what makes "one catch-up, never a flood" true by construction — there
+is no function that returns a list of missed periods to iterate.
 
 ---
 

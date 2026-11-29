@@ -2414,3 +2414,194 @@ deferral.
 - **M11 (reports, P&L by FY).** Everything it needs now exists: issued invoices, payments,
   and expenses with GST and categories. The FY boundary helpers (`invoice.FYFor`,
   `FYBounds`, `FormatFYLabel`) are already tested, and expenses are filtered through them.
+
+---
+
+## 2026-11-29 — M11: a P&L by financial year, and the four ways it could lie
+
+Milestone: 11 (reports)   Status: **done, reviewed, all findings fixed**
+
+### What happened
+
+`internal/store/report.go` aggregates one Australian financial year: income from issued
+invoices by issue date, payments received as a separate figure, expenses by category, GST in
+its own section, and income-by-customer / expenses-by-vendor. `internal/web/reports.go`
+renders it and the same figures as CSV. Two routes: `/reports` and `/reports.csv`.
+
+The milestone's real work was resisting the four ways a small-business P&L is wrong:
+
+1. **Double counting.** Income is accrual (issued invoices); payments received is its own
+   subtotal and is never added. `grep -n "Payments" internal/store/report.go` shows the
+   figure only ever assigned and rendered.
+2. **GST as profit.** Income is the ex-GST subtotal, expenses are ex-GST, and the GST
+   section sits below net profit with a sentence saying it is held for the ATO. Per-line GST
+   is summed via `invoice.ComputeTotals` — the same function the document uses — never a
+   document-level 1/11, because the two differ by a cent on real data and the report has to
+   agree with the invoice it links to.
+3. **Voided and draft leakage.** `issued_at IS NOT NULL AND voided_at IS NULL` in the
+   SELECT. A voided invoice keeps its number, so a naive `number IS NOT NULL` would have
+   counted cancelled work as revenue.
+4. **The wrong year.** Both ends come from `invoice.FYBounds` (Sydney), and the filter is on
+   `issue_date` — the date the document shows — not `issued_at`, so a backdated invoice
+   lands in the year it belongs to.
+
+Also closed **M10's N-11**: `/expenses` ran the same filter three times per request for its
+header, its breakdown and its rows. `store.TotalsForRows` computes both figures from the
+rows already fetched, so they cannot disagree with the table under them.
+
+### The live drill found what the tests had blessed
+
+Flipping `CAFF_GST_REGISTERED` to false on a database whose expenses already carried GST
+printed **"the figures above are zero"** directly beneath **$23.00 of credited GST**. The
+sentence and the arithmetic disagreed in one paragraph. Fixed by distinguishing "charged
+none" from "recorded none", with a test for each state. This is the sixth milestone where
+the drill found what the suite did not.
+
+The same drill also seeded three issued invoices across two financial years, one voided, a
+payment and three expenses through the real forms, and read back both the page and the CSV:
+
+```
+FY2026-27 csv: income 2 invoices $1,045.45 ex GST, $104.55 GST; expenses $253.00 inc
+               ($230.00 ex); net profit $815.45; payments received $600.00;
+               GST net $81.55
+FY2025-26 csv: income 1 invoice $454.55 ex GST; expenses $55.00; net $404.55
+voided:        INV-2026-0004 excluded from both, present in the ledger
+```
+
+### Review: `docs/reviews/M11-reports.md` — no blocker in the arithmetic, three P1s elsewhere
+
+The reviewer ran 15 mutations (11 killed) and a live server. Its findings were all about
+*delivery*, which is the pattern in this project: the numbers were right and the artifacts
+around them were not.
+
+- **F1** — the CSV carried raw cents for the totals but left `amount_cents` empty for
+  `Paid`, `Outstanding`, `Overdue` and `Overpaid`: exactly the four cash figures a
+  cash-basis reader sums. F8.7 says *every* money cell. Fixed; the test is generic so a
+  future row cannot forget.
+- **F2** — **spreadsheet formula injection (CWE-1236).** A vendor named
+  `=HYPERLINK("http://evil.example","Click to verify")` reached the file verbatim and would
+  run when the owner opened the export. I had already added `safeCSVCell` when the review
+  landed; it verified the payload survives `encoding/csv` unescaped and reviewed the fix.
+  The fix neutralises only the two text columns — quoting a negative amount would turn every
+  loss into a string a spreadsheet cannot sum, which is the opposite defect. Both directions
+  are now pinned.
+- **F3** — the income total's drill-through listed voided invoices the total excluded, so a
+  correct total looked wrong. Added `ListInvoicesOptions.ExcludeVoid` and
+  `?exclude_void=1`; the ordinary ledger view still shows them.
+- **F4–F7** — unfiltered drill-throughs (the by-customer and by-vendor links), unclaimable
+  GST dropped from net profit while unregistered (net profit was *overstated* by money the
+  business cannot recover — the arithmetic now matches the page's own sentence), a
+  self-referential `TotalsForRows` equivalence plus an armed `Limit` trap, and four
+  surviving mutants.
+
+Every finding is closed in the report's § Resolution table with a mutation-verified test.
+
+### Evidence
+
+- `make check` → css-check 181/190 classes, `go vet` clean, `CGO_ENABLED=0` build clean,
+  `go test ./...` all `ok` offline, `gofmt -l .` empty.
+- Live drill transcript above; screenshots at 375 px and 1440 px of the report.
+- Mutation audit (a `/tmp` copy, ~20 mutations, 18 caught; the 2 that survived named the
+  gap and became tests): voided counted, drafts counted, FY widened a day, year from
+  `issued_at`, deleted payments counted, overdue from outstanding alone, net profit with
+  GST, CSV grossed up, GST net as a sum, category/vendor rows dropped, unknown FY accepted,
+  nav link removed, report allow-listed, print rule removed from the sheet, GST-collected ⇄
+  credited swapped, document-level 1/11, negative outstanding, `?fy=` untrimmed,
+  `ReportYears` dropping the current year, vendor total off by a cent.
+
+### Deferred / open
+
+- The reviewer could not seed a multi-invoice report through HTTP (no fixture seeder
+  exists); the live drill above covers that gap, and `TestReportCSVMatchesThePage` asserts
+  the two artifacts agree.
+- The print stylesheet is asserted by name in `css-check.py` and was verified by promoting
+  the print rules to `all` and measuring computed styles, because a print sheet cannot be
+  seen in a screenshot.
+
+---
+
+## 2026-11-29 — M12: recurring invoices, and the four ways an auto-mailer embarrasses you
+
+Milestone: 12 (recurring invoices)   Status: **built, drilled, mutation-audited, in review**
+
+### What happened
+
+`internal/invoice/recurrence.go` is the period arithmetic and nothing else, so it is proven
+without a database, a clock or a worker. `internal/store/recurring.go` is the template CRUD
+and the generation transaction. `internal/mail/recurring.go` implements the delivery
+decision. `internal/web/recurring.go` and two templates are the screens. The worker gained a
+third ticker and one pass.
+
+The design decision worth arguing about is **ADR-016**: catch-up is computed
+arithmetically, never walked. `Schedule.Settle(cursor, now)` returns whether anything is
+due, the *last* due period, and how many were skipped — from one subtraction on month/year
+indices. There is no function anywhere that returns a list of missed periods, because a list
+is an invitation to iterate it, and iterating it is the flood F11.5 forbids. That makes
+"one catch-up invoice, never a flood" true by construction rather than by a caller choosing
+restraint.
+
+Four things the tests pin hard, and two defects the drill found:
+
+- **`time.Date` normalisation is the trap this file exists to avoid.** `time.Date(y, 4, 31)`
+  is 1 May, and `AddDate(1,0,0)` on 29 February 2024 is 1 March 2025. The anchor day is
+  clamped *inside* the month, so 31 April is 30 April and a yearly template on the 29th
+  issues on the 28th without drifting forward, year after year.
+- **The UNIQUE index is the authority for one-period-one-invoice**, and the transaction
+  makes it unreachable in normal operation. My first mutation audit missed that this meant
+  the *mapping* from a UNIQUE violation to "advance the cursor" was untested — removing both
+  it and the pre-check left the suite green. `TestStaleCursorDoesNotDuplicateORRetryForever`
+  reaches the path by rewinding the cursor as a restore would, and now the mutation fails.
+- **A generation that cannot be sent is issued and flagged** (F11.7). No address, a
+  suppression, a hard bounce or unconfigured SMTP each issue the invoice and record the
+  reason against it in the same commit.
+- **A deadlock that would have presented as a hang.** `ReadinessFor`, `IsSuppressed` and
+  `HardBouncesFor` took a `*sql.DB`, so a check from inside the generation transaction would
+  have queried the pool while holding SQLite's write lock. Each gained an `In` variant on
+  the caller's seam.
+
+### The drill found two defects the tests had blessed
+
+1. **The held list printed `$0.00` for a $1,100 invoice.** `UnsentInvoices` scanned rows and
+   returned them without deriving their totals, so every amount on the list was zero — a
+   list of amounts that are all zero is worse than no list. Found by reading the page after
+   running `worker --once` for real. Fixed by deriving, with a test that asserts the figure
+   is present *and* that no `$0.00` appears.
+2. **Every link inside a paragraph measured 32 px at 375 px**, under the 44 px floor. The
+   prose exemption used `display: inline` with vertical padding, which does not grow an
+   inline box's measured height. Now `inline-block` with an explicit floor and
+   `vertical-align: middle`, so the paragraph still flows and the target is 44 px. Measured
+   again after: `smallTapTargets: 0` on `/recurring`, no overflow.
+
+### Evidence
+
+- `make check` clean; `go test -race ./internal/store -run TestConcurrentGeneration -count=5`
+  ok; 12 store tests and 9 web acceptance tests for this milestone.
+- Mutation audit (a `/tmp` copy, 13 mutations, all caught): period pre-check removed together
+  with the violation mapping (survived → new test), hold reason not recorded, delivery
+  skipped entirely, paused template fires, template lines not copied, number allocated with
+  `recurring=false`, first-due-period catch-up (the flood), anchor day not clamped, the
+  not-yet-due adjustment removed, end date not clamped, totals not derived on the held list.
+- **Live drill**: created a template through the form; `worker --once` generated
+  `RINV-2026-0005` for period `2026-11-01` with
+  `held="Email is not configured on this server, so the invoice was issued and not sent."`;
+  the invoice page and the recurring list both showed the hold with the reason; the invoice's
+  own total was $1,100.00 inc GST.
+- Screenshots at 375 px and 1440 px of the list and the form.
+
+### Deferred / open
+
+- **The adversarial review is running** (`docs/reviews/M12-recurring.md`). This milestone is
+  in the mandatory set: an auto-mailer that issues invoices unattended is the highest-risk
+  default in the plan. Findings to resolve before M13.
+- **`send_after_minutes` delays the queue row, not the issue.** F11.7 allows a
+  `send_after` delay; the invoice is issued at the scheduled time and the email's
+  `next_attempt_at` is pushed out. That is the reading that keeps "issued in the same
+  transaction as the generation" true, and it is recorded here because "send after" could
+  plausibly have meant "issue after".
+- The template list's pause toggle is a POST with a CSRF token but no `data-confirm` on
+  resume, deliberately: pausing is the safe direction and resuming has a visible
+  consequence on the next worker run, which the flash says.
+- M12 has no "delete template" action. A template that has generated invoices cannot be
+  deleted without deciding what happens to them, and F11.4's uniqueness means a re-created
+  template would collide on every period it already generated. Pausing is the supported
+  answer; deleting is a decision for the owner, recorded here rather than guessed.
