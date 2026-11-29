@@ -151,12 +151,27 @@ func TestTheLoopSendsAQueuedEmailAndStopsCleanly(t *testing.T) {
 		t.Errorf("the log does not record a clean stop:\n%s", logged.String())
 	}
 	// And the row is accepted, not left mid-flight.
-	e, err := store.EmailByID(context.Background(), f.store.DB(), f.emailID)
-	if err != nil {
-		t.Fatalf("EmailByID() error = %v", err)
+	//
+	// This waits for the terminal state rather than reading it once. The transport records the
+	// send *before* the acceptance is written, so reading the row the instant Count() reaches 1
+	// catches the row mid-transition and reported `sending` intermittently — a real race in the
+	// test, measured from a cold clone. Polling for the outcome the loop is meant to reach is
+	// what the test actually cares about.
+	deadline = time.Now().Add(5 * time.Second)
+	var e store.EmailLog
+	for {
+		var err error
+		e, err = store.EmailByID(context.Background(), f.store.DB(), f.emailID)
+		if err != nil {
+			t.Fatalf("EmailByID() error = %v", err)
+		}
+		if e.State == store.EmailSent || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if e.State != store.EmailSent {
-		t.Errorf("state = %q, want %q", e.State, store.EmailSent)
+		t.Errorf("state = %q, want %q (the loop never recorded the acceptance)", e.State, store.EmailSent)
 	}
 }
 
