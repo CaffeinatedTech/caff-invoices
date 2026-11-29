@@ -453,6 +453,30 @@ Explicitly out of scope, and the UI must not ask for them:
   already use.
 - **F9.5** PDF generation must not require a browser or a Python runtime in the
   container. See ADR-003.
+- **F9.6** A document is **rendered again whenever the amount owing changes**, so the PDF
+  reflects what a customer actually owes; a payment (recorded or deleted) appends a new
+  version rather than replacing one, so F9.1's "the bytes we sent are still reproducible"
+  is preserved.
+  - Once anything has been received, the document prints **Paid** and **Outstanding**
+    beneath the total. An invoice with nothing paid prints neither line: `$0.00 paid` is a
+    statement about a payment, and there was none.
+  - A **settled** invoice (paid, or overpaid — F5.3) carries a **PAID** mark beside the
+    heading. The mark is the derived status, not a recomputation, so it cannot disagree
+    with the badge on the invoice screen. It never alters a figure: an accountant
+    reconciling the page must see the same totals as the copy the customer was sent.
+  - A **voided** invoice is never re-rendered: it keeps the document it was issued with,
+    which is the record of what the customer received (F4.7, AGENTS.md 3).
+  - Added 2026-11-29 on owner feedback. It is a deliberate refinement of F9.1's snapshot
+    rule, and the two are reconciled by keeping every version rather than by overwriting.
+- **F9.7** The invoice screen must not lead with actions that are rare or destructive, and
+  must not offer a form for something that cannot happen:
+  - **Voiding** is behind a collapsed disclosure, and the reason field is inside it. It is
+    still one click to open, and a refused reason re-opens it so the refusal is visible.
+  - The **record-a-payment** form is offered only while something is owing. A settled or
+    overpaid invoice shows its payment history and no form, because an empty form there
+    invites a payment nobody owes and turns it into a flagged overpayment.
+  - The **Document** panel states which case applies: what was sent, what has been
+    re-rendered since, or why a voided document is the one it is.
 
 ### F10 — Email
 

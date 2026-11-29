@@ -219,7 +219,18 @@ func (s *Server) handleInvoicePayment(w http.ResponseWriter, r *http.Request) {
 				in.Amount.Format()); aerr != nil {
 				s.logger.WarnContext(r.Context(), "audit the payment", "invoice", id, "err", aerr)
 			}
-			http.Redirect(w, r, fmt.Sprintf("/invoices/%d?msg=payment-recorded", id), http.StatusSeeOther)
+			// F9.6: a payment changes what the document says, so the document is rendered
+			// again. It appends a version rather than replacing one (F9.1), which is what
+			// keeps the copy the customer already holds reproducible.
+			msg := "payment-recorded"
+			if rerr := s.rerenderAfterPayment(r, id); rerr != nil {
+				// The payment is recorded and the ledger is right; only the document is
+				// stale. That is worth saying on the page rather than failing the request,
+				// because re-recording the payment would be wrong.
+				s.logger.ErrorContext(r.Context(), "re-render the document after a payment", "invoice", id, "err", rerr)
+				msg = "payment-recorded-stale-document"
+			}
+			http.Redirect(w, r, fmt.Sprintf("/invoices/%d?msg=%s", id, msg), http.StatusSeeOther)
 			return
 		case errors.Is(err, store.ErrPaymentOnDraft):
 			s.redirectInvoiceError(w, r, id, "pay-draft")
@@ -245,6 +256,32 @@ func (s *Server) handleInvoicePayment(w http.ResponseWriter, r *http.Request) {
 	// Re-render the invoice page with the form's refusal in place. The invoice is
 	// unchanged: no payment was written.
 	s.renderInvoiceDetailWithPayment(w, r, inv, &form, http.StatusUnprocessableEntity)
+}
+
+// rerenderAfterPayment renders and stores the document again after money has been recorded
+// (F9.6), so the PDF says what has been received and carries the PAID mark when it is settled.
+//
+// It reads the invoice back from the database rather than using the copy the handler loaded,
+// because the payment has just been written and AmountPaid is derived from the payment rows
+// (F4.4): the copy in hand has no idea the money arrived.
+//
+// A voided invoice is skipped. The store refuses a document for one, and a withdrawal is not
+// a payment state — the correction for a voided invoice is a new invoice, never a re-render.
+func (s *Server) rerenderAfterPayment(r *http.Request, id int64) error {
+	inv, err := store.GetInvoice(r.Context(), s.st.DB(), id, s.cfg.GSTRegistered)
+	if err != nil {
+		return err
+	}
+	if inv.IsDraft() || inv.IsVoid() {
+		return nil
+	}
+	_, err = s.renderAndStoreDocument(r.Context(), inv)
+	if errors.Is(err, store.ErrDocumentExists) {
+		// The bytes did not change, so there is nothing to write. A document exists and is
+		// current; this is the "nothing new" case, not a failure.
+		return nil
+	}
+	return err
 }
 
 // renderInvoiceDetailWithPayment renders the invoice detail page with a payment
@@ -286,6 +323,14 @@ func (s *Server) handlePaymentDelete(w http.ResponseWriter, r *http.Request) {
 	err = store.DeletePayment(r.Context(), s.st.DB(), id, r.FormValue("reason"))
 	switch {
 	case err == nil:
+		// Deleting a payment changes the outstanding amount, so the document says the wrong
+		// thing until it is rendered again (F9.6). A failure here is logged and does not
+		// undo the deletion: the ledger is the record, and the document can be re-rendered
+		// from the invoice page.
+		if rerr := s.rerenderAfterPayment(r, payment.InvoiceID); rerr != nil {
+			s.logger.ErrorContext(r.Context(), "re-render the document after deleting a payment",
+				"invoice", payment.InvoiceID, "err", rerr)
+		}
 		q := url.Values{"msg": {"deleted"}}
 		http.Redirect(w, r, back.withQuery(q), http.StatusSeeOther)
 	case errors.Is(err, store.ErrPaymentMatched):
@@ -363,9 +408,13 @@ func (s *Server) loadPaymentSection(r *http.Request, inv store.Invoice, model *i
 		}
 		model.Payments = append(model.Payments, row)
 	}
-	// A payment form is only offered where the store would accept one. Saying "not
-	// payable" in a sentence is better than a form that refuses on submit.
-	model.CanPay = !inv.IsDraft() && !inv.IsVoid()
+	// A payment form is only offered where the store would accept one, and only while there
+	// is something left to pay (F5.6). Saying "not payable" in a sentence is better than a
+	// form that refuses on submit; an empty form under a settled invoice is worse than both,
+	// because it invites a payment nobody owes and then flags it as an overpayment.
+	//
+	// A partially paid invoice keeps the form: the next instalment is the normal case.
+	model.CanPay = !inv.IsDraft() && !inv.IsVoid() && inv.Status != invoice.StatusPaid
 	if model.CanPay && model.PaymentForm == nil {
 		form := blankPaymentForm(inv.ID)
 		model.PaymentForm = &form

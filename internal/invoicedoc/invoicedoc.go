@@ -70,7 +70,13 @@ func Render(inv store.Invoice, id Identity, gstRegistered bool) ([]byte, string,
 		ShowBuyerAddress: inv.BuyerDetailsRequired,
 		Lines:            lines,
 		Totals:           inv.Totals,
-		GSTLabel:         invoice.GSTLabel(gstRegistered),
+		// F9.6: what has been received, and whether that settles the invoice. Both are the
+		// store's derived figures (F4.4/F4.5), passed through rather than recomputed here, so
+		// the printed page and the invoice screen cannot disagree.
+		AmountPaid:  inv.AmountPaid,
+		Outstanding: inv.Outstanding(),
+		PaidInFull:  inv.Status == invoice.StatusPaid,
+		GSTLabel:    invoice.GSTLabel(gstRegistered),
 		Bank: pdf.Bank{
 			BSB:         id.BSB,
 			AccountNo:   id.AccountNo,

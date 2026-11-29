@@ -55,35 +55,46 @@
 </p>
 {{end}}
 
-{{/* Voiding needs a reason, and the reason is the only explanation a future reader
-     has for the gap in the numbering (F4.8), so the reason is a real field rather
-     than a message asking for something the page does not offer. The M5 review
-     found the previous version rendered a Void button with nowhere to type the
-     reason, so the only way to cancel an invoice was curl. */}}
+{{/* Voiding is a destructive action on the document a customer already holds, so it is not
+     printed on the page as an open panel: it sits behind a collapsed disclosure, and the
+     reason field is inside it. The reason is still a real field (F4.8: it is the only
+     explanation a future reader has for the gap in the numbering), and the M5 review's
+     finding still holds — a Void button with nowhere to type the reason made curl the only
+     way to cancel an invoice.
+
+     <details> rather than a modal or a script: it opens natively, is keyboard accessible,
+     works with JavaScript off, and costs no component. Owner feedback 2026-11-29: "Void
+     invoice should not be so prominent. Lets make it a button that reveals that panel."
+     The disclosure re-opens itself after a refused submit, because the refusal put a message
+     on the field inside it. */}}
 {{if and (not .Invoice.IsDraft) (not .Invoice.IsVoid)}}
-<section class="mt-4 rounded-lg border border-slate-200 bg-white p-4">
-  <h2 class="text-sm font-medium">Void this invoice</h2>
-  <p class="mt-1 text-sm text-slate-600">
-    Voiding keeps the number and the record forever; the number is never reissued.
-    Issue a new invoice to correct it.
-  </p>
-  <form method="post" action="/invoices/{{.Invoice.ID}}/void" class="mt-3"
-        data-confirm="Void this invoice? Its number stays with it and is never reused.">
-    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-    <label for="f_void_reason" class="block text-sm font-medium">Reason <span class="text-red-700" aria-hidden="true">*</span></label>
-    <input id="f_void_reason" name="void_reason" value="{{$.VoidReasonDraft}}"
-           {{if $.VoidReasonMissing}}aria-invalid="true" aria-describedby="f_void_reason_hint"{{end}}
-           class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
-           placeholder="Wrong amount, wrong customer, cancelled job">
-    <p id="f_void_reason_hint" class="mt-1 text-xs text-slate-500">
-      Stored with the invoice, because a gap in the numbering needs an explanation.
+<details class="mt-4 rounded-lg border border-slate-200 bg-white" {{if .VoidReasonMissing}}open{{end}}>
+  <summary class="cursor-pointer px-4 py-2 text-sm font-medium text-slate-700">
+    Void this invoice
+  </summary>
+  <div class="border-t border-slate-200 px-4 py-3">
+    <p class="text-sm text-slate-600">
+      Voiding keeps the number and the record forever; the number is never reissued.
+      Issue a new invoice to correct it.
     </p>
-    <button type="submit"
-            class="mt-3 rounded-md border border-red-300 bg-red-50 px-3 py-1.5 text-sm text-red-900 hover:bg-red-100">
-      Void invoice
-    </button>
-  </form>
-</section>
+    <form method="post" action="/invoices/{{.Invoice.ID}}/void" class="mt-3"
+          data-confirm="Void this invoice? Its number stays with it and is never reused.">
+      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <label for="f_void_reason" class="block text-sm font-medium">Reason <span class="text-red-700" aria-hidden="true">*</span></label>
+      <input id="f_void_reason" name="void_reason" value="{{$.VoidReasonDraft}}"
+             {{if $.VoidReasonMissing}}aria-invalid="true" aria-describedby="f_void_reason_hint"{{end}}
+             class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm"
+             placeholder="Wrong amount, wrong customer, cancelled job">
+      <p id="f_void_reason_hint" class="mt-1 text-xs text-slate-500">
+        Stored with the invoice, because a gap in the numbering needs an explanation.
+      </p>
+      <button type="submit"
+              class="mt-3 rounded-md border border-red-300 bg-red-50 px-3 py-1.5 text-sm text-red-900 hover:bg-red-100">
+        Void invoice
+      </button>
+    </form>
+  </div>
+</details>
 {{end}}
 
 {{with .Invoice.VoidReason}}
@@ -247,9 +258,15 @@
   {{end}}
 
   {{with .PaymentForm}}
-  <form method="post" action="/invoices/{{.InvoiceID}}/payments" class="mt-5 border-t border-slate-100 pt-4">
+  {{/* The form is behind a disclosure so a page for an invoice with no payment does not lead
+       with a five-field money form, and one with several payments does not repeat it above
+       the history. It opens itself when it has errors to show: a refused payment must not be
+       hidden behind the control the owner just used. Owner feedback 2026-11-29: "lets not
+       show the full record a payment panel always." */}}
+  <details class="mt-5 border-t border-slate-100 pt-4" {{if .Errors}}open{{end}}>
+  <summary class="cursor-pointer text-sm font-medium text-slate-700">Record a payment</summary>
+  <form method="post" action="/invoices/{{.InvoiceID}}/payments" class="mt-3">
     <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-    <h3 class="text-xs uppercase tracking-wide text-slate-500">Record a payment</h3>
     <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
       <div>
         <label for="f_payment_amount" class="block text-sm font-medium">Amount <span class="text-red-700" aria-hidden="true">*</span></label>
@@ -295,9 +312,11 @@
     </button>
     <p class="mt-2 text-xs text-slate-500">
       Payments are recorded as they arrive. Recording more than the total is allowed and
-      flagged; recording a payment does not change the invoice's amount.
+      flagged; recording a payment does not change the invoice's amount. The PDF is
+      rendered again afterwards so it shows what has been paid.
     </p>
   </form>
+  </details>
   {{end}}
 </section>
 {{end}}
@@ -311,9 +330,24 @@
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div>
       <h2 class="text-lg font-semibold tracking-tight">Document</h2>
-      <p class="mt-1 text-sm text-slate-600">
-        The PDF that was rendered when this invoice was issued. Downloading serves the
-        stored file, not a fresh render, so the amounts are the ones the customer has.
+      {{/* The wording has to be true in three states, so it is written from the document's
+           own facts rather than as one sentence: an unpaid invoice is the document the
+           customer was sent, a paid one has been re-rendered since (F9.6), and a voided one
+           keeps the document it was issued with for ever. */}}
+      <p class="mt-1 max-w-prose text-sm text-slate-600">
+        {{if .Invoice.IsVoid}}
+        The PDF this invoice was issued with. A voided invoice is never re-rendered: it is
+        the record of what the customer received.
+        {{else if eq .Invoice.Status "paid"}}
+        Rendered again when the payment was recorded, so it shows the amount paid and the
+        PAID mark. Every earlier rendering is kept below.
+        {{else if .Invoice.AmountPaid.IsZero}}
+        The PDF rendered when this invoice was issued. Downloading serves the stored file,
+        so it is exactly what the customer was sent.
+        {{else}}
+        Rendered again after the payments recorded against it, so it shows what has been
+        paid and what is still outstanding. Earlier renderings are kept below.
+        {{end}}
       </p>
     </div>
     <div class="flex flex-wrap items-center gap-2">
@@ -365,7 +399,8 @@
       {{end}}
     </ul>
     <p class="mt-2 text-xs text-slate-500">
-      A re-render adds a version; it never replaces the bytes a customer already has.
+      A re-render adds a version; it never replaces the bytes a customer already has. The
+      newest version is what a new email would attach.
     </p>
   </div>
   {{end}}

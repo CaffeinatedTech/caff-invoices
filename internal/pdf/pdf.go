@@ -43,7 +43,10 @@ import (
 // document with no codes renders exactly as v1 did, but the version is bumped
 // anyway: the renderer changed, and a stored v1 document must stay identifiable as
 // the older layout rather than being indistinguishable from a v2 with no codes.
-const GeneratorVersion = 2
+// v3: Paid and Outstanding rows once anything has been received, and a PAID mark
+// beside the heading when the invoice is settled (F9.6, owner decision). A document
+// for an unpaid invoice renders exactly as v2 did.
+const GeneratorVersion = 3
 
 // Seller is the supplier identity printed at the top of the page (F9.4, F5a.3).
 // The ABN is always printed; it identifies the supplier whether or not it is
@@ -121,6 +124,22 @@ type Document struct {
 	// an absent line reads as an omission and a zero line reads as a statement.
 	GSTLabel string
 
+	// Paid and Outstanding are printed beneath the total once anything has been
+	// received (F9.6). They are the store's derived figures, never recomputed here —
+	// the same rule as a line total — so the page cannot disagree with the ledger.
+	//
+	// AmountPaid is zero on the document an invoice is issued with, and a document with
+	// a zero AmountPaid prints neither line: an invoice nobody has paid should not carry
+	// a "$0.00 paid" line, which reads as a statement about a payment rather than about
+	// the absence of one.
+	AmountPaid  money.Cents
+	Outstanding money.Cents
+	// PaidInFull prints the PAID marker. It is a caller-computed fact (the invoice's
+	// derived status, F4.5) rather than `Outstanding <= 0` here, so the marker and the
+	// status badge on the invoice page can never disagree; an overpayment is paid in
+	// full, with the extra flagged on the page and not absorbed into the total (F5.3).
+	PaidInFull bool
+
 	Bank  Bank
 	Notes string
 }
@@ -175,6 +194,9 @@ func Render(doc Document) ([]byte, error) {
 type painter struct {
 	pdf *gofpdf.Fpdf
 	doc Document
+	// headingY is where the heading was drawn, so the PAID mark can sit beside it rather
+	// than at a guessed offset from the parties block.
+	headingY float64
 }
 
 func (p *painter) render() ([]byte, error) {
@@ -182,6 +204,7 @@ func (p *painter) render() ([]byte, error) {
 		return nil, err
 	}
 	p.pageHeader()
+	p.paidMark()
 	p.parties()
 	p.table()
 	p.totals()
@@ -261,6 +284,7 @@ func (p *painter) pageHeader() {
 	p.pdf.Ln(10)
 	p.pdf.SetTextColor(15, 23, 42)
 	p.pdf.SetFont(fontFamily, "B", 26)
+	p.headingY = p.pdf.GetY()
 	p.pdf.CellFormat(p.contentWidth(), 32, cleanLine(d.Heading), "", 1, "L", false, 0, "")
 
 	p.pdf.SetDrawColor(203, 213, 225)
@@ -500,6 +524,57 @@ func (p *painter) totals() {
 	p.pdf.SetFont(fontFamily, "B", 12)
 	p.pdf.CellFormat(labelW, 18, "Total", "", 0, "R", false, 0, "")
 	p.pdf.CellFormat(valueW, 18, d.Totals.Total.Format(), "", 1, "R", false, 0, "")
+
+	// Paid / Outstanding (F9.6). Printed only once something has been received, so the
+	// document an invoice is issued with carries the two lines it always did — an invoice
+	// nobody has paid must not read "$0.00 paid", which is a statement about a payment.
+	if d.AmountPaid.IsZero() {
+		return
+	}
+	p.pdf.SetFont(fontFamily, "", 10)
+	p.pdf.SetTextColor(71, 85, 105)
+	p.pdf.SetX(marginLeft + indent)
+	p.pdf.CellFormat(labelW, 16, "Paid", "", 0, "R", false, 0, "")
+	p.pdf.SetTextColor(15, 23, 42)
+	p.pdf.CellFormat(valueW, 16, d.AmountPaid.Format(), "", 1, "R", false, 0, "")
+
+	p.pdf.SetX(marginLeft + indent)
+	p.pdf.SetTextColor(71, 85, 105)
+	p.pdf.CellFormat(labelW, 16, "Outstanding", "", 0, "R", false, 0, "")
+	p.pdf.SetTextColor(15, 23, 42)
+	p.pdf.SetFont(fontFamily, "B", 10)
+	p.pdf.CellFormat(valueW, 16, d.Outstanding.Format(), "", 1, "R", false, 0, "")
+}
+
+// paidMark prints the PAID stamp beside the heading (F9.6).
+//
+// It is drawn rather than added to the heading text, because the heading is "Invoice" or
+// "Tax invoice" — words with legal meaning (F4.10) — and appending "PAID" to them produces a
+// phrase that is neither. Two things must be true of this for an accountant to accept it:
+// the marker states the fact without altering any figure, and it is impossible to mistake
+// for a payment instruction, so it is drawn with the same weight as the heading and in the
+// page's ink rather than in red.
+func (p *painter) paidMark() {
+	if !p.doc.PaidInFull {
+		return
+	}
+	// Remember where the heading was drawn: pageHeader leaves the cursor below the rule.
+	const (
+		markW = 84.0
+		markH = 26.0
+	)
+	x := pageWidth - marginRight - markW
+	y := p.headingY - markH - 2
+	if y < marginTop {
+		return
+	}
+	p.pdf.SetDrawColor(22, 101, 52)
+	p.pdf.SetTextColor(22, 101, 52)
+	p.pdf.SetLineWidth(1.2)
+	p.pdf.Rect(x, y, markW, markH, "D")
+	p.pdf.SetFont(fontFamily, "B", 15)
+	// Centred inside the box: +1pt nudges the baseline to optical centre.
+	p.pdf.Text(x+markW/2-p.pdf.GetStringWidth("PAID")/2, y+markH/2+5, "PAID")
 }
 
 // payment prints the bank details and the payment reference (F9.4, F10.5).

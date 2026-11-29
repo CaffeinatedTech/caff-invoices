@@ -552,3 +552,100 @@ func TestItemCodeChangesTheBytes(t *testing.T) {
 		t.Fatal("a line's item code did not change the rendered bytes")
 	}
 }
+
+// TestPaidFiguresAndMarker is F9.6's rendering half: a document with money received prints
+// Paid and Outstanding, and a settled one carries the PAID mark.
+//
+// The negative half matters just as much. The document an invoice is *issued* with must be
+// unchanged — no "$0.00 paid" line, no marker — both because it is the page the customer
+// acts on and because it is what every existing stored v1/v2 document contains; a re-render
+// that added a zero line would make an untouched invoice look like it had been edited.
+func TestPaidFiguresAndMarker(t *testing.T) {
+	unpaid := sample(t)
+	got := extract(t, unpaid)
+	if strings.Contains(got, "Outstanding") {
+		t.Error("an unpaid document printed an Outstanding row")
+	}
+	if strings.Contains(got, "PAID") {
+		t.Error("an unpaid document carried the PAID mark")
+	}
+
+	partial := sample(t)
+	partial.AmountPaid = money.FromDollars(100)
+	partial.Outstanding = partial.Totals.Total.Sub(partial.AmountPaid)
+	got = extract(t, partial)
+	for name, want := range map[string]string{
+		"paid":        "Paid",
+		"paidAmount":  partial.AmountPaid.Format(),
+		"outstanding": partial.Outstanding.Format(),
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("a part-paid document is missing %s (%q):\n%s", name, want, got)
+		}
+	}
+	if strings.Contains(got, "PAID") {
+		t.Error("a part-paid document carried the PAID mark")
+	}
+
+	paid := sample(t)
+	paid.AmountPaid = paid.Totals.Total
+	paid.Outstanding = 0
+	paid.PaidInFull = true
+	got = extract(t, paid)
+	if !strings.Contains(got, "PAID") {
+		t.Errorf("a paid document has no PAID mark:\n%s", got)
+	}
+	if !strings.Contains(got, paid.AmountPaid.Format()) {
+		t.Error("a paid document does not print the amount paid")
+	}
+	if !strings.Contains(got, "$0.00") {
+		t.Error("a paid document does not print a zero outstanding amount")
+	}
+}
+
+// TestPaidMarkerChangesTheBytes: the marker and the figures are part of the document, so a
+// settled invoice must not render byte-identically to the same invoice unpaid. Without this
+// the content-hash identity would treat the paid document as a duplicate of the unpaid one
+// and never store it.
+func TestPaidMarkerChangesTheBytes(t *testing.T) {
+	unpaid := sample(t)
+	paid := sample(t)
+	paid.AmountPaid = paid.Totals.Total
+	paid.Outstanding = 0
+	paid.PaidInFull = true
+
+	a, err := Render(unpaid)
+	if err != nil {
+		t.Fatalf("Render(unpaid) error = %v", err)
+	}
+	b, err := Render(paid)
+	if err != nil {
+		t.Fatalf("Render(paid) error = %v", err)
+	}
+	if bytes.Equal(a, b) {
+		t.Fatal("a settled invoice rendered byte-identically to the unpaid one")
+	}
+}
+
+// TestThePaidMarkDoesNotAlterFigures: the marker is a statement of fact, not an action. Every
+// total on the page must still be the document's, so an accountant reconciling it sees the
+// same numbers as the unpaid copy.
+func TestThePaidMarkDoesNotAlterFigures(t *testing.T) {
+	paid := sample(t)
+	paid.AmountPaid = paid.Totals.Total
+	paid.Outstanding = 0
+	paid.PaidInFull = true
+	got := extract(t, paid)
+
+	for _, want := range []string{
+		paid.Totals.Subtotal.Format(),
+		paid.Totals.GST.Format(),
+		paid.Totals.Total.Format(),
+		paid.Lines[0].Total.Format(),
+		paid.Number,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("a paid document no longer prints %q", want)
+		}
+	}
+}

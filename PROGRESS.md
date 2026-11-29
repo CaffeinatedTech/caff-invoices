@@ -3337,3 +3337,86 @@ thing a screenshot review would have missed.
 
 Files a future reader should look at first: `internal/web/invoice_editor.go` (`parseLineRows`,
 the `remove_line` branch) and `web/templates/layout.html` (the measure, with the reason).
+
+### M15 follow-up 3 — the invoice page (2026-11-29)
+
+Three reports, all on one screen:
+
+> Void invoice should not be so prominent. Lets make it a button that reveals that panel.
+
+> Payments - lets not show the full record a payment panel always. When the invoice is paid
+> there is no need to see it.
+
+> Document - I understand that you might want to see the original document that the customer
+> received, but when a payment is made, I would like the PDF to be rendered again to show the
+> new amount, and PAID if it is fully paid.
+
+**(1) Voiding behind a disclosure.** `<details>` with the reason field inside it, rather than
+a panel standing open on every issued invoice. Native open/close, keyboard accessible,
+JavaScript-off, and the refusal re-opens it (`VoidReasonMissing` already drove the flag) so an
+error inside it is never hidden.
+
+**(2) The payment form only while something is owing.** Decided server-side
+(`model.CanPay = … && inv.Status != invoice.StatusPaid`) rather than by hiding it in the
+template, because an empty form on a settled invoice invites a payment nobody owes — which
+would then be recorded and flagged as an overpayment. Two disclosures now: the payment form
+(still offered while part-paid, because the next instalment is the normal case) and the void
+panel. The history stays visible; the form is what goes. It opens itself when a refused
+payment has errors to show.
+
+**(3) The document re-renders on payment.** This is the interesting one, and it needed an ADR
+(**ADR-019**) because it refines F9.1. That rule is *"the bytes we sent are still
+retrievable"*, not *"the document is frozen"* — and the implementation had drifted to the
+second reading, so a settled invoice's PDF still said the full amount was owing. The rule it
+protects is untouched: every version is kept, and the Document panel lists them.
+
+- The PDF prints **Paid** and **Outstanding** beneath the total once anything has been
+  received, and a **PAID** mark beside the heading when the invoice is settled. Both come from
+  the store's derived figures (`inv.AmountPaid`, `inv.Outstanding()`, `inv.Status`), passed
+  through `invoicedoc` — never recomputed in the renderer, so the page and the document cannot
+  disagree.
+- A document with nothing paid prints neither line: `$0.00 paid` is a statement about a
+  payment, and there was none. That also means every unpaid invoice renders exactly as it did
+  before, which is what keeps the committed fixture meaningful.
+- **Deleting** a payment re-renders too. The content-hash identity then usually re-marks the
+  original version current rather than appending a fourth — verified live, and it is the
+  correct behaviour: those exact bytes are what the invoice now says.
+- A **voided** invoice is never re-rendered (the store already refuses it), and the Document
+  panel's wording now states which of the three cases applies instead of one sentence that was
+  false in two of them.
+- **Render failure does not fail the payment.** The ledger is the record; the page says the
+  PDF is stale and Re-render is the fix. Failing a recorded payment because a PDF could not be
+  produced would be the worse trade.
+
+`GeneratorVersion` 2 → 3, fixture regenerated. The PAID mark is measured with
+`GetStringWidth` and boxed in the page's ink (not red), drawn beside the heading rather than
+appended to it — the heading is "Invoice"/"Tax invoice", words with legal meaning (F4.10), and
+"Tax invoice PAID" is neither one thing nor the other.
+
+**Evidence.** `make check` clean (194 template classes, 4 print rules). Live browser pass
+against the dev database, real Chrome:
+
+| state | payment form | disclosures | document |
+|---|---|---|---|
+| unpaid | shown, collapsed | void | no Paid/Outstanding rows (v1) |
+| part-paid | shown | void | Paid $50.00 / Outstanding $60.00 (v2) |
+| paid | **gone** | void | PAID mark, Paid $110.00 / Outstanding $0.00 (v3) |
+| overpaid | gone, flagged | void | PAID mark |
+| voided | gone | **none** | the document it was issued with; never re-rendered |
+
+Rendered `pdftoppm` of the paid document inspected by eye: the mark sits clear of the heading
+and the figures are unchanged. Paying through the browser then reloading showed the form gone
+and `docVersion 2`, with the flash message saying the PDF had been rendered again. No sideways
+scroll at 375 px on any of the three states.
+
+New tests: `TestRecordingAPaymentRendersTheDocumentAgain` (v1 → v2 → v3, all three still
+readable), `TestDeletingAPaymentRendersTheDocumentAgain` (the current bytes no longer claim the
+payment, and the re-marked row is current), `TestThePaymentFormDisappearsWhenNothingIsOwing`,
+`TestAnOverpaymentKeepsTheFormAway`, `TestVoidingIsBehindADisclosure` (structural, on the
+parsed DOM; a refused reason opens it), and three PDF tests pinning the figures, the marker,
+that the marker changes the bytes, and that it does not alter any total.
+
+One test bug worth recording: `TestVoidingIsBehindADisclosure` first failed because it followed
+a redirect with the test helper, which does not carry the `Location` query — so it looked at a
+clean page instead of the refusal. The behaviour was correct all along; the test now GETs the
+redirect target explicitly.

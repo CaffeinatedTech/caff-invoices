@@ -1161,6 +1161,10 @@ Decision: ADR-018.
   **wider** — `max-w-6xl` instead of `max-w-3xl` (Q8) — because the eight-column lines table
   squeezed the description to a few words. The description column also carries a `min-w`
   floor so it stays usable at 375 px, where the table scrolls in its own wrapper as before.
+- [x] Owner feedback round four, all on the invoice page: **voiding** is a collapsed
+  disclosure (F9.7), the **record-a-payment form** is offered only while something is owing
+  (F9.7), and a **payment re-renders the PDF** so it shows Paid/Outstanding and a PAID mark
+  when settled (F9.6, ADR-019). `GeneratorVersion` 3; fixture regenerated.
 - [x] `make check` clean; `docs/requirements.md`, ADR-018, `PLAN.md`, `PROGRESS.md` updated.
 
 ---

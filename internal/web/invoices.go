@@ -550,7 +550,14 @@ func (s *Server) handleInvoiceDetail(w http.ResponseWriter, r *http.Request) {
 		model.Message = "Queued. The worker sends it from here, and the attempt appears below with whether the mail server accepted it."
 	}
 	if r.URL.Query().Get("msg") == "payment-recorded" {
+		model.Message = "Payment recorded. The outstanding amount is now what the payments leave owing, and the PDF has been rendered again to show it."
+	}
+	if r.URL.Query().Get("msg") == "payment-recorded-stale-document" {
+		// The payment landed; only the document did not refresh. Saying so is the honest
+		// report, and the page's Re-render button is the fix — re-recording the payment
+		// would double it.
 		model.Message = "Payment recorded. The outstanding amount is now what the payments leave owing."
+		model.Error = "The PDF could not be rendered again, so it still shows the amount before this payment. Use Re-render in the Document panel; do not record the payment twice."
 	}
 	if r.URL.Query().Get("msg") == "deleted" {
 		model.Message = "Payment deleted. The outstanding amount has been recalculated and the deletion is in the audit log."

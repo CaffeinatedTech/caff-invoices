@@ -758,3 +758,47 @@ and it is a different function whose name says so.
   - Rejected: a FK with `ON DELETE RESTRICT` and a rename cascade (a cascade writes to
     issued invoices, which is exactly what F4.7 forbids); storing both the code and a
     FK (two truths, and a schema that has to decide which wins when they disagree).
+
+# ADR-019 — A payment re-renders the document, and every version is kept
+
+- Status: accepted (2026-11-29), from owner feedback during manual testing: *"when a payment
+  is made, I would like the PDF to be rendered again to show the new amount, and PAID if it
+  is fully paid."*
+- Context: F9.1 says an invoice's PDF is **stored, not re-rendered on download**, because
+  the copy a customer holds must stay reproducible. Read strictly that means the document
+  never changes after issue — which was the original implementation: no re-render on a
+  payment, so a settled invoice's PDF still said the full amount was owing, and downloading
+  it gave the owner a document that contradicted their own ledger.
+  - The rule F9.1 protects is **"the bytes we sent are still retrievable"**, not **"the
+    document is frozen"**. Those are different claims, and only the first one is about
+    correctness. A PDF that omits a payment the business has recorded is not a record of
+    anything; it is a stale copy of a live fact.
+- Decision: **a payment re-renders the document, and the previous bytes are kept.**
+  - `invoice_documents` already appends a version per distinct content hash and keeps every
+    row (that is F9.1's identity rule, unchanged). A payment therefore adds version N+1 and
+    leaves versions 1..N downloadable from the Document panel.
+  - The document prints **Paid** and **Outstanding** only once something has been received,
+    and a **PAID** mark beside the heading when the invoice is settled. Both come from the
+    store's derived figures, so the page and the document cannot disagree.
+  - Deletion of a payment re-renders too. The content-hash identity means the original bytes
+    are usually still stored, so this **re-marks an earlier version current** rather than
+    appending — which is correct: those exact bytes are what the invoice now says, and a new
+    row with the same content would be a duplicate.
+  - A **voided** invoice is never re-rendered. It keeps the document it was issued with,
+    because the correction for a withdrawal is a new invoice (F4.7, AGENTS.md 3), and the
+    store already refuses a document for a voided row.
+- Consequences:
+  - An invoice accumulates one document version per payment. At this volume that is a few
+    small rows per invoice, and the panel lists them so the growth is visible rather than
+    hidden.
+  - What a **new email** attaches is the current version, which is the point: a reminder sent
+    after a partial payment shows what is actually outstanding. A copy already emailed is
+    unchanged and still downloadable by version.
+  - The render is best-effort relative to the payment: if it fails, the payment still stands,
+    the page says the PDF is stale, and Re-render is the fix. Failing the payment because a
+    PDF could not be produced would be the worse trade — the ledger is the record.
+  - Rejected: re-rendering in place (overwrites the bytes a customer holds, and defeats the
+    forensic purpose of the stored document); not re-rendering at all (the status quo, which
+    produced a PDF contradicting the ledger); a separate "statement" PDF alongside the
+    invoice (a second document to explain, and the invoice itself is the obvious place for
+    the figure).
