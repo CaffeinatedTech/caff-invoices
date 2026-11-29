@@ -31,10 +31,23 @@ func (s *Server) handleVendorsList(w http.ResponseWriter, r *http.Request) {
 		Search:          search,
 		IncludeArchived: includeArchived,
 	})
+	// Same mapping as /customers: a refused search shows the full list with a sentence rather
+	// than a 500 (the M13 review's F1).
+	refused := ""
 	if err != nil {
-		s.logger.ErrorContext(r.Context(), "list vendors", "err", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
+		var ve *store.ValidationError
+		if errors.As(err, &ve) {
+			refused = ve.Message
+			search = ""
+			vendors, err = store.ListVendors(r.Context(), s.st.DB(), store.ListVendorsOptions{
+				IncludeArchived: includeArchived,
+			})
+		}
+		if err != nil {
+			s.logger.ErrorContext(r.Context(), "list vendors", "err", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	model := vendorsPage{
@@ -57,6 +70,9 @@ func (s *Server) handleVendorsList(w http.ResponseWriter, r *http.Request) {
 	}
 	if q.Get("err") == "referenced" {
 		model.Error = "That vendor has expenses and cannot be deleted. Archive it instead."
+	}
+	if refused != "" {
+		model.Error = refused + " The search was cleared, so this is the full list."
 	}
 
 	if r.Header.Get("HX-Request") == "true" && q.Get("partial") == "results" {

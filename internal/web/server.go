@@ -318,8 +318,15 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 func staticHandler(staticFS fs.FS) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
-		// "{name}" does not match a slash, and these two rejections close the
-		// remaining shapes: a dot-only name and an escaped separator.
+		// "{name}" does not match a slash, and these rejections close the remaining shapes: a
+		// dot-only name and an escaped separator.
+		//
+		// This is defence in depth, and honestly so: fs.Sub + Open already refuses ".." and an
+		// embedded FS has no separator to traverse, so the M13 review's mutation that reduced
+		// this to `name == ""` still passed the direct-handler test. It is kept because it
+		// makes the function safe to read on its own and because the next change to Static()
+		// (a different fs.FS) might not have the same property — but it is not what stops the
+		// traversal today, and the test is there to notice if that ever changes.
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			http.NotFound(w, r)
 			return

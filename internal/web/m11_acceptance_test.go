@@ -590,6 +590,15 @@ func TestReportCSVCarriesCentsForEveryMoneyRow(t *testing.T) {
 	env.createAccount()
 	cookies := env.login()
 	cust := env.seedCustomer("Acme Welding")
+	// An expense with a vendor as well as an invoice: without these, the by_vendor and
+	// per-category rows are never written, so the "every money row carries cents" loop
+	// checked only the income rows and the M13 review's mutation on a vendor cents cell
+	// survived (F2).
+	vendorID, err := store.CreateVendor(context.Background(), env.store.DB(), store.VendorInput{Name: "Steel Supplies"})
+	if err != nil {
+		t.Fatalf("CreateVendor() error = %v", err)
+	}
+	env.seedExpense("2026-09-02", money.FromDollars(220), "Materials", "Steel order", vendorID)
 	id := env.issueDated(cust, sydDay(t, 2026, time.July, 1)) // due long ago, part paid
 	rec := env.do(http.MethodPost, "/invoices/"+id64(id)+"/payments", url.Values{
 		"csrf_token": {env.csrfToken(cookies)},
@@ -614,27 +623,39 @@ func TestReportCSVCarriesCentsForEveryMoneyRow(t *testing.T) {
 		if len(row) < 5 || row[0] == "section" {
 			continue
 		}
-		// A formatted amount with empty cents is the defect: a spreadsheet cannot sum it.
-		if row[4] != "" && row[3] == "" {
-			t.Errorf("row %q/%q shows %q with no amount_cents, so it cannot be summed",
-				row[0], row[1], row[4])
-		}
-		if row[4] != "" {
-			checked++
-			// The cents must also agree with the formatted figure, which is what makes the
-			// column trustworthy rather than merely present.
-			n, err := strconv.ParseInt(row[3], 10, 64)
-			if err != nil {
-				t.Errorf("row %q/%q has cents %q that is not an integer: %v", row[0], row[1], row[3], err)
+		// Both money pairs (amount and GST), not just the first. The original loop checked
+		// only row[3]/row[4], so a mutation putting a formatted figure in the vendor GST cents
+		// cell survived — the M13 review's F2, and exactly the defect this test prevents.
+		for _, pair := range []struct {
+			centsCol, formatCol int
+			name                string
+		}{
+			{3, 4, "amount"},
+			{5, 6, "GST"},
+		} {
+			formatted, centsCell := row[pair.formatCol], row[pair.centsCol]
+			if formatted == "" {
 				continue
 			}
-			if want := money.Cents(n); want.Format() != row[4] {
-				t.Errorf("row %q/%q: cents %s formats as %s but the amount column says %s",
-					row[0], row[1], row[3], want.Format(), row[4])
+			if centsCell == "" {
+				t.Errorf("row %q/%q shows %s %q with no %s_cents, so it cannot be summed",
+					row[0], row[1], pair.name, formatted, pair.name)
+				continue
+			}
+			checked++
+			n, err := strconv.ParseInt(centsCell, 10, 64)
+			if err != nil {
+				t.Errorf("row %q/%q has %s_cents %q that is not an integer: %v",
+					row[0], row[1], pair.name, centsCell, err)
+				continue
+			}
+			if want := money.Cents(n); want.Format() != formatted {
+				t.Errorf("row %q/%q: %s_cents %s formats as %s but the %s column says %s",
+					row[0], row[1], pair.name, centsCell, want.Format(), pair.name, formatted)
 			}
 		}
 	}
-	if checked < 8 {
+	if checked < 14 {
 		t.Errorf("only %d money rows checked; the fixture is not exercising the export", checked)
 	}
 }

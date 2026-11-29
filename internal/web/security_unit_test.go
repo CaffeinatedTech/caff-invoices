@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	webassets "github.com/CaffeinatedTech/caff-invoices/web"
 )
 
 // TestClientIP is the S8 test the review focus names directly: rate-limit bypass
@@ -388,5 +390,42 @@ func TestConfirmationStillWorksThroughTheDelegatedListener(t *testing.T) {
 	js := env.do(http.MethodGet, "/static/app.js", nil, nil).Body.String()
 	if !strings.Contains(js, "getAttribute('data-confirm')") {
 		t.Error("/static/app.js does not read data-confirm, so nothing asks before deleting")
+	}
+}
+
+// TestStaticHandlerRefusesHostileNamesDirectly is the M13 review's F3. The path guard in
+// staticHandler was tested only through the mux and the auth middleware, which reject
+// `/static/../x` and `/static\..\x` before the handler runs — so deleting the handler's own
+// guard left the suite green. This calls the handler *directly*, which is the only way to
+// exercise the branch the comment on it argues for.
+func TestStaticHandlerRefusesHostileNamesDirectly(t *testing.T) {
+	staticFS, err := webassets.Static()
+	if err != nil {
+		t.Fatalf("webassets.Static() error = %v", err)
+	}
+	handler := staticHandler(staticFS)
+
+	cases := []struct {
+		name string
+		code int
+	}{
+		{"app.css", http.StatusOK},
+		{"", http.StatusNotFound},
+		{".", http.StatusNotFound},
+		{"..", http.StatusNotFound},
+		{"../app.css", http.StatusNotFound},
+		{`..\app.css`, http.StatusNotFound},
+		{`a\b.css`, http.StatusNotFound},
+		{"/app.css", http.StatusNotFound},
+		{"nope.css", http.StatusNotFound},
+	}
+	for _, c := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/static/"+c.name, nil)
+		req.SetPathValue("name", c.name)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != c.code {
+			t.Errorf("staticHandler(%q) = %d, want %d", c.name, rec.Code, c.code)
+		}
 	}
 }

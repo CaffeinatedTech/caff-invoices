@@ -42,10 +42,24 @@ func (s *Server) handleCustomersList(w http.ResponseWriter, r *http.Request) {
 		Search:          search,
 		IncludeArchived: includeArchived,
 	})
+	// A refused search is a filter problem, not a 500: show everything with the message rather
+	// than an internal error. The M13 review found an oversized ?q= reached here as a driver
+	// error because this handler, unlike the invoice list, mapped no ValidationError.
+	refused := ""
 	if err != nil {
-		s.logger.ErrorContext(r.Context(), "list customers", "err", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
+		var ve *store.ValidationError
+		if errors.As(err, &ve) {
+			refused = ve.Message
+			search = ""
+			customers, err = store.ListCustomers(r.Context(), s.st.DB(), store.ListCustomersOptions{
+				IncludeArchived: includeArchived,
+			})
+		}
+		if err != nil {
+			s.logger.ErrorContext(r.Context(), "list customers", "err", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	model := customersPage{
@@ -69,6 +83,9 @@ func (s *Server) handleCustomersList(w http.ResponseWriter, r *http.Request) {
 	}
 	if q.Get("err") == "referenced" {
 		model.Error = "That customer has invoices and cannot be deleted. Archive it instead — archiving keeps the invoice and the PDF history intact."
+	}
+	if refused != "" {
+		model.Error = refused + " The search was cleared, so this is the full list."
 	}
 
 	// An HTMX live-filter request gets only the results partial, so the search does

@@ -180,8 +180,8 @@ func ListExpenses(ctx context.Context, db *sql.DB, f ExpenseFilters) ([]Expense,
 		args = append(args, f.VendorID)
 	}
 	if s := strings.TrimSpace(f.Search); s != "" {
-		if len(s) > MaxSearchLen {
-			return nil, &ValidationError{Field: "q", Message: fmt.Sprintf("Search must be %d characters or fewer.", MaxSearchLen)}
+		if err := CheckSearchLen(s, MaxSearchLen); err != nil {
+			return nil, err
 		}
 		pattern := "%" + escapeLike(s) + "%"
 		clauses = append(clauses,

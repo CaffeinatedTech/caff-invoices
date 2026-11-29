@@ -90,9 +90,12 @@ func NewAllocator(sequencer Sequencer, template string) (*Allocator, error) {
 // issueDate, in Sydney's calendar year — the year segment is the calendar year
 // of issue, not the financial year (F4.8).
 //
-// The sequence is drawn once per call and never rolled back: a voided invoice
-// keeps its number, and a caller that fails after this returns leaves a gap.
-// A gap is explicitly acceptable (F4.8); a reused number is not.
+// The sequence is drawn once per call, on the **caller's transaction** — the allocator takes
+// a context that internal/store fills with the transaction's sequencer, so the draw and the
+// invoice row commit together. A failure *inside* that transaction therefore un-draws the
+// number (no gap); a failure *after* it commits leaves a gap. Both are acceptable under F4.8
+// (a gap is legal, a reused number is not), but the distinction is stated here because the
+// two layers' comments once described it in opposite terms — the M13 review's F4.
 func (a *Allocator) Allocate(ctx context.Context, issueDate time.Time, recurring bool) (Number, error) {
 	seq, err := a.sequencer.NextSeq(ctx)
 	if err != nil {

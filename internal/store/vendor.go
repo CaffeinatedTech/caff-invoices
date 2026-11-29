@@ -149,6 +149,11 @@ func ListVendors(ctx context.Context, db *sql.DB, opts ListVendorsOptions) ([]Ve
 		clauses = append(clauses, "archived_at IS NULL")
 	}
 	if s := strings.TrimSpace(opts.Search); s != "" {
+		// The bound the three sibling list screens already had; /customers and /vendors were
+		// missing it, and an oversized ?q= was an unhandled 500 (the M13 review's F1).
+		if err := CheckSearchLen(s, MaxSearchLen); err != nil {
+			return nil, err
+		}
 		pattern := "%" + escapeLike(s) + "%"
 		clauses = append(clauses, `(name LIKE ? ESCAPE '\' OR email LIKE ? ESCAPE '\')`)
 		args = append(args, pattern, pattern)

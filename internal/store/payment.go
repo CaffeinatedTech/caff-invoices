@@ -345,8 +345,8 @@ func ListPayments(ctx context.Context, db *sql.DB, opts ListPaymentsOptions) ([]
 		args = append(args, formatDate(start), formatDate(end))
 	}
 	if s := strings.TrimSpace(opts.Search); s != "" {
-		if len(s) > MaxSearchLen {
-			return nil, &ValidationError{Field: "q", Message: fmt.Sprintf("Search must be %d characters or fewer.", MaxSearchLen)}
+		if err := CheckSearchLen(s, MaxSearchLen); err != nil {
+			return nil, err
 		}
 		pattern := "%" + escapeLike(s) + "%"
 		query += ` AND (i.number LIKE ? ESCAPE '\' OR c.name LIKE ? ESCAPE '\' OR p.reference LIKE ? ESCAPE '\')`

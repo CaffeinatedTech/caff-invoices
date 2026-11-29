@@ -143,12 +143,6 @@ const (
 	maxInvoiceLines       = 200
 )
 
-// MaxSearchLen bounds a list search string. It exists because SQLite refuses a LIKE
-// pattern beyond its internal limit, so a 100 KB query string was a 500 rather than a
-// refusal (found by the M5 review). 200 characters is far more than a customer name or
-// an invoice number needs, and it is a boundary check rather than a driver error.
-const MaxSearchLen = 200
-
 // validateInvoiceInput checks a draft at the boundary and names the field the
 // form uses.
 //
@@ -753,8 +747,8 @@ func ListInvoices(ctx context.Context, db *sql.DB, opts ListInvoicesOptions, gst
 		clauses = append(clauses, "i.voided_at IS NULL")
 	}
 	if s := strings.TrimSpace(opts.Search); s != "" {
-		if len(s) > MaxSearchLen {
-			return nil, &ValidationError{Field: "q", Message: fmt.Sprintf("Search must be %d characters or fewer.", MaxSearchLen)}
+		if err := CheckSearchLen(s, MaxSearchLen); err != nil {
+			return nil, err
 		}
 		pattern := "%" + escapeLike(s) + "%"
 		clauses = append(clauses, `(i.number LIKE ? ESCAPE '\' OR i.customer_id IN (SELECT id FROM customers WHERE name LIKE ? ESCAPE '\'))`)

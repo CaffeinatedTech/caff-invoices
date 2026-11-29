@@ -445,3 +445,45 @@ func TestVendorArchiveAndDelete(t *testing.T) {
 		t.Errorf("DeleteVendor() with a referencing expense = %v, want ErrVendorReferenced", err)
 	}
 }
+
+// TestAnOversizedSearchIsRefusedOnEveryListScreen is the M13 review's F1. `MaxSearchLen` and
+// its check lived in three of the five list screens; /customers and /vendors were missing it,
+// so a 100 KB ?q= reached SQLite and came back as `LIKE or GLOB pattern too complex` — an
+// unhandled 500 logged at ERROR level for user input. The check is now one helper
+// (CheckSearchLen) so a new list screen cannot forget it, and this test covers the two that
+// were missing it.
+func TestAnOversizedSearchIsRefusedOnEveryListScreen(t *testing.T) {
+	db := storeDB(t)
+	ctx := context.Background()
+	minimalCustomer(t, db, "Acme Welding")
+	t.Cleanup(func() {})
+
+	long := strings.Repeat("a", MaxSearchLen+1)
+	at := strings.Repeat("a", MaxSearchLen)
+
+	// Over the limit: a ValidationError naming the field, not a driver error.
+	if _, err := ListCustomers(ctx, db, ListCustomersOptions{Search: long}); err == nil {
+		t.Error("ListCustomers accepted a search over MaxSearchLen")
+	} else {
+		var ve *ValidationError
+		if !errors.As(err, &ve) || ve.Field != "q" {
+			t.Errorf("ListCustomers over-long search = %v, want a ValidationError on field q", err)
+		}
+	}
+	if _, err := ListVendors(ctx, db, ListVendorsOptions{Search: long}); err == nil {
+		t.Error("ListVendors accepted a search over MaxSearchLen")
+	} else {
+		var ve *ValidationError
+		if !errors.As(err, &ve) || ve.Field != "q" {
+			t.Errorf("ListVendors over-long search = %v, want a ValidationError on field q", err)
+		}
+	}
+
+	// At the limit: accepted, so the boundary is not off by one.
+	if _, err := ListCustomers(ctx, db, ListCustomersOptions{Search: at}); err != nil {
+		t.Errorf("ListCustomers rejected a search of exactly MaxSearchLen: %v", err)
+	}
+	if _, err := ListVendors(ctx, db, ListVendorsOptions{Search: at}); err != nil {
+		t.Errorf("ListVendors rejected a search of exactly MaxSearchLen: %v", err)
+	}
+}
