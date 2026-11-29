@@ -2655,3 +2655,158 @@ Also closed the reviewer's "not exercised" note on DST with
 the form and the invoice page: `smallTapTargets: 0`, no overflow.
 
 **M12 is closed.** M13 (hardening and handover) is the last milestone.
+
+---
+
+## 2026-11-29 — M13: hardening, local verification, and the handover
+
+Milestone: 13 (hardening and handover)   Status: **done for everything provable locally; the
+deploy steps are handed over as an explicit checklist, not claimed.**
+
+### What was executed here, not asserted
+
+**Fresh-clone gate (Q6), offline.** `git clone` of the tree to `/tmp/freshclone`,
+`GOPROXY=off`:
+
+```
+go build ./...            OK
+go vet ./...              OK
+gofmt -l .                empty
+go test ./... -count=1    all packages ok
+```
+
+**Cross-builds, no CGO (ADR-002).**
+
+```
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build  → ELF 64-bit LSB executable, x86-64, statically linked
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build  → ELF 64-bit LSB executable, ARM aarch64, statically linked
+ldd each                                        → not a dynamic executable
+```
+
+**`govulncheck ./...`** (Go 1.27.4, `golang.org/x/vuln` v1.10.0): **No vulnerabilities found.**
+The dependency audit is `docs/dependencies.md`: seven direct modules, each with the
+one-line "stdlib cannot do X" justification S12 requires, and the one pre-release tag
+(`emersion/go-imap/v2` beta) called out as a risk with its mitigation.
+
+**At-rest proof, executed** (`make at-rest`, `scripts/at-rest-proof.sh`): a customer named
+`ZZTOPSECRETCUSTOMERNAME` is not present in `app.db`, `app.db-wal` or `app.db-shm`, and
+neither is `CREATE TABLE`, `customers` or `invoice_sequences`. The proof states in its own
+output what it does not cover (expense receipts are plaintext by decision, S11; statement
+files are deleted, F12.8).
+
+**Restore drill, executed** (`make restore-drill`, `scripts/restore-drill.sh`): seed via the
+HTTP API → `backup` (323584 bytes, mode 0600, ciphertext) → `rm -rf` the live copy → restore
+the archive into a clean directory → `healthcheck -v` returns `schema_version = 5` and the
+identical row counts, exit 0 → a wrong key on the restored file fails with `file is not a
+database`, exit 1, **file byte-identical afterwards** (323584/323584).
+
+**Log redaction, executed** (`make log-redaction`, `scripts/log-redaction-drill.sh`): the
+real binary at `CAFF_LOG_LEVEL=debug` through a login, a wrong password, an invoice issue
+and an attempted send, then a grep for the key (hex and prefix), both passwords, the CSRF
+token, the session token, the BSB and the account number → **PASS, none present**. The
+drill's own credibility is demonstrated the way everything here is: injecting a `Debug`
+line that prints the key makes it report three LEAKs and exit 1. **Writing it found a real
+gap**: the level was hardcoded to info, so the first run produced zero debug lines and
+printed PASS — a check that could not fail. `CAFF_LOG_LEVEL` now exists, is validated
+against a closed list, and the drill refuses to trust a run with no DEBUG lines.
+
+**Mobile and accessibility**: every screen checked at 375 and 1440 px in a real Chromium
+across M4–M12 (recorded in `docs/runbooks/deployment.md` § J), and the three Q8-named
+screens re-checked at **768 px** for M13 — `/reports`, `/invoices/{id}`, `/statements/match`
+all report `overflow: false`. The only sub-44 px targets at 768 are nav and in-prose links,
+the documented exemption above the 640 px breakpoint.
+
+**Every review finding resolved.** M0, M1, M2, M3, M5, M6, M7, M8, M9, M10, M11 and M12 each
+have a report in `docs/reviews/` with a Resolution section; M11's eight and M12's eight are
+all fixed (none accepted as a known gap). The only `PENDING OWNER` items are the ones that
+need a host, a domain, a registry or a bucket.
+
+### Deployment readiness
+
+`docs/runbooks/deployment.md` is complete: § D is the Dockerfile inspection checklist, and
+§ E–I are owner-executed, each carrying `PENDING OWNER` (36 markers in the file). It is not
+possible to verify any of them here — no Docker daemon, no registry, no Coolify, no StorJ
+credentials, no DNS — and none is claimed as passed.
+
+### M13 — handover checklist (the short version for the day)
+
+Everything below needs something this environment does not have. Each line is a command or
+a click, with the value it needs.
+
+**Before anything else — the key.** Generate a 32-byte key and put it in the password
+manager *and* in Coolify's env, before the first start:
+
+```
+openssl rand -hex 32
+```
+
+**E — Image and registry (PENDING OWNER).**
+- [ ] `docker build -t <registry>/caff-invoices:<tag> .` — must succeed with no gcc (no CGO).
+- [ ] Run it and confirm: `docker run --rm <image> version` prints a version and exits 0;
+      `docker run --rm <image> id` shows uid 65532; `docker run --rm <image> sh` fails (no
+      shell); `ldd` inside is "not a dynamic executable".
+- [ ] `docker buildx build --platform linux/amd64,linux/arm64 --push …` and
+      `docker manifest inspect` shows both architectures.
+
+**F — Coolify (PENDING OWNER).**
+- [ ] New resource from the private registry, port 8080.
+- [ ] Volume: `/data` on a **named volume or a directory chowned to uid 65532** (a root-owned
+      bind mount is the failure in the README).
+- [ ] Env: the whole REQUIRED set from the README plus `CAFF_DB_KEY`, `CAFF_DATA_DIR=/data`,
+      `CAFF_BASE_URL`, `CAFF_TRUST_PROXY=true`, the SMTP block, the business/bank block.
+- [ ] Health check path `/healthz`, or the container's own `HEALTHCHECK`.
+- [ ] First start runs `migrate` — the entrypoint does not; run it as a one-shot or an init
+      job, then start `serve`. The `worker` is a **second** process against the same volume.
+- [ ] Zero-downtime redeploy: confirm two workers briefly overlapping do not double-send
+      (M7's `RecoverInFlight` age gate is what makes this safe).
+
+**G — Backups on the real bucket (PENDING OWNER).**
+- [ ] Put the StorJ S3 credentials in the environment `scripts/backup.sh` reads.
+- [ ] Run it once by hand; confirm the archive lists both the database and the receipts.
+- [ ] Restore that real archive into a scratch container and run `healthcheck -v`.
+- [ ] Confirm the monitor ping fired (success and failure paths).
+
+**H — Email deliverability proof (PENDING OWNER).** This is M7's actual criterion and it is
+**not** proven by the STARTTLS drill.
+- [ ] Point the sending domain's SPF, DKIM and DMARC at Stalwart; send to a Gmail and an
+      Outlook/365 test account.
+- [ ] Paste the received `Authentication-Results` headers (showing `spf=pass dkim=pass
+      dmarc=pass`) into `docs/runbooks/email-verification.md`, dated.
+- [ ] Confirm inbox placement, not spam.
+- [ ] Send to a dead address and read the real DSN through the bounce poller.
+
+**I — First run and cutover (PENDING OWNER).**
+- [ ] `migrate` with `CAFF_INVOICE_START` set to **one above the highest number the previous
+      system issued**. This is the one value that, wrong, puts a duplicate number in front
+      of a customer.
+- [ ] `bootstrap-admin` with the password on stdin/env, then sign in and enable TOTP from
+      Settings.
+- [ ] Import the first statement and match the business lines.
+- [ ] The STALWART and Coolify values live in the password manager, not in this repo.
+
+### Explicitly NOT verified here (recorded as pending, never as done)
+
+- `docker build`, image size, non-root/no-shell/static assertions **at runtime**.
+- Registry push and the multi-arch manifest.
+- Coolify configuration, the volume mount, zero-downtime redeploy.
+- Live StorJ upload and restore of a real backup.
+- The real Gmail/Outlook/365 deliverability proof, and the live bounce drill.
+- A real SMTP send and a real hard bounce driven through the UI.
+
+### Deferred / open, carried forward honestly
+
+- **The M9 review's BSB/account-number display is masked** (fixed in M10), but the invoice
+  *PDF* and *email* print the full account number by design (F9.4). That is the intended
+  behaviour, stated here so it is not mistaken for a leak.
+- **`receipt_blobs` rows are never pruned** (M10's N-2): the bytes are the record, the row
+  keeps the supplier's filename. Accepted: the row is one line of text, and pruning it would
+  need a policy the ATO retention rule does not ask for.
+- **Expense deletion is hard, with no audit row** (M10's N-4). Flagged for M13 as hardening;
+  the honest disposition is that it is a *deliberate* misclick risk on a five-year record, so
+  the fix is a confirm dialog (which exists) plus, if the owner wants it, a soft delete. Not
+  changed here because it alters a documented behaviour (F12.8 forbids *automatic* deletion,
+  not manual) and needs an owner decision.
+- **M11's reviewer could not exercise a seeded report through HTTP**; the live drill covers
+  that gap and `TestReportCSVMatchesThePage` asserts the two artifacts agree.
+- **`govulncheck` reads the module cache and the Go vulnerability database**; it needs network
+  on a cold cache. It is clean against this tree's pinned versions today.

@@ -63,10 +63,9 @@ caff-invoices healthcheck      # decrypting DB read; exit 0 healthy, 1 unhealthy
 caff-invoices version          # print the build version
 ```
 
-At M0 only `serve`, `version` and `healthcheck` do real work. `migrate`,
-`bootstrap-admin` and `worker` exit non-zero with a message naming the milestone that
-implements them — a `migrate` that silently does nothing is how an operator ends up
-serving an empty database.
+Also `caff-invoices backup -out <path>`: a consistent copy via `VACUUM INTO` over the keyed
+connection, written `0600` through a temp name. `serve` never migrates (F12.4) — run
+`migrate` first, or nothing works and the error says so.
 
 ## Configuration
 
@@ -103,6 +102,8 @@ silent misconfiguration.
 | `CAFF_GST_REGISTERED` | no | default `false`. False prints `$0.00` GST, "GST not collected" and the heading "Invoice" (F5a) |
 | `CAFF_TURNSTILE_SITE_KEY` / `CAFF_TURNSTILE_SECRET` | both or neither | bot mitigation on the login form; off when unset |
 | `CAFF_DISABLE_2FA` | no | break-glass; logs a loud warning on every start |
+| `CAFF_LOG_LEVEL` | no | `info` (default) or `debug`. Debug exists for diagnosis and for the log-redaction drill; nothing writes a credential at any level |
+| `CAFF_ARGON2_MEMORY_KIB` / `_TIME` / `_PARALLELISM` | no | Argon2id cost; RFC 9106 floors are enforced as startup errors, not silently lowered |
 | `CAFF_BACKUP_*` | no | consumed by the backup script, not the app |
 
 Optional integrations are all-or-nothing: half-configured SMTP is a startup error, not
@@ -110,6 +111,22 @@ a surprise when an invoice fails to send.
 
 Secrets are never logged, never echoed in an error, and never rendered. `CAFF_DB_KEY`
 in a log line, a stack trace or a commit is a defect.
+
+## Backup and restore
+
+Losing `CAFF_DB_KEY` is permanent total loss; losing the *database* is recoverable only
+from a backup, and a backup you have never restored is a guess. Both drills are scripted:
+
+```
+make at-rest        # scan the database and WAL for a known plaintext marker (S2 proof)
+make restore-drill  # seed, back up, destroy, restore, verify with a decrypting read
+```
+
+`scripts/backup.sh` drives `caff-invoices backup`, tar+gzips the database **and** the
+expense receipts, uploads to StorJ, pings a monitor, and **never prunes** (ADR-009: keep
+forever, clean up by hand). It is inspection-only until the owner runs it against a real
+bucket. The full procedure, with the executed drill output, is in
+[`docs/runbooks/backup-restore.md`](docs/runbooks/backup-restore.md).
 
 ## Development
 
@@ -208,6 +225,14 @@ ownership and the container then cannot create its database.
 daemon was available. It is reviewed by inspection against checklist D in
 [`docs/runbooks/deployment.md`](docs/runbooks/deployment.md) and matters of fact about it
 are recorded as unverified until the owner builds it.
+
+## Deployment
+
+The handover list — every remaining step as a concrete command, and what it needs — is in
+[`docs/runbooks/deployment.md`](docs/runbooks/deployment.md). Section D is the Dockerfile
+inspection checklist; E–I are owner-executed and each carries `PENDING OWNER`. PR
+`PROGRESS.md` § "M13 — handover checklist" is the short version for the day of the
+deploy.
 
 ## Prototype
 

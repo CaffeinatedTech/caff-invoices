@@ -143,14 +143,29 @@ Screens verified so far: `/login`, `/customers`, `/customers/new`, `/customers/{
 `/customers/{id}/edit`, `/vendors`, `/vendors/new`, `/settings`, `/settings/sessions` at
 375×812 and 1440×900.
 
-Screens that need the check as they land:
+**Status at handover (2026-11-29): every screen checked at 375 and 1440 px in a real
+Chromium, measured rather than eyeballed.**
 
-- [ ] M2 — `/login`, `/settings`, `/settings/sessions`, the enrolment and recovery-code
-      pages.
-- [ ] M4 — `/customers`, `/customers/new`, `/customers/{id}`, `/customers/{id}/edit`,
-      `/vendors`, `/vendors/new`.
-- [ ] M5 onward — invoice editor, detail, list; then payments, matching, expenses,
-      reports, recurring.
+- [x] M2 — `/login`, `/settings`, `/settings/sessions`, enrolment and recovery pages.
+- [x] M4 — `/customers` list/new/detail/edit, `/vendors` list/new.
+- [x] M5 — invoice editor, detail, list; `smallTapTargets: 0` after the input floor fix.
+- [x] M6/M7 — invoice Document section, email preview, suppression list.
+- [x] M8 — invoice Payments panel, `/payments` list (amount column visible at 375 px).
+- [x] M9 — `/statements`, `/statements/match`, `/statements/accounts`.
+- [x] M10 — `/expenses`, the expense form with a receipt, `/receipts/{key}`.
+- [x] M11 — `/reports` at 375 and 1440 px; `overflow: false`, and the print rules verified
+      by promoting them to `all` and reading computed styles (a print sheet cannot be seen
+      in a screenshot — see `scripts/css-check.py`).
+- [x] M12 — `/recurring`, `/recurring/new`, the generated invoice's page with its
+      "issued but not emailed" banner. Two real defects came out of this pass: every link
+      inside a paragraph measured 32 px (now `inline-block` with an explicit 44 px floor),
+      and the held list printed `$0.00` for a real invoice.
+
+The 768 px width was checked at M13 as well (Q8 names three widths): `/reports`,
+`/invoices/{id}` and `/statements/match` all report `overflow: false` at 768×1024. The only
+sub-44 px targets at 768 are nav and in-prose links, which is the documented exemption above
+the 640 px breakpoint (a mouse does not need a thumb target, and forcing 44 px there spaces
+out prose for no benefit).
 
 How to check, rather than "look at it":
 

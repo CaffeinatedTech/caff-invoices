@@ -926,16 +926,29 @@ or a network path to StorJ.** Those are executed by the owner later using
   in your password manager and in Coolify").
 
 **Acceptance criteria (all provable without Docker)**
-- Cross-builds succeed for `linux/amd64` and `linux/arm64` with `CGO_ENABLED=0`.
-- The at-rest proof and the local restore drill are both written down with observed
-  output.
-- Log redaction test passed: debug-level run through login, email send and invoice issue,
-  then grep the log for every secret type.
-- Every finding from every adversarial review is either fixed or explicitly accepted
-  with a reason, in the report.
-- `go build/vet/gofmt/test` clean from a fresh clone, offline.
-- `docs/runbooks/deployment.md` exists and lists, unambiguously, the steps that need
-  Docker/registry/Coolify/StorJ, each marked `PENDING OWNER`.
+- [x] Cross-builds succeed for `linux/amd64` and `linux/arm64` with `CGO_ENABLED=0`.
+  Both "statically linked", `ldd` says "not a dynamic executable".
+- [x] The at-rest proof and the local restore drill are both written down with observed
+  output. `scripts/at-rest-proof.sh`, `scripts/restore-drill.sh`, `make at-rest`,
+  `make restore-drill`; output in `docs/runbooks/backup-restore.md` and PROGRESS.
+- [x] Log redaction test passed: debug-level run through login, email send and invoice issue,
+  then grep the log for every secret type. `scripts/log-redaction-drill.sh`,
+  `make log-redaction`. Writing it found the level was hardcoded to info; `CAFF_LOG_LEVEL`
+  now exists and the drill refuses a run with no DEBUG lines.
+- [x] Every finding from every adversarial review is either fixed or explicitly accepted
+  with a reason, in the report. M11's eight and M12's eight are all fixed.
+- [x] `go build/vet/gofmt/test` clean from a fresh clone, offline. Verified from a
+  `git clone` in `/tmp` with `GOPROXY=off`.
+- [x] `docs/runbooks/deployment.md` exists and lists, unambiguously, the steps that need
+  Docker/registry/Coolify/StorJ, each marked `PENDING OWNER` (36 markers).
+- [x] `govulncheck` clean, and `docs/dependencies.md` audits every direct module with the
+  one-line justification S12 requires.
+- [x] Accessibility and mobile pass at 375/768/1440 on the screens that matter, in a real
+  browser (`docs/runbooks/deployment.md` § J).
+- [x] `README.md` finalised: the env table, backup/restore, what losing the key means, and
+  the deployment handover link.
+- [x] Handover checklist in `PROGRESS.md` § "M13 — handover checklist", one concrete command
+  per remaining step.
 
 **Explicitly NOT verified here (recorded as pending, never as done)**
 - `docker build`, image size, non-root and no-shell assertions at runtime.
