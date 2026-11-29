@@ -173,10 +173,18 @@ func validateInvoiceInput(in InvoiceDraftInput) error {
 	if len(in.Notes) > maxInvoiceNotesLen {
 		return &ValidationError{Field: "notes", Message: fmt.Sprintf("Notes must be %d characters or fewer.", maxInvoiceNotesLen)}
 	}
-	if len(in.Lines) > maxInvoiceLines {
+	return validateLines(in.Lines)
+}
+
+// validateLines is the line half of validateInvoiceInput, extracted so a recurring template
+// enforces exactly the same rules (M12). A template is not a document and has no dates, but
+// a line it carries becomes a line on an invoice, so it must clear the same bar — including
+// the per-line cap, which is the boundary that made a fat-fingered price permanent in M5.
+func validateLines(lines []InvoiceLineInput) error {
+	if len(lines) > maxInvoiceLines {
 		return &ValidationError{Field: "lines", Message: fmt.Sprintf("An invoice can have at most %d lines.", maxInvoiceLines)}
 	}
-	for i, l := range in.Lines {
+	for i, l := range lines {
 		field := fmt.Sprintf("line_%d", i+1)
 		switch {
 		case strings.TrimSpace(l.Description) == "":

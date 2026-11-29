@@ -279,7 +279,15 @@ func SweepOldLoginAttempts(ctx context.Context, db *sql.DB, before time.Time) (i
 
 // Audited records one audit_log row (F5.5 and general traceability).
 func Audited(ctx context.Context, db *sql.DB, entity string, entityID int64, action, detail string) error {
-	_, err := db.ExecContext(ctx,
+	return AuditedIn(ctx, db, entity, entityID, action, detail)
+}
+
+// AuditedIn is Audited on a caller-supplied seam, for a write that must land inside an
+// existing transaction — the recurring generator records its hold reason and its audit row
+// in the same commit as the invoice, so an issued invoice can never exist without the
+// reason it was not sent.
+func AuditedIn(ctx context.Context, ex execer, entity string, entityID int64, action, detail string) error {
+	_, err := ex.ExecContext(ctx,
 		`INSERT INTO audit_log (occurred_at, entity, entity_id, action, detail) VALUES (?, ?, ?, ?, ?)`,
 		formatTime(time.Now()), entity, entityID, action, nullString(detail))
 	if err != nil {

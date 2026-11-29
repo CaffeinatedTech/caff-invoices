@@ -35,7 +35,7 @@ func TestMonthlyIssueDateClampsToTheMonth(t *testing.T) {
 		{syd(2026, time.December, 1), syd(2026, time.December, 31)},
 	}
 	for _, c := range cases {
-		got := s.issueDateIn(c.period)
+		got := s.IssueDateFor(c.period)
 		if !got.Equal(c.wantIssue) {
 			t.Errorf("issue date for period %s = %s, want %s",
 				c.period.Format("2006-01-02"), got.Format("2006-01-02"), c.wantIssue.Format("2006-01-02"))
@@ -56,7 +56,7 @@ func TestMonthlyIssueDateClampsToTheMonth(t *testing.T) {
 func TestYearlyOnLeapDayIssuesOnTheTwentyEighth(t *testing.T) {
 	s := Schedule{Frequency: FrequencyYearly, AnchorDay: 29}
 	start := syd(2024, time.February, 1) // the leap-year period
-	if got, want := s.issueDateIn(start), syd(2024, time.February, 29); !got.Equal(want) {
+	if got, want := s.IssueDateFor(start), syd(2024, time.February, 29); !got.Equal(want) {
 		t.Errorf("leap-year issue date = %s, want %s", got.Format("2006-01-02"), want.Format("2006-01-02"))
 	}
 
@@ -96,7 +96,7 @@ func TestTwelveMonthsProduceTwelveDistinctPeriods(t *testing.T) {
 		}
 		seen[key] = true
 
-		issue := s.issueDateIn(cur)
+		issue := s.IssueDateFor(cur)
 		if issue.Day() != 15 {
 			t.Errorf("period %s issued on day %d, want 15", key, issue.Day())
 		}

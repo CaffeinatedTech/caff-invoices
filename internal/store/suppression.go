@@ -88,12 +88,23 @@ func (s Suppression) Active() bool { return s.ClearedAt.IsZero() }
 // automatic one, because F10.10 says "immediately" and a cached answer is not
 // immediate.
 func IsSuppressed(ctx context.Context, db *sql.DB, address string) (bool, error) {
+	return IsSuppressedIn(ctx, db, address)
+}
+
+// IsSuppressedIn is IsSuppressed on a caller-supplied statement seam, so a check that has
+// to run *inside* a generation transaction can use the transaction's connection.
+//
+// That is not a convenience: the transaction holds the write lock (BEGIN IMMEDIATE), and a
+// query on the pool from inside it would wait for a second connection to acquire a lock the
+// first one already holds — a self-deadlock that presents as an intermittent hang, not as an
+// error. Any check the generation path performs must go through this seam.
+func IsSuppressedIn(ctx context.Context, ex execer, address string) (bool, error) {
 	addr := strings.ToLower(strings.TrimSpace(address))
 	if addr == "" {
 		return false, nil
 	}
 	var n int
-	err := db.QueryRowContext(ctx,
+	err := ex.QueryRowContext(ctx,
 		`SELECT count(*) FROM suppressions WHERE address = ? AND cleared_at IS NULL`, addr).Scan(&n)
 	if err != nil {
 		return false, fmt.Errorf("store: check the suppression list: %w", err)
@@ -261,7 +272,12 @@ var ErrBounceRecipientMismatch = errors.New("store: the bounce names a different
 // HardBouncesFor returns the hard-bounce rows recorded against an address, newest
 // first. The send path uses it to warn before sending again (F10.8).
 func HardBouncesFor(ctx context.Context, db *sql.DB, address string) ([]Bounce, error) {
-	rows, err := db.QueryContext(ctx,
+	return HardBouncesIn(ctx, db, address)
+}
+
+// HardBouncesIn is HardBouncesFor on a caller-supplied seam.
+func HardBouncesIn(ctx context.Context, ex execer, address string) ([]Bounce, error) {
+	rows, err := ex.QueryContext(ctx,
 		`SELECT id, coalesce(email_log_id, 0), coalesce(message_id, ''), recipient,
 		        classification, coalesce(status_code, ''), coalesce(diagnostic, ''), received_at
 		   FROM email_bounces WHERE recipient = ? AND classification = 'hard'
@@ -331,17 +347,23 @@ func (r SendReadiness) Blocking() string {
 // ReadinessFor builds the send-readiness for one customer from the database and the
 // supplied SMTP state. The address is the customer's billing email.
 func ReadinessFor(ctx context.Context, db *sql.DB, address string, smtpConfigured bool, missing []string) (SendReadiness, error) {
+	return ReadinessIn(ctx, db, address, smtpConfigured, missing)
+}
+
+// ReadinessIn is ReadinessFor on a caller-supplied seam, for the generation transaction
+// (see IsSuppressedIn on why the pool must not be used from inside it).
+func ReadinessIn(ctx context.Context, ex execer, address string, smtpConfigured bool, missing []string) (SendReadiness, error) {
 	r := SendReadiness{SMTPConfigured: smtpConfigured, Missing: missing}
 	if strings.TrimSpace(address) == "" {
 		r.NoAddress = true
 		return r, nil
 	}
-	suppressed, err := IsSuppressed(ctx, db, address)
+	suppressed, err := IsSuppressedIn(ctx, ex, address)
 	if err != nil {
 		return r, err
 	}
 	r.Suppressed = suppressed
-	bounces, err := HardBouncesFor(ctx, db, address)
+	bounces, err := HardBouncesIn(ctx, ex, address)
 	if err != nil {
 		return r, err
 	}

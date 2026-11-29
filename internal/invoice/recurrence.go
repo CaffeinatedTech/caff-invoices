@@ -81,7 +81,7 @@ func (s Schedule) NextAfter(periodStart time.Time) (nextPeriodStart, issueDate t
 		// time.Date normalises month 13 into the next year, so December rolls correctly.
 		nextPeriodStart = time.Date(y, m+1, 1, 0, 0, 0, 0, sydney)
 	}
-	return nextPeriodStart, s.issueDateIn(nextPeriodStart)
+	return nextPeriodStart, s.IssueDateFor(nextPeriodStart)
 }
 
 // issueDateIn returns the issue date for the period beginning on periodStart: the anchor
@@ -91,7 +91,7 @@ func (s Schedule) NextAfter(periodStart time.Time) (nextPeriodStart, issueDate t
 // becomes 2 or 3 March), which would silently move an invoice into the wrong month and,
 // for a monthly template, produce two invoices for one period with different
 // period_starts — the exact duplicate F11.4 exists to prevent.
-func (s Schedule) issueDateIn(periodStart time.Time) time.Time {
+func (s Schedule) IssueDateFor(periodStart time.Time) time.Time {
 	local := periodStart.In(sydney)
 	day := s.AnchorDay
 	if day <= 0 {
@@ -113,7 +113,7 @@ func (s Schedule) Due(periodStart, now time.Time) bool {
 		return false
 	}
 	// Compared as calendar dates: an invoice due today is owed today, at any time of day.
-	return !s.issueDateIn(periodStart).After(startOfDayIn(now))
+	return !s.IssueDateFor(periodStart).After(startOfDayIn(now))
 }
 
 // Ended reports whether the template's end condition excludes the period starting on
