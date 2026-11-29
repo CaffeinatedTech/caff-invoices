@@ -1008,3 +1008,78 @@ func TestRecoveryCodesAreHashedAndSingleUse(t *testing.T) {
 		t.Error("a code hash that is not 64 characters was accepted, want the CHECK to refuse it")
 	}
 }
+
+// TestTheLoginAttemptsRebuildPreservesRows is the risk specific to schema v6 (M14): SQLite cannot
+// drop a NOT NULL constraint in place, so the migration rebuilds the table — create, copy, drop,
+// rename, recreate indexes. A rebuild is the one migration shape that can silently lose data, so
+// the upgrade is tested from v5 with rows already in the table rather than only from empty.
+func TestTheLoginAttemptsRebuildPreservesRows(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	key := testKey(t)
+	st := createStore(t, dir, key)
+	defer st.Close()
+
+	// Apply only up to v5, which is the shape before the rebuild.
+	all, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations() error = %v", err)
+	}
+	var upToV5 []migration
+	for _, m := range all {
+		if m.version <= 5 {
+			upToV5 = append(upToV5, m)
+		}
+	}
+	if len(upToV5) != 5 {
+		t.Fatalf("expected 5 migrations below v6, got %d", len(upToV5))
+	}
+	if _, err := apply(ctx, st.DB(), upToV5, Options{InvoiceStart: 1}); err != nil {
+		t.Fatalf("apply up to v5: %v", err)
+	}
+
+	// Rows that must survive: two with a username, one an IP-only attempt (which v5 could not
+	// even store, so the pre-rebuild table holds only the former).
+	for i, user := range []string{"owner", "someone"} {
+		if _, err := st.DB().ExecContext(ctx,
+			`INSERT INTO login_attempts (client_ip, username, succeeded, attempted_at) VALUES (?, ?, 0, ?)`,
+			fmt.Sprintf("203.0.113.%d", i), user, "2026-08-01T00:00:00Z"); err != nil {
+			t.Fatalf("seed attempt %d: %v", i, err)
+		}
+	}
+
+	// Now the real upgrade.
+	if _, err := Migrate(ctx, st.DB(), Options{InvoiceStart: 1}); err != nil {
+		t.Fatalf("Migrate() to latest: %v", err)
+	}
+
+	var n int
+	if err := st.DB().QueryRowContext(ctx, `SELECT count(*) FROM login_attempts`).Scan(&n); err != nil {
+		t.Fatalf("count after the rebuild: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("login_attempts holds %d rows after the v6 rebuild, want the 2 that were there", n)
+	}
+
+	// The new capability: a NULL username is now storable.
+	if _, err := st.DB().ExecContext(ctx,
+		`INSERT INTO login_attempts (client_ip, username, succeeded, attempted_at) VALUES ('203.0.113.9', NULL, 0, '2026-08-01T00:00:00Z')`); err != nil {
+		t.Fatalf("a NULL username was refused after the v6 rebuild: %v", err)
+	}
+
+	// And the blank CHECK still holds: an empty string is not a username.
+	if _, err := st.DB().ExecContext(ctx,
+		`INSERT INTO login_attempts (client_ip, username, succeeded, attempted_at) VALUES ('203.0.113.9', '  ', 0, '2026-08-01T00:00:00Z')`); err == nil {
+		t.Error("a whitespace-only username was accepted; the CHECK was lost in the rebuild")
+	}
+
+	// The indexes exist, or a per-IP limit silently scans the table.
+	var idx int
+	if err := st.DB().QueryRowContext(ctx,
+		`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('login_attempts_ip', 'login_attempts_username')`).Scan(&idx); err != nil {
+		t.Fatal(err)
+	}
+	if idx != 2 {
+		t.Errorf("found %d of the 2 login_attempts indexes after the rebuild", idx)
+	}
+}

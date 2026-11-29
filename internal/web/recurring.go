@@ -45,9 +45,24 @@ type recurringPage struct {
 	// here rather than on the invoice list because "an invoice that exists but was not
 	// delivered must never look delivered" needs a place the owner checks, and the recurring
 	// screen is where they would look after setting a template to send itself.
-	Unsent  []unsentRow
-	Message string
-	Error   string
+	Unsent []unsentRow
+	// CaughtUp is F11.5's visible warning: passes that generated more than one period, so the
+	// owner knows a customer has just received several months at once. It is derived from the
+	// written rows rather than reported by the worker, because the worker is a different
+	// process (M14).
+	CaughtUp []caughtUpRow
+	Message  string
+	Error    string
+}
+
+// caughtUpRow is one multi-period catch-up pass.
+type caughtUpRow struct {
+	Reference    string
+	CustomerName string
+	Periods      int
+	From         string
+	To           string
+	GeneratedAt  string
 }
 
 // unsentRow is one generated-but-unsent invoice.
@@ -173,6 +188,24 @@ func (s *Server) handleRecurringList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// F11.5's warning. A failure here is logged and leaves the list empty: losing the warning
+	// must not take the whole screen with it, and the invoices themselves are correct either
+	// way.
+	if batches, cerr := store.CaughtUpPasses(ctx, s.st.DB(), 10); cerr != nil {
+		s.logger.WarnContext(ctx, "read caught-up passes", "err", cerr)
+	} else {
+		for _, b := range batches {
+			model.CaughtUp = append(model.CaughtUp, caughtUpRow{
+				Reference:    b.Reference,
+				CustomerName: b.CustomerName,
+				Periods:      b.Periods,
+				From:         b.From.Format("Jan 2006"),
+				To:           b.To.Format("Jan 2006"),
+				GeneratedAt:  b.GeneratedAt.In(time.Local).Format("2 Jan 2006 15:04"),
+			})
+		}
+	}
+
 	switch r.URL.Query().Get("msg") {
 	case "created":
 		model.Message = "Recurring invoice created. It will issue and email itself on its next date."
@@ -182,9 +215,14 @@ func (s *Server) handleRecurringList(w http.ResponseWriter, r *http.Request) {
 		model.Message = "Paused. Nothing will be issued from this template until it is resumed."
 	case "resumed":
 		model.Message = "Resumed. Its next period will be generated on the next worker run."
-	case "deleted":
-		model.Message = "Recurring invoice deleted. The invoices it already generated are kept."
 	}
+	// There is deliberately no "deleted" message. The M14 review found one here with no route
+	// or button that could produce it, and the correct reading is not "build a delete" — a
+	// template is paused, not destroyed, because the invoices it already generated point at it
+	// (`invoices.recurring_template_id` is `ON DELETE RESTRICT`) and because deleting it would
+	// lose the record of which periods it owes. Emails are evidence and are never deleted
+	// either (F10.1). A message for an action the app does not offer is the defect; the action
+	// is not missing.
 	if err := r.URL.Query().Get("err"); err != "" {
 		model.Error = err
 	}

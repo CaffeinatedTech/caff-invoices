@@ -51,6 +51,12 @@ type fakeRenderer struct {
 	lastNumber   string
 	lastTotal    money.Cents
 	lastCustomer string
+	// lastInvoice is the whole Invoice the renderer was handed. The fields above were the
+	// M12 version of this recorder, and they only covered the three facts that happened to be
+	// checked — which is how a document could be rendered in the wrong GST mode for a year
+	// without a test noticing. Keeping the whole value makes the equality with GetInvoice
+	// assertable (M14).
+	lastInvoice Invoice
 }
 
 func (f *fakeRenderer) render(ctx context.Context, ex Execer, inv Invoice) error {
@@ -59,6 +65,7 @@ func (f *fakeRenderer) render(ctx context.Context, ex Execer, inv Invoice) error
 	}
 	f.rendered = append(f.rendered, inv.ID)
 	f.lastNumber, f.lastTotal, f.lastCustomer = inv.Number, inv.Totals.Total, inv.Customer.Name
+	f.lastInvoice = inv
 	_, _, err := StoreDocumentIn(ctx, ex, DocumentInput{
 		InvoiceID:        inv.ID,
 		GeneratorVersion: 1,
@@ -93,7 +100,7 @@ func newTemplate(t *testing.T, db *sql.DB, customerID int64, now time.Time) int6
 // generate runs one generation pass for a template.
 func generate(t *testing.T, db *sql.DB, templateID int64, now time.Time, send SendDecision) GenerationResult {
 	t.Helper()
-	res, err := GenerateDueTemplate(context.Background(), db, newAllocator(t, db), templateID, now, send, (&fakeRenderer{}).render)
+	res, err := GenerateDueTemplate(context.Background(), db, newAllocator(t, db), templateID, now, send, (&fakeRenderer{}).render, false)
 	if err != nil {
 		t.Fatalf("GenerateDueTemplate() error = %v", err)
 	}
@@ -114,9 +121,9 @@ func TestRecurringRunTwiceGeneratesOneInvoice(t *testing.T) {
 	send := &fakeSender{}
 
 	first := generate(t, db, tmpl, now, send)
-	if !first.Generated || first.Skipped != 0 {
-		t.Fatalf("first run = generated %v, skipped %d; want generated with nothing skipped",
-			first.Generated, first.Skipped)
+	if !first.Generated || len(first.Periods) != 1 || first.Remaining != 0 {
+		t.Fatalf("first run = generated %v, %d periods, %d remaining; want generated with exactly one period",
+			first.Generated, len(first.Periods), first.Remaining)
 	}
 	if first.Number != "RINV-2026-0001" {
 		t.Errorf("number = %q, want RINV-2026-0001 (F11.3)", first.Number)
@@ -151,7 +158,7 @@ func TestTwelveMonthlyRunsProduceTwelveRInvoices(t *testing.T) {
 	var numbers []string
 	for i := 0; i < 12; i++ {
 		month := start.AddDate(0, i, 0)
-		res, err := GenerateDueTemplate(context.Background(), db, alloc, tmpl, month, send, (&fakeRenderer{}).render)
+		res, err := GenerateDueTemplate(context.Background(), db, alloc, tmpl, month, send, (&fakeRenderer{}).render, false)
 		if err != nil {
 			t.Fatalf("month %d: GenerateDueTemplate() error = %v", i, err)
 		}
@@ -199,10 +206,14 @@ func TestTwelveMonthlyRunsProduceTwelveRInvoices(t *testing.T) {
 	}
 }
 
-// TestCatchUpAcrossTwoPeriodsGeneratesOneAndWarns is F11.5 and PLAN's fourth criterion: a
-// container down across two periods generates one catch-up invoice and reports the skipped
-// periods.
-func TestCatchUpAcrossTwoPeriodsGeneratesOneAndWarns(t *testing.T) {
+// TestCatchUpGeneratesEveryMissedPeriod is F11.5 as the owner decided it (ADR-017, M14).
+//
+// The behaviour this replaced generated only the most recent due period and reported a count of
+// "skipped" ones. The owner's ruling is that a skipped period is a missing invoice, not a
+// saving: the recipient did nothing wrong by not being sent one on time, so a customer whose
+// February and March were missed is owed February and March. This test therefore asserts the
+// opposite of what the M12 test asserted, deliberately and by decision.
+func TestCatchUpGeneratesEveryMissedPeriod(t *testing.T) {
 	db := storeDB(t)
 	cust := minimalCustomer(t, db, "Acme Welding")
 	start := sydDate(t, 2026, time.January, 1)
@@ -220,24 +231,150 @@ func TestCatchUpAcrossTwoPeriodsGeneratesOneAndWarns(t *testing.T) {
 	if !res.Generated {
 		t.Fatal("no catch-up invoice was generated in April")
 	}
-	if want := sydDate(t, 2026, time.April, 1); !res.PeriodStart.Equal(want) {
-		t.Errorf("catch-up period = %s, want April (the most recent due period)",
-			res.PeriodStart.Format("2006-01-02"))
+	if !res.CaughtUp {
+		t.Error("a multi-period catch-up did not report itself as one")
 	}
-	// Skipped counts February and March: the periods that will never be invoiced.
-	if res.Skipped != 2 {
-		t.Errorf("skipped = %d, want 2 (February and March)", res.Skipped)
+	if len(res.Periods) != 3 {
+		t.Fatalf("generated %d periods, want 3 (February, March, April)", len(res.Periods))
+	}
+	// Oldest first, and each dated its own period so the history is right.
+	for i, want := range []time.Time{
+		sydDate(t, 2026, time.February, 1),
+		sydDate(t, 2026, time.March, 1),
+		sydDate(t, 2026, time.April, 1),
+	} {
+		if !res.Periods[i].Start.Equal(want) {
+			t.Errorf("period %d = %s, want %s", i, res.Periods[i].Start.Format("2006-01-02"), want.Format("2006-01-02"))
+		}
+		if !res.Periods[i].IssueDate.Equal(want) {
+			t.Errorf("period %d issue date = %s, want %s (an invoice is dated the period it belongs to)",
+				i, res.Periods[i].IssueDate.Format("2006-01-02"), want.Format("2006-01-02"))
+		}
+		if res.Periods[i].Number == "" {
+			t.Errorf("period %d has no invoice number", i)
+		}
 	}
 
-	// Exactly two invoices exist: January and April. No back-fill.
+	// Four invoices exist: January plus the three caught up. Nothing was written off.
 	var count int
 	if err := db.QueryRowContext(context.Background(),
 		`SELECT count(*) FROM invoices WHERE recurring_template_id = ?`, tmpl).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 2 {
-		t.Errorf("invoices = %d, want 2 (no back-fill of February or March)", count)
+	if count != 4 {
+		t.Errorf("invoices = %d, want 4 (January, February, March, April)", count)
 	}
+
+	// And a second pass generates nothing: idempotency is unchanged (F11.4).
+	if again := generate(t, db, tmpl, april, send); again.Generated {
+		t.Errorf("the second pass generated %d more invoices", len(again.Periods))
+	}
+}
+
+// TestCatchUpIsBoundedAndReportsTheRemainder is the mitigation for the risk the decision
+// accepts: a genuine long outage must not arrive as one unbounded burst. One pass generates at
+// most MaxCatchUpPeriods, oldest first, and reports how many remain for the next pass.
+func TestCatchUpIsBoundedAndReportsTheRemainder(t *testing.T) {
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	start := sydDate(t, 2024, time.January, 1)
+	tmpl := newTemplate(t, db, cust, start)
+	send := &fakeSender{}
+
+	// Two years down, inclusive of both ends: 25 monthly periods owed (Jan 2024 .. Jan 2026),
+	// and the ceiling is 12 per pass.
+	twoYearsLater := sydDate(t, 2026, time.January, 15)
+	res := generate(t, db, tmpl, twoYearsLater, send)
+
+	if len(res.Periods) != invoice.MaxCatchUpPeriods {
+		t.Fatalf("one pass generated %d periods, want the ceiling of %d", len(res.Periods), invoice.MaxCatchUpPeriods)
+	}
+	if res.Remaining != 13 {
+		t.Errorf("remaining = %d, want 13 owed beyond this pass", res.Remaining)
+	}
+	// Oldest first: the backlog starts where the cursor was, not at today.
+	if want := sydDate(t, 2024, time.January, 1); !res.Periods[0].Start.Equal(want) {
+		t.Errorf("first caught-up period = %s, want %s", res.Periods[0].Start.Format("2006-01-02"), want.Format("2006-01-02"))
+	}
+
+	// The next pass continues from where the first stopped. 13 further periods are owed, so
+	// the ceiling binds a second time and one period remains for a third pass: a 25-period
+	// backlog takes 12 + 12 + 1 across three passes rather than arriving at once.
+	second := generate(t, db, tmpl, twoYearsLater, send)
+	if len(second.Periods) != invoice.MaxCatchUpPeriods {
+		t.Fatalf("second pass generated %d periods, want another ceiling of %d", len(second.Periods), invoice.MaxCatchUpPeriods)
+	}
+	if second.Remaining != 1 {
+		t.Errorf("remaining after the second pass = %d, want 1", second.Remaining)
+	}
+	// Contiguous, no overlap: the second pass starts the month after the first ended.
+	lastOfFirst := res.Periods[len(res.Periods)-1].Start
+	if !second.Periods[0].Start.After(lastOfFirst) {
+		t.Errorf("second pass restarted at %s, which is not after the first pass's last period %s",
+			second.Periods[0].Start.Format("2006-01-02"), lastOfFirst.Format("2006-01-02"))
+	}
+
+	third := generate(t, db, tmpl, twoYearsLater, send)
+	if len(third.Periods) != 1 || third.Remaining != 0 {
+		t.Fatalf("third pass generated %d periods with %d remaining, want 1 and 0", len(third.Periods), third.Remaining)
+	}
+
+	var count int
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT count(*) FROM invoices WHERE recurring_template_id = ?`, tmpl).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 25 {
+		t.Errorf("invoices = %d, want 25 (every owed month, none skipped)", count)
+	}
+}
+
+// TestCatchUpLeavesNoHoleWhenTheSendFails is the rollback half of the bounded catch-up: if any
+// period in the batch cannot be generated or sent, the whole pass rolls back, so the cursor does
+// not advance past a hole. A catch-up that wrote January and April but not February would be the
+// worst of both worlds.
+func TestCatchUpLeavesNoHoleWhenTheSendFails(t *testing.T) {
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	start := sydDate(t, 2026, time.January, 1)
+	tmpl := newTemplate(t, db, cust, start)
+
+	// The send seam fails on the second period of the batch. One allocator for the whole
+	// scenario, as production builds it, so this also exercises the release path.
+	alloc := newAllocator(t, db)
+	failing := &failAfterSender{ok: 1}
+	if _, err := GenerateDueTemplate(context.Background(), db, alloc, tmpl,
+		sydDate(t, 2026, time.April, 2), failing, (&fakeRenderer{}).render, false); err == nil {
+		t.Fatal("the batch succeeded despite a failing send seam")
+	}
+
+	// Nothing was written, and the cursor is where it started.
+	var count int
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT count(*) FROM invoices WHERE recurring_template_id = ?`, tmpl).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("%d invoices survived the failed batch; a partial catch-up leaves a hole", count)
+	}
+
+	// And the retry, same allocator, generates the full batch.
+	res := generate(t, db, tmpl, sydDate(t, 2026, time.April, 2), &fakeSender{})
+	if len(res.Periods) != 4 {
+		t.Fatalf("the retry generated %d periods, want all 4", len(res.Periods))
+	}
+}
+
+// failAfterSender succeeds for the first ok calls and fails permanently after, so a batch can
+// be failed partway through.
+type failAfterSender struct{ ok int }
+
+func (f *failAfterSender) Decide(context.Context, Execer, int64, string, int64, time.Duration) (SendOutcome, error) {
+	if f.ok <= 0 {
+		return SendOutcome{}, errors.New("the queue is unavailable")
+	}
+	f.ok--
+	return SendOutcome{EmailID: 1}, nil
 }
 
 // TestYearlyOnLeapDayIssuesOnTwentyEighth is PLAN's third criterion, end to end through the
@@ -401,7 +538,7 @@ func TestGenerationRollsBackWithTheSend(t *testing.T) {
 	tmpl := newTemplate(t, db, cust, now)
 
 	_, err := GenerateDueTemplate(context.Background(), db, newAllocator(t, db), tmpl, now,
-		&fakeSender{err: errors.New("the queue is unavailable")}, (&fakeRenderer{}).render)
+		&fakeSender{err: errors.New("the queue is unavailable")}, (&fakeRenderer{}).render, false)
 	if err == nil {
 		t.Fatal("GenerateDueTemplate() succeeded despite the send seam failing")
 	}
@@ -489,7 +626,7 @@ func TestConcurrentGenerationProducesOneInvoice(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res, err := GenerateDueTemplate(context.Background(), db, newAllocatorNoFail(t, db), tmpl, now, &fakeSender{}, (&fakeRenderer{}).render)
+			res, err := GenerateDueTemplate(context.Background(), db, newAllocatorNoFail(t, db), tmpl, now, &fakeSender{}, (&fakeRenderer{}).render, false)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -689,7 +826,7 @@ func TestGeneratedInvoiceHasItsDocumentAndAQueuedEmailIsSendable(t *testing.T) {
 	tmpl := newTemplate(t, db, cust, now)
 
 	renderer := &fakeRenderer{}
-	res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), tmpl, now, &fakeSender{}, renderer.render)
+	res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), tmpl, now, &fakeSender{}, renderer.render, false)
 	if err != nil {
 		t.Fatalf("GenerateDueTemplate() error = %v", err)
 	}
@@ -743,7 +880,7 @@ func TestAFailedRenderHoldsTheInvoiceAndRecordsWhy(t *testing.T) {
 
 	send := &fakeSender{}
 	renderer := &fakeRenderer{err: errors.New("the font table is unreadable")}
-	res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), tmpl, now, send, renderer.render)
+	res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), tmpl, now, send, renderer.render, false)
 	if err != nil {
 		t.Fatalf("GenerateDueTemplate() error = %v", err)
 	}
@@ -823,7 +960,7 @@ func TestDraftOnlyTemplateGeneratesADraft(t *testing.T) {
 	}
 
 	send := &fakeSender{}
-	res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), id, now, send, (&fakeRenderer{}).render)
+	res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), id, now, send, (&fakeRenderer{}).render, false)
 	if err != nil {
 		t.Fatalf("GenerateDueTemplate() error = %v", err)
 	}
@@ -891,7 +1028,7 @@ func TestEndedTemplateIsNotADueTemplate(t *testing.T) {
 	// Run it past its end date: June is the last period the end condition allows, so the
 	// cursor lands at 2024-07-01.
 	res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), id, sydDate(t, 2024, time.December, 1),
-		&fakeSender{}, (&fakeRenderer{}).render)
+		&fakeSender{}, (&fakeRenderer{}).render, false)
 	if err != nil {
 		t.Fatalf("GenerateDueTemplate() error = %v", err)
 	}
@@ -938,7 +1075,7 @@ func TestGeneratedInvoiceTimestampsUseTheInjectedClock(t *testing.T) {
 	}
 
 	at := time.Date(2026, time.April, 7, 13, 45, 0, 0, invoice.Location())
-	res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), id, at, &fakeSender{}, (&fakeRenderer{}).render)
+	res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), id, at, &fakeSender{}, (&fakeRenderer{}).render, false)
 	if err != nil || !res.Generated {
 		t.Fatalf("GenerateDueTemplate() = generated %v, %v", res.Generated, err)
 	}
@@ -990,5 +1127,212 @@ func TestStampIssuedRefusesAnAlreadyIssuedInvoice(t *testing.T) {
 	}
 	if inv.Number != res.Number {
 		t.Errorf("the number changed to %q, want the original %q", inv.Number, res.Number)
+	}
+}
+
+// TestGeneratedInvoiceMatchesWhatTheDatabaseSays is M14's B1 and B2, and it is the test that
+// should have existed at M12.
+//
+// The renderer is handed an Invoice value that `generatedInvoice` assembles in memory, while
+// every other surface (the invoice page, the email body, the P&L) reads the same row back
+// through `GetInvoice` and derives its figures from the configuration. Those two must agree —
+// that equality *is* the requirement, and its absence was a customer-facing money error:
+// `generatedInvoice` hardcoded `gstRegistered = true` and never set `BuyerDetailsRequired`, so
+// while the business is unregistered (F5a.1's actual state) the PDF a customer received said
+// "GST not collected" beside $100.00 of GST and a subtotal a ninth short of the ledger.
+//
+// Both modes are asserted, because the defect was invisible in the mode the tests used.
+func TestGeneratedInvoiceMatchesWhatTheDatabaseSays(t *testing.T) {
+	for _, gstRegistered := range []bool{false, true} {
+		name := "unregistered"
+		if gstRegistered {
+			name = "registered"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := storeDB(t)
+			ctx := context.Background()
+			cust := minimalCustomer(t, db, "Acme Welding")
+			now := sydDate(t, 2026, time.January, 1)
+			// $1,100 with GST treatment: over F4.10's $1,000 buyer-detail threshold, so the
+			// buyer-address rule is exercised rather than assumed.
+			tmpl := newTemplate(t, db, cust, now)
+
+			renderer := &fakeRenderer{}
+			res, err := GenerateDueTemplate(ctx, db, newAllocator(t, db), tmpl, now, &fakeSender{}, renderer.render, gstRegistered)
+			if err != nil {
+				t.Fatalf("GenerateDueTemplate() error = %v", err)
+			}
+			if !res.Generated {
+				t.Fatal("nothing was generated")
+			}
+
+			// What the renderer was handed.
+			got := renderer.lastInvoice
+			// What every other screen computes from the same row.
+			want, err := GetInvoice(ctx, db, res.InvoiceID, gstRegistered)
+			if err != nil {
+				t.Fatalf("GetInvoice() error = %v", err)
+			}
+
+			if got.Totals.Subtotal != want.Totals.Subtotal {
+				t.Errorf("subtotal on the document = %s, the ledger says %s",
+					got.Totals.Subtotal.Format(), want.Totals.Subtotal.Format())
+			}
+			if got.Totals.GST != want.Totals.GST {
+				t.Errorf("GST on the document = %s, the ledger says %s",
+					got.Totals.GST.Format(), want.Totals.GST.Format())
+			}
+			if got.Totals.Total != want.Totals.Total {
+				t.Errorf("total on the document = %s, the ledger says %s",
+					got.Totals.Total.Format(), want.Totals.Total.Format())
+			}
+			if got.BuyerDetailsRequired != want.BuyerDetailsRequired {
+				t.Errorf("BuyerDetailsRequired = %v on the document, %v from the ledger (F4.10's $1,000 rule)",
+					got.BuyerDetailsRequired, want.BuyerDetailsRequired)
+			}
+			// The rule, stated directly so the failure reads as the requirement: registered and
+			// at or over $1,000 must print the buyer's address; unregistered never claims GST.
+			if gstRegistered {
+				if !got.BuyerDetailsRequired {
+					t.Error("a registered tax invoice over $1,000 was handed to the renderer with the buyer-address rule unset")
+				}
+				if got.Totals.GST != invoiceDetailGST(t, 1100) {
+					t.Errorf("registered GST = %s, want one eleventh of $1,100", got.Totals.GST.Format())
+				}
+			} else {
+				if !got.Totals.GST.IsZero() {
+					t.Errorf("an unregistered business's document claims %s of GST (F5a.2 forbids it)", got.Totals.GST.Format())
+				}
+				if got.Totals.Subtotal != got.Totals.Total {
+					t.Errorf("unregistered: subtotal %s != total %s", got.Totals.Subtotal.Format(), got.Totals.Total.Format())
+				}
+			}
+		})
+	}
+}
+
+// invoiceDetailGST is the GST component of a GST-inclusive dollar figure, in cents.
+func invoiceDetailGST(t *testing.T, dollars int64) money.Cents {
+	t.Helper()
+	return money.GSTOfInclusive(money.FromDollars(dollars))
+}
+
+// TestARolledBackGenerationDoesNotPoisonTheSequence is M14's B3.
+//
+// The allocator is a process-lifetime object: it remembers every number it has handed out, and
+// that memory is half of what makes it useful. The claim is made inside the caller's
+// transaction, but the sequence increment lives in the same transaction — so a rollback
+// un-draws the counter while leaving the claim held. Every retry then re-draws the same value
+// and is refused, which means **invoice issuance stops working until the process restarts**.
+//
+// The existing rollback test above missed it because `newAllocator` is called per generation:
+// a fresh allocator has an empty memory, so the retry succeeds and the test proves the opposite
+// of what it appears to prove. This test shares one allocator across both attempts, which is
+// what production does (server.go and worker.go build it once at startup).
+func TestARolledBackGenerationDoesNotPoisonTheSequence(t *testing.T) {
+	db := storeDB(t)
+	ctx := context.Background()
+	cust := minimalCustomer(t, db, "Acme Welding")
+	now := sydDate(t, 2026, time.January, 1)
+	tmpl := newTemplate(t, db, cust, now)
+
+	// One allocator for the whole scenario, as in production.
+	alloc := newAllocator(t, db)
+
+	// First attempt: the send seam fails after the number is drawn, so the transaction
+	// rolls back and the counter returns to where it was.
+	if _, err := GenerateDueTemplate(ctx, db, alloc, tmpl, now,
+		&fakeSender{err: errors.New("the queue is unavailable")}, (&fakeRenderer{}).render, false); err == nil {
+		t.Fatal("the first generation should have failed")
+	}
+
+	// Second attempt, same process, same allocator, transient fault gone.
+	res, err := GenerateDueTemplate(ctx, db, alloc, tmpl, now, &fakeSender{}, (&fakeRenderer{}).render, false)
+	if err != nil {
+		t.Fatalf("a retry after one rolled-back generation failed, so issuance is wedged for the "+
+			"life of the process: %v", err)
+	}
+	if !res.Generated || res.Number == "" {
+		t.Fatalf("the retry generated nothing (%+v); the period is now permanently un-invoiceable", res)
+	}
+}
+
+// TestARolledBackIssueDoesNotPoisonTheSequence is the same defect on the manual path, where it
+// is worse: an owner pressing Issue on a draft has no way to know a restart would fix it.
+func TestARolledBackIssueDoesNotPoisonTheSequence(t *testing.T) {
+	db := storeDB(t)
+	ctx := context.Background()
+	cust := minimalCustomer(t, db, "Acme Welding")
+	id, err := CreateDraft(ctx, db, InvoiceDraftInput{
+		CustomerID: cust,
+		IssueDate:  sydDate(t, 2026, time.January, 1),
+		DueDate:    sydDate(t, 2026, time.January, 15),
+		Lines: []InvoiceLineInput{{
+			Description: "Monthly retainer", Quantity: money.Qty(1),
+			UnitPrice: money.FromDollars(1100), Treatment: invoice.TreatmentGST,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft() error = %v", err)
+	}
+
+	alloc := newAllocator(t, db)
+
+	// A failure after the draw: the invoice's own row is fine, so provoke the rollback with a
+	// cancelled context, which is a real shape — a browser that gave up, or a shutdown.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := Issue(cancelled, db, alloc, id); err == nil {
+		t.Fatal("Issue() with a cancelled context succeeded; the test needs a rollback after the draw")
+	}
+
+	if _, err := Issue(ctx, db, alloc, id); err != nil {
+		t.Fatalf("a retry after one rolled-back issue failed, so no invoice can be issued until "+
+			"the process restarts: %v", err)
+	}
+}
+
+// TestCaughtUpPassesFindsAMultiPeriodBatch is how F11.5's warning reaches the screen: the worker
+// is a separate process, so the fact has to be derived from what was written. A normal single
+// run must not be reported — a warning that fires every month is a warning nobody reads.
+func TestCaughtUpPassesFindsAMultiPeriodBatch(t *testing.T) {
+	db := storeDB(t)
+	ctx := context.Background()
+	cust := minimalCustomer(t, db, "Acme Welding")
+	start := sydDate(t, 2026, time.January, 1)
+	tmpl := newTemplate(t, db, cust, start)
+	send := &fakeSender{}
+
+	// A normal run: one invoice, nothing to warn about.
+	generate(t, db, tmpl, start, send)
+	batches, err := CaughtUpPasses(ctx, db, 10)
+	if err != nil {
+		t.Fatalf("CaughtUpPasses() error = %v", err)
+	}
+	if len(batches) != 0 {
+		t.Fatalf("a single run was reported as a catch-up of %d periods", batches[0].Periods)
+	}
+
+	// A real catch-up after a gap.
+	generate(t, db, tmpl, sydDate(t, 2026, time.April, 2), send)
+	batches, err = CaughtUpPasses(ctx, db, 10)
+	if err != nil {
+		t.Fatalf("CaughtUpPasses() error = %v", err)
+	}
+	if len(batches) != 1 {
+		t.Fatalf("got %d catch-up batches, want 1", len(batches))
+	}
+	b := batches[0]
+	if b.Periods != 3 {
+		t.Errorf("periods = %d, want 3 (February, March, April)", b.Periods)
+	}
+	if b.Reference != "Monthly retainer" || b.CustomerName != "Acme Welding" {
+		t.Errorf("batch names = %q / %q, want the template and the customer", b.Reference, b.CustomerName)
+	}
+	if want := sydDate(t, 2026, time.February, 1); !b.From.Equal(want) {
+		t.Errorf("From = %s, want %s", b.From.Format("2006-01-02"), want.Format("2006-01-02"))
+	}
+	if want := sydDate(t, 2026, time.April, 1); !b.To.Equal(want) {
+		t.Errorf("To = %s, want %s", b.To.Format("2006-01-02"), want.Format("2006-01-02"))
 	}
 }

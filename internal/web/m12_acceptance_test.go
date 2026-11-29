@@ -226,7 +226,7 @@ func TestPauseThroughTheFormStopsGeneration(t *testing.T) {
 	// A paused template generates nothing, a year later.
 	send := &fakeRecurringSender{}
 	res, err := store.GenerateDueTemplate(context.Background(), env.store.DB(), env.allocator, id,
-		time.Now().AddDate(1, 0, 0), send, nil)
+		time.Now().AddDate(1, 0, 0), send, nil, false)
 	if err != nil {
 		t.Fatalf("GenerateDueTemplate() error = %v", err)
 	}
@@ -264,7 +264,7 @@ func TestHeldInvoiceIsVisibleOnTheInvoicePageAndTheList(t *testing.T) {
 	// Generate with a hold: the customer has no email address, which is the most common real
 	// cause and needs no suppression fixture.
 	res, err := store.GenerateDueTemplate(context.Background(), env.store.DB(), env.allocator,
-		templates[0].ID, time.Now(), &holdingSender{reason: "No billing email address for this customer."}, nil)
+		templates[0].ID, time.Now(), &holdingSender{reason: "No billing email address for this customer."}, nil, false)
 	if err != nil {
 		t.Fatalf("GenerateDueTemplate() error = %v", err)
 	}
@@ -389,7 +389,7 @@ func TestRecurringTemplatesDoNotChangeIssuedInvoices(t *testing.T) {
 	}
 	id := templates[0].ID
 	res, err := store.GenerateDueTemplate(context.Background(), env.store.DB(), env.allocator, id,
-		time.Now(), &fakeRecurringSender{}, nil)
+		time.Now(), &fakeRecurringSender{}, nil, false)
 	if err != nil || !res.Generated {
 		t.Fatalf("GenerateDueTemplate() = generated %v, %v", res.Generated, err)
 	}
@@ -435,7 +435,7 @@ func TestRecurringGenerationProducesAValidInvoice(t *testing.T) {
 		t.Fatalf("ListRecurringTemplates() = %d, %v", len(templates), err)
 	}
 	res, err := store.GenerateDueTemplate(context.Background(), env.store.DB(), env.allocator,
-		templates[0].ID, time.Now(), &fakeRecurringSender{}, nil)
+		templates[0].ID, time.Now(), &fakeRecurringSender{}, nil, false)
 	if err != nil || !res.Generated {
 		t.Fatalf("GenerateDueTemplate() = generated %v, %v", res.Generated, err)
 	}

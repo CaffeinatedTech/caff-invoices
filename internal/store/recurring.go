@@ -376,6 +376,14 @@ func validateRecurring(in RecurringInput) error {
 	return validateLines(in.Lines)
 }
 
+// PeriodLine is one period generated in a pass: the period it covers, the date the invoice
+// carries, and its number (empty for a draft-only template).
+type PeriodLine struct {
+	Start     time.Time
+	IssueDate time.Time
+	Number    string
+}
+
 // GenerationResult is what one scheduler pass did to one template, so the caller can log an
 // honest line rather than guessing.
 type GenerationResult struct {
@@ -386,8 +394,18 @@ type GenerationResult struct {
 	Number    string
 	// PeriodStart is the period the invoice covers.
 	PeriodStart time.Time
-	// Skipped is F11.5's warning: how many earlier periods will never be invoiced.
-	Skipped int
+	// Periods is every period this pass generated, oldest first. F11.5 as the owner decided
+	// it (ADR-017): a missed run is caught up in full, so this is usually one entry but may be
+	// several, and each is dated its own period.
+	Periods []PeriodLine
+	// Remaining is how many further periods are owed beyond this pass's ceiling. Non-zero
+	// means the next pass continues the catch-up, which is what makes a long outage visible
+	// instead of either a flood or a silent gap.
+	Remaining int
+	// CaughtUp reports that this pass generated more than one period, or that more remain. The
+	// recurring screen turns it into a warning naming the periods: a customer who has just
+	// received several months at once is something the owner needs to know about.
+	CaughtUp bool
 	// Generated reports whether an invoice was created.
 	Generated bool
 	// Held is F11.7's explicit refusal-to-send: set when the invoice was issued but could
@@ -415,12 +433,16 @@ func GenerateDueTemplate(
 	now time.Time,
 	send SendDecision,
 	render DocumentRenderer,
+	gstRegistered bool,
 ) (GenerationResult, error) {
 	if alloc == nil {
 		return GenerationResult{}, errors.New("store: generation needs an allocator")
 	}
 
 	var out GenerationResult
+	// releases collects one claim per generated period. A rolled-back batch hands every
+	// in-memory number claim back rather than poisoning the sequence (M14 B3).
+	var releases []func()
 	err := inTx(ctx, db, func(ex execer) error {
 		tmpl, err := getTemplateInTx(ctx, ex, templateID)
 		if err != nil {
@@ -432,96 +454,163 @@ func GenerateDueTemplate(
 		}
 
 		schedule := tmpl.Schedule()
-		due, periodStart, skipped := schedule.Settle(tmpl.NextIssueDate, now)
-		if !due {
+		// F11.5 as the owner decided it (ADR-017): every period that came due is generated,
+		// oldest first, each dated its own period. A skipped period is a missing invoice, not
+		// a saving — the recipient did nothing wrong by not being sent one on time. The list is
+		// bounded by MaxCatchUpPeriods so a long outage is worked off across passes rather than
+		// arriving as a single burst, and the remainder is reported rather than dropped.
+		periods, remaining := schedule.DuePeriods(tmpl.NextIssueDate, now)
+		if len(periods) == 0 {
 			return nil
 		}
-		out.PeriodStart, out.Skipped = periodStart, skipped
+		out.Remaining = remaining
+		out.CaughtUp = remaining > 0 || len(periods) > 1
 
-		// The period's own issue date is the invoice's date, so a catch-up invoice is
-		// dated the month it belongs to rather than the day the container restarted.
-		issueDate := schedule.IssueDateFor(periodStart)
-		dueDate := issueDate.AddDate(0, 0, DefaultTermsDays)
-
-		invoiceID, err := insertGeneratedInvoice(ctx, ex, tmpl, issueDate, dueDate, periodStart, now)
-		if err != nil {
-			if errors.Is(err, ErrPeriodAlreadyGenerated) {
-				// The period is taken (a previous run committed, and the cursor update did
-				// not): advance the cursor rather than retrying for ever.
-				return advanceCursor(ctx, ex, tmpl, schedule, periodStart, now)
+		for _, periodStart := range periods {
+			generated, outcome, emailID, release, gerr := generateOnePeriod(
+				ctx, ex, alloc, tmpl, schedule, periodStart, now, send, render, gstRegistered)
+			// Collect the claim before the error check: a period that failed after drawing its
+			// number must still hand that claim back when the batch rolls back (M14 B3), and
+			// the release is the only thing still useful from a failed period.
+			if release != nil {
+				releases = append(releases, release)
 			}
-			return err
-		}
-
-		// F11.7's draft-only exception: a template with auto_send off generates a *draft*, not
-		// an issued invoice. It must not be stamped, because "draft only — you issue and send
-		// it yourself" is a promise the screen makes, and an issued invoice cannot be edited
-		// (AGENTS.md 3). The M12 review found the first version stamped it before branching,
-		// which produced a numbered immutable invoice that nothing would ever send or flag —
-		// the same "exists but was not delivered looks delivered" failure F11.7 forbids, in the
-		// one branch the hold logic did not cover.
-		var number invoice.Number
-		if tmpl.AutoSend {
-			number, err = alloc.Allocate(withTxSequencer(ctx, ex), issueDate, true)
-			if err != nil {
-				return err
+			if gerr != nil {
+				// One failed period aborts the batch and the transaction rolls back, so the
+				// cursor stays put and the next pass retries from the same place. A partial
+				// catch-up would leave a hole in the middle of the history, which is exactly
+				// the shape nobody notices until an accountant asks.
+				return gerr
 			}
-			if err := stampIssued(ctx, ex, invoiceID, number, now); err != nil {
-				return err
+			if !generated {
+				// The period already exists (a previous run committed and the cursor did not
+				// advance). Carrying on is what lets the cursor catch up in one pass.
+				continue
 			}
-			out.InvoiceID, out.Number, out.Generated = invoiceID, number.Rendered, true
-		} else {
-			// A draft: no number, no issued_at, editable, and visible to the owner as work to
-			// review. It still advances the cursor, because the period has been generated.
-			out.InvoiceID, out.Generated = invoiceID, true
-		}
-
-		// Delivery, in the same transaction (F11.7). AutoSend off means draft-only, which
-		// is the documented exception: a review-before-send template.
-		if tmpl.AutoSend {
-			// The document first, in this transaction: a queue row whose invoice has no
-			// stored PDF fails permanently on its first drain, and its failure row then hid
-			// the invoice from the "issued but not emailed" list — the M12 review's P0,
-			// which defeated the very control F11.7 requires. Rendering here means the row
-			// and its bytes commit together or not at all.
-			if render != nil {
-				if err := render(ctx, ex, generatedInvoice(ctx, ex, tmpl, invoiceID, number, issueDate, dueDate, periodStart, now)); err != nil {
-					// The invoice stands (it is issued and correct); it is held instead of
-					// queued, because an email that cannot carry its attachment must not be
-					// sent. This is a failure of the renderer, so the reason says so.
-					out.Held = fmt.Sprintf("The invoice's PDF could not be prepared (%v), so it was issued and not sent.", err)
-					if aerr := AuditedIn(ctx, ex, "invoice", invoiceID, "recurring-unsent", out.Held); aerr != nil {
-						return aerr
-					}
-					out.Generated = true
-					nextStart, _ := schedule.NextAfter(periodStart)
-					return setCursor(ctx, ex, tmpl.ID, nextStart, now)
-				}
+			out.Generated = true
+			out.InvoiceID = outcome.invoiceID
+			out.Number = outcome.number
+			out.Periods = append(out.Periods, PeriodLine{
+				Start: periodStart, IssueDate: schedule.IssueDateFor(periodStart), Number: outcome.number,
+			})
+			if emailID != 0 {
+				out.QueuedEmailID = emailID
 			}
-			// The invoice's number is needed for the Message-ID, and the address for the
-			// readiness checks; both are looked up on the transaction's seam.
-			outcome, err := send.Decide(ctx, ex, invoiceID, number.Rendered, tmpl.CustomerID, tmpl.SendAfter)
-			if err != nil {
-				return err
-			}
-			out.QueuedEmailID, out.Held = outcome.EmailID, outcome.Held
-			if outcome.Held != "" {
-				// F11.7: the hold is recorded in the same transaction as the invoice, so an
-				// issued invoice can never exist without the reason nobody was told about
-				// it. The screen reads this back; nothing here can look delivered.
-				if err := AuditedIn(ctx, ex, "invoice", invoiceID, "recurring-unsent", outcome.Held); err != nil {
-					return err
-				}
+			if outcome.reason != "" {
+				out.Held = outcome.reason
 			}
 		}
 
-		nextStart, _ := schedule.NextAfter(periodStart)
+		last := periods[len(periods)-1]
+		nextStart, _ := schedule.NextAfter(last)
 		return setCursor(ctx, ex, tmpl.ID, nextStart, now)
 	})
 	if err != nil {
+		for _, release := range releases {
+			release()
+		}
 		return GenerationResult{}, err
 	}
 	return out, nil
+}
+
+// periodOutcome is what one generated period produced.
+type periodOutcome struct {
+	invoiceID int64
+	// number is the allocated invoice number, empty for a draft-only template.
+	number string
+	// reason is F11.7's hold: set when the invoice was issued but could not be emailed.
+	reason string
+}
+
+// generateOnePeriod creates, issues and delivers one period's invoice.
+//
+// It returns generated=false when the period already exists, which is not an error: the cursor
+// is the thing that is behind, and the caller advances it. Everything else is a hard failure
+// that rolls the whole batch back, so a catch-up is all-or-nothing per pass.
+//
+// The period is passed in rather than recomputed, because DuePeriods already decided the
+// bounded set and a second decision here could disagree with it — which is the two-answer
+// problem that made the old "one invoice plus a count" fragile.
+func generateOnePeriod(
+	ctx context.Context,
+	ex execer,
+	alloc *invoice.Allocator,
+	tmpl RecurringTemplate,
+	schedule invoice.Schedule,
+	periodStart, now time.Time,
+	send SendDecision,
+	render DocumentRenderer,
+	gstRegistered bool,
+) (generated bool, out periodOutcome, emailID int64, release func(), err error) {
+	// The period's own issue date is the invoice's date, so a catch-up invoice is dated the
+	// month it belongs to rather than the day the container restarted.
+	issueDate := schedule.IssueDateFor(periodStart)
+	dueDate := issueDate.AddDate(0, 0, DefaultTermsDays)
+
+	invoiceID, ierr := insertGeneratedInvoice(ctx, ex, tmpl, issueDate, dueDate, periodStart, now)
+	if ierr != nil {
+		if errors.Is(ierr, ErrPeriodAlreadyGenerated) {
+			return false, periodOutcome{}, 0, nil, nil
+		}
+		return false, periodOutcome{}, 0, nil, ierr
+	}
+	out.invoiceID = invoiceID
+
+	// F11.7's draft-only exception: a template with auto_send off generates a *draft*, not an
+	// issued invoice. It must not be stamped, because "draft only — you issue and send it
+	// yourself" is a promise the screen makes, and an issued invoice cannot be edited
+	// (AGENTS.md 3). The M12 review found the first version stamped it before branching, which
+	// produced a numbered immutable invoice that nothing would ever send or flag — the same
+	// "exists but was not delivered looks delivered" failure F11.7 forbids, in the one branch
+	// the hold logic did not cover.
+	var number invoice.Number
+	if tmpl.AutoSend {
+		number, release, err = alloc.Allocate(withTxSequencer(ctx, ex), issueDate, true)
+		if err != nil {
+			return false, periodOutcome{}, 0, nil, err
+		}
+		if serr := stampIssued(ctx, ex, invoiceID, number, now); serr != nil {
+			release()
+			return false, periodOutcome{}, 0, nil, serr
+		}
+	}
+	out.number = number.Rendered
+
+	// Delivery, in the same transaction (F11.7). AutoSend off means draft-only, which is the
+	// documented exception: a review-before-send template.
+	if tmpl.AutoSend {
+		// The document first, in this transaction: a queue row whose invoice has no stored PDF
+		// fails permanently on its first drain, and its failure row then hid the invoice from
+		// the "issued but not emailed" list — the M12 review's P0, which defeated the very
+		// control F11.7 requires. Rendering here means the row and its bytes commit together.
+		if render != nil {
+			if rerr := render(ctx, ex, generatedInvoice(ctx, ex, tmpl, invoiceID, number, issueDate, dueDate, periodStart, now, gstRegistered)); rerr != nil {
+				// The invoice stands (it is issued and correct); it is held instead of queued,
+				// because an email that cannot carry its attachment must not be sent.
+				out.reason = fmt.Sprintf("The invoice's PDF could not be prepared (%v), so it was issued and not sent.", rerr)
+				if aerr := AuditedIn(ctx, ex, "invoice", invoiceID, "recurring-unsent", out.reason); aerr != nil {
+					return false, periodOutcome{}, 0, release, aerr
+				}
+				return true, out, 0, release, nil
+			}
+		}
+		// The invoice's number is needed for the Message-ID, and the address for the readiness
+		// checks; both are looked up on the transaction's seam.
+		decision, derr := send.Decide(ctx, ex, invoiceID, number.Rendered, tmpl.CustomerID, tmpl.SendAfter)
+		if derr != nil {
+			return false, periodOutcome{}, 0, release, derr
+		}
+		emailID, out.reason = decision.EmailID, decision.Held
+		if decision.Held != "" {
+			// F11.7: the hold is recorded in the same transaction as the invoice, so an issued
+			// invoice can never exist without the reason nobody was told about it.
+			if aerr := AuditedIn(ctx, ex, "invoice", invoiceID, "recurring-unsent", decision.Held); aerr != nil {
+				return false, periodOutcome{}, 0, release, aerr
+			}
+		}
+	}
+	return true, out, emailID, release, nil
 }
 
 // DocumentRenderer renders and stores an invoice's PDF on the caller's transaction seam
@@ -794,7 +883,20 @@ func MarkInvoiceUnsent(ctx context.Context, ex execer, invoiceID int64, reason s
 // generatedInvoice assembles the Invoice value for a just-written generated invoice, from the
 // rows generation has in hand. It does not re-read: the row is in this transaction, so a pool
 // read cannot see it and a seam read would be a second query for facts already known.
-func generatedInvoice(ctx context.Context, ex execer, tmpl RecurringTemplate, id int64, number invoice.Number, issueDate, dueDate, periodStart, now time.Time) Invoice {
+//
+// gstRegistered is threaded through rather than hardcoded, and that is a correction, not a
+// preference. The M12 version of this function computed every figure with `true`, while the
+// worker rendered the result with the configured flag. While the business is unregistered
+// (F5a.1's actual state) the customer therefore received a document captioned "GST not
+// collected" beside $100.00 of GST and a subtotal a ninth short of the figure the invoice
+// page, the email body and the P&L all report — a wrong legal document, auto-issued and
+// auto-emailed, with nothing in between for a human to notice. The equality that matters is
+// this function's output versus store.GetInvoice for the same row, and the acceptance test
+// asserts exactly that (M14).
+//
+// BuyerDetailsRequired comes from the same call for the same reason: leaving it at its zero
+// value silently waived F4.10's $1,000 buyer-address rule on every generated tax invoice.
+func generatedInvoice(ctx context.Context, ex execer, tmpl RecurringTemplate, id int64, number invoice.Number, issueDate, dueDate, periodStart, now time.Time, gstRegistered bool) Invoice {
 	lines := make([]InvoiceLine, 0, len(tmpl.Lines))
 	var totals invoice.Totals
 	arith := make([]invoice.Line, 0, len(tmpl.Lines))
@@ -809,10 +911,10 @@ func generatedInvoice(ctx context.Context, ex execer, tmpl RecurringTemplate, id
 	// ComputeTotals cannot fail here: generation already ran the same lines through it (the
 	// invoice was inserted and stamped on the strength of its arithmetic). A failure would be
 	// a defect, and the caller turns it into a hold rather than a wrong document.
-	if t, err := invoice.ComputeTotals(arith, true); err == nil {
+	if t, err := invoice.ComputeTotals(arith, gstRegistered); err == nil {
 		totals = t
 		for i := range lines {
-			amounts, aerr := lines[i].invoiceLine().Amounts(true)
+			amounts, aerr := lines[i].invoiceLine().Amounts(gstRegistered)
 			if aerr == nil {
 				lines[i].Total = amounts.Total
 			}
@@ -823,7 +925,8 @@ func generatedInvoice(ctx context.Context, ex execer, tmpl RecurringTemplate, id
 		ID: id, CustomerID: tmpl.CustomerID, Customer: cust, Number: number.Rendered,
 		IssueDate: issueDate, DueDate: dueDate, Notes: tmpl.Notes, Lines: lines,
 		IssuedAt: now, CreatedAt: now, UpdatedAt: now,
-		Totals: totals,
+		Totals:               totals,
+		BuyerDetailsRequired: invoice.BuyerDetailsRequired(totals, gstRegistered),
 	}
 }
 
@@ -833,4 +936,77 @@ func generatedInvoice(ctx context.Context, ex execer, tmpl RecurringTemplate, id
 func getCustomerInTx(ctx context.Context, ex execer, id int64) (Customer, error) {
 	row := ex.QueryRowContext(ctx, customerColumns+` WHERE id = ?`, id)
 	return scanCustomer(row)
+}
+
+// CaughtUpPasses lists generated invoices that arrived as part of a multi-period catch-up, so
+// the recurring screen can warn about them (F11.5, ADR-017).
+//
+// The worker runs in its own process, so the warning cannot be handed back in memory: it has to
+// be derivable from what was written. Two things are true of a catch-up that are not true of a
+// normal run, and the second is the reliable one:
+//
+//   - the invoices in one pass share `created_at` to the second, because generation stamps every
+//     period of a batch with the same `now`; and
+//   - a batch exists only when more than one invoice for one template shares that `created_at`.
+//
+// A single normal run writes one invoice, so it never matches. A catch-up of n periods writes n
+// rows with one timestamp. Two separate passes a second apart produce two groups of one, which
+// correctly says nothing.
+//
+// "Several months arrive at once for one customer" is the consequence the owner needs to know
+// about, so this is grouped by template and reports the periods in order.
+func CaughtUpPasses(ctx context.Context, db *sql.DB, limit int) ([]CatchUpBatch, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT i.recurring_template_id, coalesce(r.reference, ''), coalesce(c.name, ''),
+		        i.created_at, count(*), min(i.period_start), max(i.period_start)
+		   FROM invoices i
+		   JOIN recurring_invoices r ON r.id = i.recurring_template_id
+		   JOIN customers c ON c.id = i.customer_id
+		  WHERE i.recurring_template_id IS NOT NULL
+		  GROUP BY i.recurring_template_id, i.created_at
+		 HAVING count(*) > 1
+		  ORDER BY max(i.created_at) DESC, i.recurring_template_id
+		  LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: read caught-up passes: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]CatchUpBatch, 0, 4)
+	for rows.Next() {
+		var (
+			b          CatchUpBatch
+			templateID int64
+			createdAt  string
+			from, to   string
+		)
+		if err := rows.Scan(&templateID, &b.Reference, &b.CustomerName, &createdAt,
+			&b.Periods, &from, &to); err != nil {
+			return nil, fmt.Errorf("store: scan caught-up pass: %w", err)
+		}
+		b.TemplateID = templateID
+		b.GeneratedAt = parseTime(createdAt)
+		if d, derr := parseDate(from); derr == nil {
+			b.From = d
+		}
+		if d, derr := parseDate(to); derr == nil {
+			b.To = d
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// CatchUpBatch is one pass in which a template generated more than one period.
+type CatchUpBatch struct {
+	TemplateID   int64
+	Reference    string
+	CustomerName string
+	// Periods is how many invoices the pass wrote; From and To bound the periods covered.
+	Periods     int
+	From, To    time.Time
+	GeneratedAt time.Time
 }

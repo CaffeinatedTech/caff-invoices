@@ -205,9 +205,14 @@ func RecordLoginAttempt(ctx context.Context, db *sql.DB, clientIP, username stri
 	if succeeded {
 		ok = 1
 	}
+	// A blank username is stored as NULL, not rejected. The attempt still counts against its
+	// client IP — which is the control that matters for a spray across many names — and the
+	// per-username limit simply has nothing to key on. Before M14 the column was NOT NULL with
+	// a non-blank CHECK, so these attempts failed to insert, the failure was logged as a
+	// warning and dropped, and a prober who sent no username consumed no IP budget at all.
 	_, err := db.ExecContext(ctx,
 		`INSERT INTO login_attempts (client_ip, username, succeeded, attempted_at) VALUES (?, ?, ?, ?)`,
-		clientIP, username, ok, formatTime(time.Now()))
+		clientIP, orNull(username), ok, formatTime(time.Now()))
 	if err != nil {
 		return fmt.Errorf("store: record login attempt: %w", err)
 	}
@@ -252,9 +257,11 @@ func RecentAttempts(ctx context.Context, db *sql.DB, byIP, byUsername string, si
 			ok      int
 			attempt string
 		)
-		if err := rows.Scan(&a.ID, &a.ClientIP, &a.Username, &ok, &attempt); err != nil {
+		var name sql.NullString
+		if err := rows.Scan(&a.ID, &a.ClientIP, &name, &ok, &attempt); err != nil {
 			return nil, fmt.Errorf("store: scan login attempt: %w", err)
 		}
+		a.Username = name.String
 		a.Succeeded = ok == 1
 		a.At = parseTime(attempt)
 		out = append(out, a)

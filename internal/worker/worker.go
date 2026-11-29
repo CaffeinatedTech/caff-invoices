@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/invoice"
@@ -74,6 +75,13 @@ type Deps struct {
 	// that fails permanently on its first drain, which is exactly the defect this seam
 	// exists to prevent.
 	RenderDocument store.DocumentRenderer
+	// GSTRegistered is the business's GST registration status (F5a). It reaches a generated
+	// invoice's PDF through this field, and that is the point: the document must be computed
+	// in the configured mode, not in whichever mode was convenient. Before M14 the renderer
+	// was handed figures computed as if registered while the worker passed this flag for the
+	// heading, so an unregistered business auto-emailed documents captioned "GST not
+	// collected" with GST on them.
+	GSTRegistered bool
 }
 
 // Run loops until ctx is cancelled. It returns nil on a clean shutdown (F12.7).
@@ -204,7 +212,7 @@ func scheduleOnce(ctx context.Context, deps Deps, log *slog.Logger) {
 		return
 	}
 	for _, id := range due {
-		res, err := store.GenerateDueTemplate(ctx, deps.Store.DB(), deps.Allocator, id, now, deps.Recurring, deps.RenderDocument)
+		res, err := store.GenerateDueTemplate(ctx, deps.Store.DB(), deps.Allocator, id, now, deps.Recurring, deps.RenderDocument, deps.GSTRegistered)
 		if err != nil {
 			// Not fatal: the next pass retries, and the reason is in the log. The transaction
 			// rolled back, so nothing was half-written.
@@ -214,10 +222,16 @@ func scheduleOnce(ctx context.Context, deps Deps, log *slog.Logger) {
 		if !res.Generated {
 			continue
 		}
+		periods := make([]string, 0, len(res.Periods))
+		for _, p := range res.Periods {
+			periods = append(periods, p.Start.Format("2006-01"))
+		}
 		log.Info("recurring invoice generated",
 			"template", id, "reference", res.Reference, "invoice", res.InvoiceID,
-			"number", res.Number, "period", res.PeriodStart.Format("2006-01-02"),
-			"skipped", res.Skipped, "queued_email", res.QueuedEmailID, "held", res.Held)
+			"number", res.Number, "generated", len(res.Periods),
+			"periods", strings.Join(periods, ","),
+			"remaining", res.Remaining, "caught_up", res.CaughtUp,
+			"queued_email", res.QueuedEmailID, "held", res.Held)
 	}
 }
 

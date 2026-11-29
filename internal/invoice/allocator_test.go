@@ -38,11 +38,11 @@ func TestAllocatorConcurrentGapless(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start // every goroutine allocates at the same moment
-			num, err := alloc.Allocate(context.Background(), issueDate, false)
+			num, _, aerr := alloc.Allocate(context.Background(), issueDate, false)
 			mu.Lock()
 			defer mu.Unlock()
-			if err != nil {
-				errs = append(errs, err)
+			if aerr != nil {
+				errs = append(errs, aerr)
 				return
 			}
 			nums = append(nums, num)
@@ -109,9 +109,9 @@ func TestAllocatorStartsFromInvoiceStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	num, err := alloc.Allocate(context.Background(), issueDate, false)
-	if err != nil {
-		t.Fatal(err)
+	num, _, aerr := alloc.Allocate(context.Background(), issueDate, false)
+	if aerr != nil {
+		t.Fatal(aerr)
 	}
 	if num.Seq != 1387 || num.Rendered != "INV-2026-1387" {
 		t.Fatalf("first allocation = %+v, want sequence 1387 as INV-2026-1387", num)
@@ -129,17 +129,17 @@ func TestRecurringNumberCannotCollideWithAManualOne(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	recurring, err := alloc.Allocate(ctx, issueDate, true)
-	if err != nil {
-		t.Fatal(err)
+	recurring, _, aerr := alloc.Allocate(ctx, issueDate, true)
+	if aerr != nil {
+		t.Fatal(aerr)
 	}
 	if recurring.Seq != 42 || recurring.Rendered != "RINV-2026-0042" {
 		t.Fatalf("recurring = %+v, want sequence 42 as RINV-2026-0042", recurring)
 	}
 
-	manual, err := alloc.Allocate(ctx, issueDate, false)
-	if err != nil {
-		t.Fatal(err)
+	manual, _, aerr := alloc.Allocate(ctx, issueDate, false)
+	if aerr != nil {
+		t.Fatal(aerr)
 	}
 	if manual.Seq != 43 || manual.Rendered != "INV-2026-0043" {
 		t.Fatalf("manual = %+v, want sequence 43 as INV-2026-0043", manual)
@@ -167,9 +167,9 @@ func TestVoidedNumberIsNotReissued(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	first, err := alloc.Allocate(ctx, issueDate, false)
-	if err != nil {
-		t.Fatal(err)
+	first, _, aerr := alloc.Allocate(ctx, issueDate, false)
+	if aerr != nil {
+		t.Fatal(aerr)
 	}
 	issued := State{Total: 10000}
 	voided := issued
@@ -178,9 +178,9 @@ func TestVoidedNumberIsNotReissued(t *testing.T) {
 		t.Fatalf("voided Status() = %q", got)
 	}
 
-	reissue, err := alloc.Allocate(ctx, issueDate, false)
-	if err != nil {
-		t.Fatal(err)
+	reissue, _, aerr := alloc.Allocate(ctx, issueDate, false)
+	if aerr != nil {
+		t.Fatal(aerr)
 	}
 	if reissue.Seq == first.Seq || reissue.Rendered == first.Rendered {
 		t.Fatalf("reissue %+v reused voided number %+v", reissue, first)
@@ -199,10 +199,11 @@ func TestAllocatorRefusesARepeatedNumber(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := alloc.Allocate(ctx, issueDate, false); err != nil {
-		t.Fatalf("first allocation error = %v", err)
+	_, _, aerr := alloc.Allocate(ctx, issueDate, false)
+	if aerr != nil {
+		t.Fatalf("first allocation error = %v", aerr)
 	}
-	if got, err := alloc.Allocate(ctx, issueDate, false); err == nil {
+	if got, _, aerr2 := alloc.Allocate(ctx, issueDate, false); aerr2 == nil {
 		t.Fatalf("second allocation = %+v, want an error for a repeated sequence", got)
 	}
 	// A number burned on a detected collision must not be counted as issued.
@@ -219,9 +220,9 @@ func TestAllocatorPropagatesSequencerFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = alloc.Allocate(context.Background(), issueDate, false)
-	if !errors.Is(err, want) {
-		t.Fatalf("Allocate() error = %v, want %v", err, want)
+	_, _, aerr := alloc.Allocate(context.Background(), issueDate, false)
+	if !errors.Is(aerr, want) {
+		t.Fatalf("Allocate() error = %v, want %v", aerr, want)
 	}
 	if got := alloc.Issued(); got != 0 {
 		t.Fatalf("Issued() = %d, want 0", got)
@@ -261,9 +262,9 @@ func TestAllocatorUsesCalendarYearOfIssue(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		num, err := alloc.Allocate(context.Background(), tc.at, false)
-		if err != nil {
-			t.Fatal(err)
+		num, _, aerr := alloc.Allocate(context.Background(), tc.at, false)
+		if aerr != nil {
+			t.Fatal(aerr)
 		}
 		if num.Rendered != tc.want {
 			t.Errorf("%s: rendered %q, want %q", tc.name, num.Rendered, tc.want)

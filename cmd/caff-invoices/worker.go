@@ -111,7 +111,8 @@ func cmdWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 
 	deps := worker.Deps{Store: st, Sender: sender, Poller: poller, Logger: logger,
 		Intervals: worker.DefaultIntervals(),
-		Allocator: alloc, Recurring: recurringSender, RenderDocument: renderDoc}
+		Allocator: alloc, Recurring: recurringSender, RenderDocument: renderDoc,
+		GSTRegistered: cfg.GSTRegistered}
 	if *interval > 0 {
 		deps.Intervals.EmailQueue = *interval
 	}

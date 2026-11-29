@@ -96,25 +96,44 @@ func NewAllocator(sequencer Sequencer, template string) (*Allocator, error) {
 // number (no gap); a failure *after* it commits leaves a gap. Both are acceptable under F4.8
 // (a gap is legal, a reused number is not), but the distinction is stated here because the
 // two layers' comments once described it in opposite terms — the M13 review's F4.
-func (a *Allocator) Allocate(ctx context.Context, issueDate time.Time, recurring bool) (Number, error) {
+//
+// **The returned Release must be called when the caller does not commit.** The claim on the
+// rendered number is made here, before the transaction ends, because a duplicate has to be
+// refused at allocation rather than at INSERT. But a draw that the database rolls back leaves
+// the counter where it was, so the next attempt draws the same value again — and if this
+// claim were still held, `record` would refuse it for ever. Measured: one failed issue made
+// every later issue in the process fail with "already issued for sequence 7", because the
+// counter never advanced past it. That was the M14 review's B3, and it turned a transient
+// database error into a restart-only outage of the one operation this whole design exists to
+// protect.
+//
+// So the caller takes the claim and gives it back on the failure path:
+//
+//	num, release, err := alloc.Allocate(ctx, date, false)
+//	if err != nil { return err }
+//	defer func() { if !committed { release() } }()
+//
+// On the success path the release is not called and the claim stands for the life of the
+// process, which is what catches a regressing sequencer.
+func (a *Allocator) Allocate(ctx context.Context, issueDate time.Time, recurring bool) (Number, func(), error) {
 	seq, err := a.sequencer.NextSeq(ctx)
 	if err != nil {
-		return Number{}, fmt.Errorf("invoice: allocate number: %w", err)
+		return Number{}, func() {}, fmt.Errorf("invoice: allocate number: %w", err)
 	}
 	year, _, _ := issueDate.In(sydney).Date()
 
 	rendered, err := FormatNumber(a.template, year, seq)
 	if err != nil {
-		return Number{}, err
+		return Number{}, func() {}, err
 	}
 	if recurring {
 		rendered = RecurringPrefix + rendered
 	}
 
 	if err := a.record(rendered, seq); err != nil {
-		return Number{}, err
+		return Number{}, func() {}, err
 	}
-	return Number{Seq: seq, Rendered: rendered, Recurring: recurring}, nil
+	return Number{Seq: seq, Rendered: rendered, Recurring: recurring}, func() { a.unrecord(rendered) }, nil
 }
 
 // record claims a rendered number, failing if it was already issued.
@@ -138,6 +157,15 @@ func (a *Allocator) record(rendered string, seq int64) error {
 	}
 	a.issued[rendered] = seq
 	return nil
+}
+
+// unrecord gives a claim back after a failed transaction (see Allocate). It is safe to call
+// on a claim that is not held, so a caller cannot turn a bookkeeping detail into a panic
+// during error handling.
+func (a *Allocator) unrecord(rendered string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.issued, rendered)
 }
 
 // Issued returns how many numbers this allocator has handed out. It is used by

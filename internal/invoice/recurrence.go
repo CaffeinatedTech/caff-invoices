@@ -126,21 +126,80 @@ func (s Schedule) Ended(periodStart time.Time) bool {
 	return periodStart.In(sydney).After(startOfDayIn(s.EndDate))
 }
 
-// Settle answers F11.5's question: given a template whose next period is nextPeriodStart,
-// which single period should be generated now, and how many earlier ones were skipped?
+// MaxCatchUpPeriods bounds how many periods one scheduler pass generates for one template.
 //
-//   - due is false when nothing has come due yet (or the template has ended).
-//   - last is the *most recent* due period. The caller generates exactly this one, which is
-//     what "catches up exactly once" means: an invoice for the current month, not twelve
-//     invoices for the year the container was down.
-//   - skipped is how many due periods came before it, which is what the warning names.
+// F11.5 requires a missed run to be caught up in full, because it is not the recipient's fault
+// the invoice was late. It also requires that a long outage not become an unbounded burst of
+// work or of mail. Twelve is a year of monthly invoices — far more than any plausible outage,
+// and small enough that one pass stays quick and a customer receives at most a year of
+// statements at once. A backlog larger than this is worked off oldest-first across successive
+// passes, and the remaining count is reported, so nothing is dropped silently.
+const MaxCatchUpPeriods = 12
+
+// DuePeriods answers F11.5: which periods are owed as of now, oldest first, bounded.
 //
-// The answer is computed arithmetically rather than by walking. A walk is the obvious
-// implementation and it has two defects this shape avoids: it is unbounded (a template
-// whose next date is stuck in 2019 loops hundreds of thousands of times inside one
-// scheduler tick), and its result depends on how far behind the database is, so the
-// warning's count and the invoice generated could disagree. The arithmetic makes both a
-// subtraction on month or year indices.
+// This replaced Settle's "the most recent period plus a count of the skipped". The owner's
+// decision (ADR-017) is that a skipped period is a missing invoice, not a saving: a customer
+// whose January and February were missed is owed both, and "one catch-up invoice" silently
+// writes off the other. So the answer is a list — but a **bounded** list, with the remainder
+// reported, which is what keeps a year-long outage from becoming a flood.
+//
+// The list is computed arithmetically rather than by walking: the first owed period is
+// `nextPeriodStart` (the cursor), and the number owed is a subtraction on month or year
+// indices, so a cursor stuck in 2019 is one calculation rather than a hundred thousand
+// iterations inside a scheduler tick.
+//
+// Returns the periods to generate, and how many more are owed beyond MaxCatchUpPeriods. Both
+// are empty/zero when nothing is due.
+func (s Schedule) DuePeriods(nextPeriodStart, now time.Time) (periods []time.Time, remaining int) {
+	first := startOfPeriod(nextPeriodStart.In(sydney))
+	if s.Ended(first) {
+		return nil, 0
+	}
+
+	steps := s.stepsFrom(first, startOfDayIn(now))
+	if steps < 0 {
+		return nil, 0
+	}
+	last := s.advance(first, steps)
+	if !s.Due(last, now) {
+		// The period containing `now` has not reached its issue date yet: this month's
+		// invoice is due on the 15th and it is the 3rd.
+		if steps--; steps < 0 {
+			return nil, 0
+		}
+		last = s.advance(first, steps)
+	}
+	// Clamp to the end date, which may fall before the period now due.
+	if !s.EndDate.IsZero() {
+		if limit := s.stepsFrom(first, startOfDayIn(s.EndDate)); steps > limit {
+			if limit < 0 {
+				return nil, 0
+			}
+			steps = limit
+		}
+	}
+
+	count := steps + 1 // inclusive of both ends
+	if count > MaxCatchUpPeriods {
+		remaining = count - MaxCatchUpPeriods
+		count = MaxCatchUpPeriods
+	}
+	periods = make([]time.Time, 0, count)
+	for i := 0; i < count; i++ {
+		periods = append(periods, s.advance(first, i))
+	}
+	return periods, remaining
+}
+
+// Settle answers the older F11.5 question — which single period should be generated now, and
+// how many earlier ones were "skipped" — and is retained only for the tests that pinned the
+// arithmetic it shares with DuePeriods. Generation uses DuePeriods (ADR-017): the "one invoice
+// plus a count" answer is the behaviour that decision replaced.
+//
+// Deprecated: use DuePeriods. Kept unexported-adjacent deliberately (it stays exported so the
+// M12 tests keep compiling and keep proving the month/year arithmetic), and it is the only
+// remaining caller of nothing — production code does not call it.
 func (s Schedule) Settle(nextPeriodStart, now time.Time) (due bool, last time.Time, skipped int) {
 	first := startOfPeriod(nextPeriodStart.In(sydney))
 	if s.Ended(first) {

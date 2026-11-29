@@ -208,6 +208,25 @@ func inTx(ctx context.Context, db *sql.DB, fn func(execer) error) error {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("store: begin migration transaction: %w", err)
 	}
+	// A panic inside fn must roll back before it propagates. Without this the connection went
+	// back to the pool with the transaction still open, and **every later write in the process
+	// failed** with "cannot start a transaction within a transaction" — measured, ten out of ten
+	// after one panic. The web layer recovers panics, so the process kept running while the
+	// database had become readonly for writes: a bug in one handler turned into a total write
+	// outage that only a restart fixed (M14).
+	//
+	// The panic is re-raised rather than swallowed: it is still a bug, and recoverPanic is the
+	// layer that knows how to answer the request.
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if r := recover(); r != nil {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			panic(r)
+		}
+	}()
 	if err := fn(conn); err != nil {
 		// The rollback error is not the interesting one: fn already failed.
 		_, _ = conn.ExecContext(ctx, "ROLLBACK")
@@ -217,6 +236,7 @@ func inTx(ctx context.Context, db *sql.DB, fn func(execer) error) error {
 		_, _ = conn.ExecContext(ctx, "ROLLBACK")
 		return fmt.Errorf("store: commit migration transaction: %w", err)
 	}
+	committed = true
 	return nil
 }
 

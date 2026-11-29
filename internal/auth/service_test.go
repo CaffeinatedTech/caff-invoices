@@ -127,8 +127,13 @@ func TestLoginRejectsEveryKindOfBadCredentials(t *testing.T) {
 		{"empty username", LoginRequest{Username: "", Password: testPassword, ClientIP: "203.0.113.9"}},
 		{"case-changed username", LoginRequest{Username: "Owner", Password: testPassword, ClientIP: "203.0.113.9"}},
 	}
-	for _, tc := range tests {
+	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			// A distinct client IP per case. The per-IP limit is real and deliberately
+			// counts every failure, including one with a blank username (M14's F1.8 fix) —
+			// so sharing an IP across five cases trips it after FreeAttempts and would make
+			// this test assert the rate limiter rather than the credential check.
+			tc.req.ClientIP = fmt.Sprintf("203.0.113.%d", 10+i)
 			if _, err := svc.Login(context.Background(), tc.req); !errors.Is(err, ErrBadCredentials) {
 				t.Errorf("Login() error = %v, want ErrBadCredentials", err)
 			}
@@ -745,5 +750,51 @@ func TestConcurrentLoginsWithTheSameTOTPCodeAllowExactlyOne(t *testing.T) {
 	}
 	if sessions != 1 {
 		t.Errorf("sessions = %d after the race, want 1", sessions)
+	}
+}
+
+// TestABlankUsernameStillCountsAgainstItsClientIP is M14's F1.8 fix.
+//
+// `login_attempts.username` used to be NOT NULL with a non-blank CHECK, so an attempt that
+// carried no username could not be inserted: the store returned an error, recordFailure logged
+// a warning, and nothing was counted. The per-IP limit — the control that matters for a spray
+// across many names — therefore had a free channel. Now the attempt is stored with a NULL
+// username and still counts against the IP, while the username-keyed limit has nothing to key
+// on, which is the correct asymmetry.
+func TestABlankUsernameStillCountsAgainstItsClientIP(t *testing.T) {
+	svc, db := testService(t)
+	createAccount(t, db, "owner", testPassword)
+
+	const ip = "198.51.100.7"
+	// FreeAttempts+1 attempts reach the credential check and are refused by it; the one after
+	// that is refused at the gate, and a gate refusal is deliberately not recorded (it would
+	// let a locked-out client inflate the log for ever). What matters here is that the ones
+	// that *did* reach the check were recorded rather than dropped.
+	const attempts = FreeAttempts + 1
+	for i := 0; i < attempts; i++ {
+		_, err := svc.Login(context.Background(), LoginRequest{
+			Username: "", Password: "whatever", ClientIP: ip,
+		})
+		if err == nil {
+			t.Fatalf("attempt %d: a blank-username login succeeded", i)
+		}
+	}
+
+	// The attempts were recorded, with no username.
+	var rows int
+	if err := db.QueryRow(
+		`SELECT count(*) FROM login_attempts WHERE client_ip = ? AND username IS NULL`, ip).Scan(&rows); err != nil {
+		t.Fatalf("count blank-username attempts: %v", err)
+	}
+	if rows != attempts {
+		t.Fatalf("recorded %d blank-username attempts, want %d — an unrecorded attempt is a free probe",
+			rows, attempts)
+	}
+
+	// And the IP is now locked out, even for a well-formed request.
+	if _, err := svc.Login(context.Background(), LoginRequest{
+		Username: "owner", Password: testPassword, ClientIP: ip,
+	}); !errors.As(err, &ErrLockedOut{}) {
+		t.Fatalf("a well-formed login from a locked-out IP returned %v, want ErrLockedOut", err)
 	}
 }

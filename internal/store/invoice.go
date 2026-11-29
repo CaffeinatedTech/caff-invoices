@@ -365,6 +365,9 @@ func Issue(ctx context.Context, db *sql.DB, alloc *invoice.Allocator, id int64) 
 		return invoice.Number{}, errors.New("store: issue needs an allocator")
 	}
 	var number invoice.Number
+	// releaseOnFailure is set once the number is drawn; if the transaction does not commit it
+	// hands the in-memory claim back (M14 B3, see Allocate).
+	var releaseOnFailure func()
 	err := inTx(ctx, db, func(ex execer) error {
 		// A row lock via the write lock taken by BEGIN IMMEDIATE (inTx) means the
 		// state below cannot change under us.
@@ -417,10 +420,16 @@ func Issue(ctx context.Context, db *sql.DB, alloc *invoice.Allocator, id int64) 
 		// Drawn on this transaction's connection: a number allocated outside the
 		// transaction would survive a failed issue as a gap (see
 		// txSequencerKey).
-		number, err = alloc.Allocate(withTxSequencer(ctx, ex), date, false)
+		//
+		// release gives the in-memory claim back if this transaction does not commit (M14
+		// B3). Without it a rolled-back draw left the claim held while the counter rolled
+		// back too, so every retry re-drew the same sequence and was refused for ever.
+		var release func()
+		number, release, err = alloc.Allocate(withTxSequencer(ctx, ex), date, false)
 		if err != nil {
 			return err
 		}
+		releaseOnFailure = release
 
 		res, err := ex.ExecContext(ctx,
 			`UPDATE invoices
@@ -440,6 +449,9 @@ func Issue(ctx context.Context, db *sql.DB, alloc *invoice.Allocator, id int64) 
 		return nil
 	})
 	if err != nil {
+		if releaseOnFailure != nil {
+			releaseOnFailure()
+		}
 		return invoice.Number{}, err
 	}
 	return number, nil
