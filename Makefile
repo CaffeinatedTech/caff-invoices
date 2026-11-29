@@ -11,7 +11,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 
 TAILWIND ?= tailwindcss
 
-.PHONY: build test vet fmt fmt-check css run dev clean check vuln
+.PHONY: build test vet fmt fmt-check css run dev clean check vuln log-redaction
 
 ## build: compile the single binary
 build:
@@ -77,6 +77,11 @@ dev-watch:
 ## a dependency here rather than implicitly covered by `go test` compiling the
 ## same packages — `make check` should express the documented command set.
 check: fmt-check css-check vet build test
+
+## log-redaction: M13/S3 drill — run the real binary at debug through a login, an issue and an
+##   attempted send, then grep the log for every secret type. Requires `make build` first.
+log-redaction: build
+	@scripts/log-redaction-drill.sh
 
 ## vuln: govulncheck over the module (S12). Needs the tool installed:
 ##   go install golang.org/x/vuln/cmd/govulncheck@latest

@@ -211,7 +211,13 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 // newLogger returns the structured logger (F12.2). JSON is the container
 // format; a person reading a terminal gets the same fields, one per line.
 func newLogger(stdout io.Writer, cfg config.Config) *slog.Logger {
-	logger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	// Debug is opt-in (S3) and exists for the redaction drill and for diagnosing a live
+	// problem; the redaction test is what proves it is safe to turn on.
+	level := slog.LevelInfo
+	if cfg.LogLevel == "debug" {
+		level = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: level}))
 	if cfg.Disable2FA {
 		// Break-glass setting: loud, and on every start, because a silently
 		// disabled second factor is how a temporary measure becomes permanent.

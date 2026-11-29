@@ -703,3 +703,48 @@ func TestArgon2Configuration(t *testing.T) {
 		}
 	})
 }
+
+// TestLogLevelIsAClosedList: the value decides what is written down, so a typo must be a
+// startup error rather than a level nobody anticipated. The debug path exists for M13's log
+// redaction drill — and the drill's first run proved why the distinction matters: with the
+// level hardcoded to info, the run produced zero debug lines and reported PASS.
+func TestLogLevelIsAClosedList(t *testing.T) {
+	base := validEnv()
+	for _, tc := range []struct {
+		value string
+		want  string
+		set   bool
+		err   bool
+	}{
+		{set: false, want: "info"},
+		{value: "", want: "info", set: true},
+		{value: "info", want: "info", set: true},
+		{value: "DEBUG", want: "debug", set: true},
+		{value: "Debug", want: "debug", set: true},
+		{value: "debug", want: "debug", set: true},
+		{value: "warn", err: true, set: true},
+		{value: "trace", err: true, set: true},
+		{value: "1", err: true, set: true},
+	} {
+		env := base
+		if tc.set {
+			env[envLogLevel] = tc.value
+		}
+		cfg, err := LoadFrom(lookupFrom(env))
+		if tc.err {
+			if err == nil {
+				t.Errorf("CAFF_LOG_LEVEL=%q was accepted; want a startup error", tc.value)
+			} else if !strings.Contains(err.Error(), envLogLevel) {
+				t.Errorf("CAFF_LOG_LEVEL=%q: error %q does not name the variable", tc.value, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("CAFF_LOG_LEVEL=%q: unexpected error %v", tc.value, err)
+			continue
+		}
+		if cfg.LogLevel != tc.want {
+			t.Errorf("CAFF_LOG_LEVEL=%q -> %q, want %q", tc.value, cfg.LogLevel, tc.want)
+		}
+	}
+}

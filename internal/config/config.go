@@ -64,6 +64,13 @@ const (
 
 	envDisable2FA = "CAFF_DISABLE_2FA"
 
+	// envLogLevel is S3's requirement that debug logging is available, and M13's log
+	// redaction test is the reason it exists: the drill runs the real process at debug
+	// through a login, an issue and an email send, then greps the output for every secret
+	// type. Without a way to turn debug on, that test would silently check nothing — which
+	// it did, on the first attempt (0 debug lines, a green "PASS").
+	envLogLevel = "CAFF_LOG_LEVEL"
+
 	envArgonMemory = "CAFF_ARGON2_MEMORY_KIB"
 	envArgonTime   = "CAFF_ARGON2_TIME"
 	envArgonPar    = "CAFF_ARGON2_PARALLELISM"
@@ -101,6 +108,11 @@ type Config struct {
 	Turnstile Turnstile
 
 	Disable2FA bool
+
+	// LogLevel is "info" (the default) or "debug". It is validated here rather than passed
+	// through, because slog's own level parsing accepts names this app does not intend to
+	// support and a typo would silently mean "info".
+	LogLevel string
 
 	// Argon2 is the password-hashing cost (F1.2). It lives in configuration
 	// rather than in a constant because a hash records its own parameters and
@@ -224,6 +236,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		GSTRegistered:   l.boolean(envGSTRegistered, false),
 		Turnstile:       l.turnstile(),
 		Disable2FA:      l.boolean(envDisable2FA, false),
+		LogLevel:        l.logLevel(),
 		Argon2:          l.argon2(),
 	}
 
@@ -293,6 +306,24 @@ func (l *loader) boolean(name string, def bool) bool {
 		return def
 	}
 	return b
+}
+
+// logLevel validates CAFF_LOG_LEVEL. The closed list is deliberate: the value drives what is
+// *written down*, so an unexpected value must be a startup error rather than a level nobody
+// anticipated.
+func (l *loader) logLevel() string {
+	v, ok := l.get(envLogLevel)
+	if !ok || v == "" {
+		return "info"
+	}
+	switch strings.ToLower(v) {
+	case "debug":
+		return "debug"
+	case "info":
+		return "info"
+	}
+	l.failf(envLogLevel, "must be \"info\" or \"debug\", got %q", v)
+	return "info"
 }
 
 func (l *loader) integer(name string) (int64, bool) {
