@@ -493,19 +493,38 @@ func Void(ctx context.Context, db *sql.DB, id int64, reason string) error {
 		return &ValidationError{Field: "void_reason", Message: fmt.Sprintf("The reason must be %d characters or fewer.", maxNotesLen)}
 	}
 
-	res, err := db.ExecContext(ctx,
-		`UPDATE invoices
-		    SET voided_at = ?, void_reason = ?, updated_at = ?
-		  WHERE id = ? AND issued_at IS NOT NULL AND voided_at IS NULL`,
-		formatTime(time.Now()), reason, formatTime(time.Now()), id)
+	var voided bool
+	err := inTx(ctx, db, func(ex execer) error {
+		res, err := ex.ExecContext(ctx,
+			`UPDATE invoices
+			    SET voided_at = ?, void_reason = ?, updated_at = ?
+			  WHERE id = ? AND issued_at IS NOT NULL AND voided_at IS NULL`,
+			formatTime(time.Now()), reason, formatTime(time.Now()), id)
+		if err != nil {
+			return fmt.Errorf("store: void invoice: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("store: void invoice: %w", err)
+		}
+		if n == 0 {
+			return nil
+		}
+		voided = true
+		// F10.7/F4.7: a voided invoice is not payable, so a mail queued for it must not go out.
+		// Cancelling in the same transaction as the void means there is no window in which the
+		// invoice is withdrawn and its email is still waiting for the next drain. The M14
+		// review found a voided invoice could still be delivered by a worker tick seconds
+		// later, which is an obvious mistake in front of a customer.
+		if err := cancelQueuedEmail(ctx, ex, id); err != nil {
+			return err
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("store: void invoice: %w", err)
+		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("store: void invoice: %w", err)
-	}
-	if n == 0 {
+	if !voided {
 		// Distinguish "no such invoice" (404) from "already void / still a draft"
 		// (a refusal the page can explain).
 		issued, err := invoiceIssued(ctx, db, id)

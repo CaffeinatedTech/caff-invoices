@@ -216,6 +216,10 @@ func (s *Sender) QueueSend(ctx context.Context, opts QueueOptions) (QueueResult,
 	}, nil
 }
 
+// ErrInvoiceVoid means a queued email's invoice was voided before it went out, so it must not be
+// delivered. Permanent: a withdrawn invoice does not become payable later.
+var ErrInvoiceVoid = errors.New("mail: the invoice was voided")
+
 // ErrHardBounceOnRecord means a previous send to this address bounced and the caller
 // has not confirmed an override.
 var ErrHardBounceOnRecord = errors.New("mail: a previous send to this address hard-bounced")
@@ -417,6 +421,17 @@ func (s *Sender) composeFor(ctx context.Context, e store.EmailLog) (Message, err
 	inv, err := store.GetInvoice(ctx, s.db, e.InvoiceID, s.gst)
 	if err != nil {
 		return Message{}, fmt.Errorf("read invoice %d for sending: %w", e.InvoiceID, err)
+	}
+	// A voided invoice is not payable and must never be delivered (F4.7). Void cancels queued
+	// rows in the same transaction, so this is the second line of defence for the two cases
+	// that ordering cannot cover: a row queued between the cancel and the claim, and a
+	// database that was restored from a backup taken before the void. It fails as a permanent
+	// error, which is right — retrying would send a withdrawn invoice later.
+	if inv.IsVoid() {
+		return Message{}, &PermanentError{
+			Reason: "the invoice was voided, so it was not sent",
+			Err:    ErrInvoiceVoid,
+		}
 	}
 
 	doc, data, err := s.documentBytes(ctx, e)

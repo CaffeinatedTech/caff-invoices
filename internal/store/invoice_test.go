@@ -1034,3 +1034,51 @@ func TestOverCapRowIsNotSilentlyTruncated(t *testing.T) {
 		t.Fatal("GetInvoice() returned a silently truncated total for an over-cap row")
 	}
 }
+
+// TestVoidingCancelsAQueuedEmail is M14's finding that a withdrawn invoice could still be
+// delivered: Void flipped `voided_at` and left the email queue untouched, so the next worker
+// tick sent a voided invoice to the customer.
+func TestVoidingCancelsAQueuedEmail(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	id, err := CreateDraft(ctx, db, InvoiceDraftInput{
+		CustomerID: cust,
+		IssueDate:  sydDate(t, 2026, time.August, 1),
+		DueDate:    sydDate(t, 2026, time.August, 15),
+		Lines: []InvoiceLineInput{{
+			Description: "Welding", Quantity: money.Qty(1),
+			UnitPrice: money.FromDollars(1100), Treatment: invoice.TreatmentGST,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft() error = %v", err)
+	}
+	if _, err := Issue(ctx, db, newAllocator(t, db), id); err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+
+	emailID, err := EnqueueEmail(ctx, db, EmailLog{
+		InvoiceID: id, MessageID: "m1", Recipient: "customer@example.com", Variant: "initial",
+	}, time.Now())
+	if err != nil {
+		t.Fatalf("EnqueueEmail() error = %v", err)
+	}
+
+	if err := Void(ctx, db, id, "issued against the wrong customer"); err != nil {
+		t.Fatalf("Void() error = %v", err)
+	}
+
+	// The queued row is no longer pickable, so the worker cannot send it.
+	if _, err := ClaimEmail(ctx, db, time.Now()); err == nil {
+		t.Fatal("a voided invoice's email was still claimable, so the worker would send it")
+	}
+	// And the record says why, without pretending it was never queued.
+	row, err := EmailByID(ctx, db, emailID)
+	if err != nil {
+		t.Fatalf("EmailByID() error = %v", err)
+	}
+	if row.State != EmailFailed || row.Retriable {
+		t.Errorf("state = %q retriable = %v, want failed and not retriable", row.State, row.Retriable)
+	}
+}

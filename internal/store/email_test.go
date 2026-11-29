@@ -12,6 +12,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -539,5 +540,84 @@ func TestQueuedEmailRefusesEmptyFacts(t *testing.T) {
 	}
 	if _, err := EnqueueEmail(ctx, db, EmailLog{MessageID: "x@example.com"}, time.Now()); err == nil {
 		t.Error("an email with no recipient was queued")
+	}
+}
+
+// TestAPermanentSendFailureKeepsTheInvoiceOnBothSurfaces is M14's F11.7 fix.
+//
+// `UnsentReason` and `UnsentInvoices` both used to treat *any* email_log row as "handled", so an
+// invoice that failed to send permanently disappeared from the invoice page's hold notice and
+// from the recurring screen's list — while also never being delivered. F11.7: "a failed send
+// never silently disappears … an invoice that exists but was not delivered must never look
+// delivered."
+func TestAPermanentSendFailureKeepsTheInvoiceOnBothSurfaces(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	// The template's cursor starts in August, so one pass generates one period and the
+	// assertions below are about one invoice rather than about catch-up, which has its own
+	// tests.
+	tmpl := newTemplate(t, db, cust, sydDate(t, 2026, time.August, 1))
+
+	// An invoice generated and held (no address), then a manual send that fails for good.
+	res := generate(t, db, tmpl, sydDate(t, 2026, time.August, 3), &fakeSender{held: "no address"})
+	if res.InvoiceID == 0 {
+		t.Fatal("nothing generated")
+	}
+
+	id, err := EnqueueEmail(ctx, db, EmailLog{
+		InvoiceID: res.InvoiceID, MessageID: "m1", Recipient: "customer@example.com", Variant: "initial",
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaimEmail(ctx, db, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FailEmail(ctx, db, id, errors.New("550 5.1.1 user unknown"), true, time.Now()); err != nil {
+		t.Fatalf("FailEmail() error = %v", err)
+	}
+
+	reason, err := UnsentReason(ctx, db, res.InvoiceID)
+	if err != nil {
+		t.Fatalf("UnsentReason() error = %v", err)
+	}
+	if !strings.Contains(reason, "550") {
+		t.Errorf("hold reason = %q, want the server's diagnostic so the owner can act on it", reason)
+	}
+
+	list, err := UnsentInvoices(ctx, db, 10, true)
+	if err != nil {
+		t.Fatalf("UnsentInvoices() error = %v", err)
+	}
+	found := false
+	for _, inv := range list {
+		if inv.ID == res.InvoiceID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the undelivered invoice is missing from the list (%d rows); nobody would ever know", len(list))
+	}
+
+	// And a delivered one drops off both surfaces, so the list stays specific rather than
+	// becoming a permanent roster.
+	acceptedID, err := EnqueueEmail(ctx, db, EmailLog{
+		InvoiceID: res.InvoiceID, MessageID: "m2", Recipient: "customer@example.com", Variant: "resend",
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaimEmail(ctx, db, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkEmailAccepted(ctx, db, acceptedID, time.Now()); err != nil {
+		t.Fatalf("MarkEmailAccepted() error = %v", err)
+	}
+	if reason, _ := UnsentReason(ctx, db, res.InvoiceID); reason != "" {
+		t.Errorf("an accepted send still reports a hold: %q", reason)
+	}
+	if list, _ := UnsentInvoices(ctx, db, 10, true); len(list) != 0 {
+		t.Errorf("a delivered invoice is still listed as undelivered (%d rows)", len(list))
 	}
 }

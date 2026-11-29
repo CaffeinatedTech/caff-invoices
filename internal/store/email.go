@@ -535,13 +535,30 @@ func boolInt(b bool) int {
 // later sent must stop looking held, which is exactly what makes this a derivation rather
 // than a state machine.
 func UnsentReason(ctx context.Context, db *sql.DB, invoiceID int64) (string, error) {
-	var queued int
+	// A failed row is NOT a delivery. The predicate used to count *any* email_log row, so a
+	// send that failed permanently made the invoice look handled and removed it from both
+	// surfaces that exist to say "nobody was told" — the same shape as the M12 P0, which the
+	// fix covered only for a missing document. An invoice is delivered when a row is queued,
+	// sending or accepted (F10.11: `sent` is acceptance, not inbox placement); anything else
+	// leaves the hold showing.
+	var delivered int
 	if err := db.QueryRowContext(ctx,
-		`SELECT count(*) FROM email_log WHERE invoice_id = ?`, invoiceID).Scan(&queued); err != nil {
+		`SELECT count(*) FROM email_log
+		  WHERE invoice_id = ? AND (smtp_accepted_at IS NOT NULL
+		                            OR state IN ('queued', 'sending', 'sent'))`, invoiceID).Scan(&delivered); err != nil {
 		return "", fmt.Errorf("store: count queued email for invoice %d: %w", invoiceID, err)
 	}
-	if queued > 0 {
+	if delivered > 0 {
 		return "", nil
+	}
+	// Not delivered. Prefer the failed send's diagnostic over a stale hold reason: the owner
+	// needs to know the address was rejected, not that it was missing three weeks ago.
+	var lastErr string
+	if qerr := db.QueryRowContext(ctx,
+		`SELECT coalesce(last_error, '') FROM email_log
+		  WHERE invoice_id = ? AND state = 'failed' AND coalesce(last_error, '') <> ''
+		  ORDER BY id DESC LIMIT 1`, invoiceID).Scan(&lastErr); qerr == nil && lastErr != "" {
+		return "Not delivered — " + lastErr, nil
 	}
 	var reason string
 	err := db.QueryRowContext(ctx,
@@ -578,10 +595,17 @@ func UnsentInvoices(ctx context.Context, db *sql.DB, limit int, gstRegistered bo
 	  WHERE i.issued_at IS NOT NULL
 	    AND i.voided_at IS NULL
 	    AND i.recurring_template_id IS NOT NULL
-	    AND NOT EXISTS (SELECT 1 FROM email_log e WHERE e.invoice_id = i.id)
-	    AND EXISTS (SELECT 1 FROM audit_log a
-	                 WHERE a.entity = 'invoice' AND a.entity_id = i.id
-	                   AND a.action = 'recurring-unsent')
+	    AND NOT EXISTS (SELECT 1 FROM email_log e
+	                     WHERE e.invoice_id = i.id
+	                       AND (e.smtp_accepted_at IS NOT NULL
+	                            OR e.state IN ('queued', 'sending', 'sent')))
+	    AND (EXISTS (SELECT 1 FROM audit_log a
+	                  WHERE a.entity = 'invoice' AND a.entity_id = i.id
+	                    AND a.action = 'recurring-unsent')
+	         -- A send that failed permanently also belongs here: the invoice exists, nobody
+	         -- received it, and the compensating control is the only thing that will say so.
+	         OR EXISTS (SELECT 1 FROM email_log f
+	                     WHERE f.invoice_id = i.id AND f.state = 'failed'))
 	  ORDER BY i.issue_date DESC, i.id DESC
 	  LIMIT ?`, limit)
 	if err != nil {
@@ -614,4 +638,27 @@ func UnsentInvoices(ctx context.Context, db *sql.DB, limit int, gstRegistered bo
 		}
 	}
 	return out, nil
+}
+
+// cancelQueuedEmail fails every email row for an invoice that has not been accepted, on the
+// caller's transaction seam.
+//
+// Void calls it, so a withdrawn invoice cannot be delivered by the next worker tick. The rows
+// are marked `failed` rather than deleted: the email log is the record of what was attempted
+// (F10.1), and "we decided not to send this" is a different fact from "we never queued it".
+// `retriable = 0` is what stops the sender picking it up again, and an acceptance already
+// recorded is left alone — a message the server has accepted cannot be un-accepted, and pretending
+// otherwise would make the log lie.
+func cancelQueuedEmail(ctx context.Context, ex execer, invoiceID int64) error {
+	_, err := ex.ExecContext(ctx,
+		`UPDATE email_log
+		    SET state = 'failed', retriable = 0, next_attempt_at = NULL,
+		        last_error = 'the invoice was voided, so this email was not sent',
+		        updated_at = ?
+		  WHERE invoice_id = ? AND smtp_accepted_at IS NULL AND state IN ('queued', 'sending')`,
+		formatTime(time.Now()), invoiceID)
+	if err != nil {
+		return fmt.Errorf("store: cancel the voided invoice's email: %w", err)
+	}
+	return nil
 }
