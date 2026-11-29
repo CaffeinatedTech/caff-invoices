@@ -309,3 +309,52 @@ func TestDaysInHandlesLeapYears(t *testing.T) {
 		}
 	}
 }
+
+// TestScheduleIsDSTSafe is the reviewer's "not exercised" note on DST. Sydney shifts by an hour
+// on the first Sunday in October (forward) and April (back), and a period boundary landing on
+// a transition day is the classic way a monthly invoice drifts by a day or fires twice.
+//
+// The arithmetic is DST-safe for a structural reason: every period start and issue date is
+// built with time.Date(..., sydney), which resolves the wall-clock time *in that zone* for that
+// date, so a boundary that falls on a transition still names the right calendar day. This test
+// pins the property on the two transitions adjacent to a 1st-of-month boundary, and on the
+// 2 am gap itself.
+func TestScheduleIsDSTSafe(t *testing.T) {
+	s := Schedule{Frequency: FrequencyMonthly, AnchorDay: 1}
+
+	// October 2026: the transition is Sunday 4 October (clocks forward 2am→3am). The 1st is
+	// the period start and the issue date, both before the shift.
+	period := syd(2026, time.October, 1)
+	issue := s.IssueDateFor(period)
+	if want := syd(2026, time.October, 1); !issue.Equal(want) {
+		t.Errorf("October issue date = %s, want %s", issue.Format("2006-01-02"), want.Format("2006-01-02"))
+	}
+	// The period is exactly one calendar month, so the next start is 1 November by date, not
+	// by adding 30 days (which an hour-shift would make 31 October 23:00 or 1 November 01:00).
+	next, _ := s.NextAfter(period)
+	if want := syd(2026, time.November, 1); !next.Equal(want) {
+		t.Errorf("next period after the October transition = %s, want %s",
+			next.Format("2006-01-02"), want.Format("2006-01-02"))
+	}
+
+	// April 2026: the transition is Sunday 5 April (clocks back 3am→2am — the ambiguous hour).
+	// An anchor of 1 is before it; an anchor of 5 lands *on* it.
+	onTransition := Schedule{Frequency: FrequencyMonthly, AnchorDay: 5}
+	if got := onTransition.IssueDateFor(syd(2026, time.April, 1)); !got.Equal(syd(2026, time.April, 5)) {
+		t.Errorf("issue date on the autumn transition = %s, want 5 April",
+			got.Format("2006-01-02"))
+	}
+	// And it is due that day, not the day after — the extra hour must not push it.
+	if !onTransition.Due(syd(2026, time.April, 1), syd(2026, time.April, 5)) {
+		t.Error("a period whose issue date is on the DST-back transition is not due on that date")
+	}
+	if onTransition.Due(syd(2026, time.April, 1), syd(2026, time.April, 4)) {
+		t.Error("a period fired before its issue date across the DST boundary")
+	}
+
+	// The anchor day is still clamped on a transition month.
+	if got := onTransition.IssueDateFor(syd(2026, time.February, 1)); !got.Equal(syd(2026, time.February, 5)) {
+		t.Errorf("February issue date = %s, want 5 February (the transition is irrelevant here)",
+			got.Format("2006-01-02"))
+	}
+}

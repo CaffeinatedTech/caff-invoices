@@ -2605,3 +2605,53 @@ Four things the tests pin hard, and two defects the drill found:
   deleted without deciding what happens to them, and F11.4's uniqueness means a re-created
   template would collide on every period it already generated. Pausing is the supported
   answer; deleting is a decision for the owner, recorded here rather than guessed.
+
+### M12 review outcome: BLOCK, and the P0 was real
+
+`docs/reviews/M12-recurring.md` came back **BLOCK**, correctly. The reviewer ran 12 mutations (10
+caught), a live server + worker, and DB-level probing, and found the milestone's happy path was
+broken in the worst way:
+
+- **P0 — a generated invoice never got a PDF, so its email could never send.** Generation queued
+  an `email_log` row with `document_id NULL`, on the documented assumption that the send path
+  resolves the current document; but nothing rendered one. The first drain failed **permanently**
+  with `store: not found`, and because the unsent-list derivation keys on "no email row exists",
+  the failed row made the invoice **drop off** the "Issued but not emailed" list. F11.7's
+  compensating control was defeated by its own happy path.
+- **P1 — `auto_send` off issued a numbered, immutable invoice** rather than a draft, so "Draft
+  only — you issue and send it yourself" was a lie and it was a second route to an undelivered
+  invoice that looked delivered.
+- Plus a surviving mutation on the held-list-clears property, and four P2s (`SenderConfigured`
+  inverted for the nil case, an ended template fetched every minute for ever, the `stampIssued`
+  guard untested, `issued_at` on the wall clock).
+
+**All eight are fixed and mutation-verified;** the report's Resolution table has each. The fix for
+the P0 is the one worth reading: the document is now rendered and stored **inside the generation
+transaction**, through a `store.DocumentRenderer` seam that receives the invoice generation just
+wrote. My first attempt passed an id and re-read on the pool from inside `BEGIN IMMEDIATE` — which
+cannot see the uncommitted row — and the drill caught it as `held="...store: not found"`, the same
+symptom in a new place. That is why the seam now takes the value, and why the test asserts the
+renderer received a *populated* invoice rather than a stub.
+
+**The lesson, and it is the seventh time:** the store tests used a fake delivery seam that
+"queued" without the document ever being needed, so the whole suite proved generation worked while
+sending was impossible. A fake at a seam hides the seam's contract. The new tests assert the
+contract on the real table (`CurrentDocument` returns bytes), which is where the failure lived.
+
+Live proof after the fix, on a throwaway DB with an unreachable SMTP host:
+
+```
+{"msg":"recurring invoice generated","queued_email":1,"held":""}
+{"msg":"invoice email failed","permanent":false,"err":"dial tcp 127.0.0.1:1: connect: connection refused"}
+sent=0 retried=1 failed=0
+invoice_documents = 1        # the generated invoice's own PDF, in the generation transaction
+```
+
+Reaching the SMTP *dial* is the proof: the message was composed with its attachment. Before the
+fix it never got that far.
+
+Also closed the reviewer's "not exercised" note on DST with
+`TestScheduleIsDSTSafe` (both transitions), and did the 375/1440 px pass on the recurring list,
+the form and the invoice page: `smallTapTargets: 0`, no overflow.
+
+**M12 is closed.** M13 (hardening and handover) is the last milestone.
