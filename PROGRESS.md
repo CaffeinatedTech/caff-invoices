@@ -2835,3 +2835,24 @@ the ones this project already knows how to pin.
 
 **M13 is closed for everything provable locally.** The deploy half is the handover checklist
 above, every item `PENDING OWNER`.
+
+### A real bug found by running the suite repeatedly, not once
+
+The fresh-clone gate passed on the first run and then failed one package on a second. The
+cause was not a flaky test: **a graceful shutdown could lose an email acceptance record.**
+`Sender.sendOne` wrote `MarkEmailAccepted` on the caller's context, and the worker's context
+is cancelled on SIGTERM — so a cancel landing between the SMTP server's `250` and the local
+write failed it with `context canceled`, leaving the row `sending`. That is the one state a
+recovery pass may resend from, and the exact acceptance F10.7 says must be recorded the
+instant the transport returns. The consequences range from a duplicate invoice in a
+customer's inbox to a row the queue never resolves.
+
+Fixed by running the acceptance write (and the failure record) on a bounded context that
+outlives the caller's: `context.WithoutCancel(ctx)` plus a 10 s timeout, so a wedged
+database still gives up but a shutdown cannot drop the outcome. Verified by five consecutive
+`go test ./... -count=2` runs from a fresh clone and a `-race` pass, all clean — the failure
+was in maybe one run in four before.
+
+This is worth recording because the first instinct was "flaky test", and the second
+`-count=3` reproduction from a cold clone proved it was not. Running the gate once is not
+running the gate.
