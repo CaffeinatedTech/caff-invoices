@@ -519,6 +519,18 @@ func DeleteExpense(ctx context.Context, db *sql.DB, blobs *BlobStore, id int64) 
 		if n == 0 {
 			return ErrNotFound
 		}
+		// An audit row in the same transaction (M13, closing the M10 review's N-4). Until now a
+		// delete left a row in `audit_log` only because a handler chose to write one — the store
+		// itself was silent, so a caller that forgot produced a five-year business record
+		// vanishing with no trace. Expenses remain a hard delete by decision (F12.8 forbids
+		// *automatic* deletion, and a soft delete would need a filter in every read); what was
+		// missing is the record that it happened, with what it was.
+		if err := AuditedIn(ctx, ex, "expense", id, "deleted",
+			fmt.Sprintf("%s on %s, %s, GST %s%s", current.Description,
+				current.SpentOn.Format("2006-01-02"), current.Amount.Format(), current.GST.Format(),
+				receiptNote(current.ReceiptKey))); err != nil {
+			return err
+		}
 		if current.ReceiptKey != "" {
 			blobs.Discard(current.ReceiptKey)
 		}
@@ -526,20 +538,42 @@ func DeleteExpense(ctx context.Context, db *sql.DB, blobs *BlobStore, id int64) 
 	})
 }
 
+// receiptNote says whether a receipt went with the deleted expense, so the audit row records
+// that the attachment is gone too — which is the part a future reader is most likely to need.
+func receiptNote(key string) string {
+	if key == "" {
+		return ""
+	}
+	return " (receipt discarded)"
+}
+
 // ---------------------------------------------------------------- helpers
 
-// getExpenseInTx reads one expense inside a transaction, with its receipt facts.
+// getExpenseInTx reads one expense inside a transaction, with the facts a delete needs to
+// record: what it was, when, how much, and whether a receipt is about to go with it.
 func getExpenseInTx(ctx context.Context, ex execer, id int64) (Expense, error) {
 	row := ex.QueryRowContext(ctx,
-		`SELECT coalesce(receipt_key, ''), coalesce(notes, '') FROM expenses WHERE id = ?`, id)
-	var key, notes string
-	if err := row.Scan(&key, &notes); err != nil {
+		`SELECT coalesce(receipt_key, ''), coalesce(notes, ''), spent_on,
+		        amount_cents, gst_cents, description
+		   FROM expenses WHERE id = ?`, id)
+	var (
+		key, notes, spentOn, description string
+		amount, gst                      int64
+	)
+	if err := row.Scan(&key, &notes, &spentOn, &amount, &gst, &description); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Expense{}, ErrNotFound
 		}
 		return Expense{}, fmt.Errorf("store: read expense: %w", err)
 	}
-	return Expense{ID: id, ReceiptKey: key, Notes: notes}, nil
+	spent, err := parseDate(spentOn)
+	if err != nil {
+		return Expense{}, err
+	}
+	return Expense{
+		ID: id, ReceiptKey: key, Notes: notes, SpentOn: spent,
+		Amount: money.Cents(amount), GST: money.Cents(gst), Description: description,
+	}, nil
 }
 
 // requireVendor refuses a vendor id that does not exist, so a forged or stale form

@@ -808,3 +808,49 @@ func TestTotalsForRowsAgreesWithASQLSum(t *testing.T) {
 		t.Errorf("the FY filter selected %d rows, want 4 — the fixture is not testing the boundary", sqlCount)
 	}
 }
+
+// TestDeletingAnExpenseRecordsWhatItWas is the M10 review's N-4, closed in M13. The delete is
+// still hard (F12.8 forbids *automatic* deletion; a soft delete would need a filter in every
+// read, and that is a bigger decision than this), but it now writes an audit row **in the same
+// transaction** recording what was deleted — the description, the date, the amount, the GST and
+// whether a receipt went with it. Before this, the store was silent and only a handler chose to
+// log, so a caller that forgot destroyed a five-year ATO record with no trace.
+func TestDeletingAnExpenseRecordsWhatItWas(t *testing.T) {
+	db := storeDB(t)
+	ctx := context.Background()
+	blobs := testBlobs(t)
+	id, err := CreateExpense(ctx, db, blobs, true, ExpenseInput{
+		SpentOn: "2026-09-02", Amount: money.FromDollars(220), Description: "Steel order",
+		Category: "Materials",
+		Receipt: &ReceiptUpload{
+			OriginalName: "invoice.pdf", ContentType: ContentTypePDF,
+			Bytes: []byte("%PDF-1.4 synthetic receipt"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateExpense() error = %v", err)
+	}
+
+	if err := DeleteExpense(ctx, db, blobs, id); err != nil {
+		t.Fatalf("DeleteExpense() error = %v", err)
+	}
+
+	var detail string
+	err = db.QueryRowContext(ctx,
+		`SELECT coalesce(detail, '') FROM audit_log
+		  WHERE entity = 'expense' AND entity_id = ? AND action = 'deleted'
+		  ORDER BY id DESC LIMIT 1`, id).Scan(&detail)
+	if err != nil {
+		t.Fatalf("no audit row was written for the deleted expense: %v", err)
+	}
+	for _, want := range []string{"Steel order", "2026-09-02", "$220.00", "$20.00", "receipt discarded"} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("the audit row is missing %q: %s", want, detail)
+		}
+	}
+
+	// The expense itself is gone.
+	if _, err := GetExpense(ctx, db, id); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetExpense after delete = %v, want ErrNotFound", err)
+	}
+}
