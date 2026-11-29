@@ -14,6 +14,7 @@ Every dependency this module takes directly, with the one-line justification S12
 | `github.com/emersion/go-imap/v2` | v2.0.0-beta.9 | the stdlib has no IMAP client, and F10.8 polls a mailbox for DSNs — ADR-013 | **a beta tag**; the only dependency not at a stable release. See the risk note below |
 | `golang.org/x/crypto` | v0.59.0 | `crypto/argon2` is not in the stdlib and the language has no equivalent KDF — F1.2 | used for Argon2id only |
 | `golang.org/x/term` | v0.48.0 | the stdlib cannot read a password from a TTY without echoing it — F1.4 | `bootstrap-admin` uses it for the interactive case |
+| `golang.org/x/net` | v0.62.0 | the stdlib has no HTML **parser** (only an escaper and a template engine), and M14's nested-form defect could only be caught by parsing a rendered page the way a browser does | **test-only** (`internal/web/template_structure_test.go`); it does not appear in any non-test import |
 
 Transitive modules (30) are all pulled by the seven above; none is imported directly by this
 project's code. `go.sum` pins every one, and `go mod verify` is part of the fresh-clone gate.

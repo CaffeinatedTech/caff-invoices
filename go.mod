@@ -9,6 +9,7 @@ require (
 	github.com/phpdave11/gofpdf v1.4.3
 	github.com/wneessen/go-mail v0.8.2
 	golang.org/x/crypto v0.59.0
+	golang.org/x/net v0.62.0
 	golang.org/x/term v0.48.0
 )
 

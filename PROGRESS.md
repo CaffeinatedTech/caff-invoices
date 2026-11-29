@@ -2859,6 +2859,210 @@ running the gate.
 
 ---
 
+## 2026-11-29 — full-product review, and Milestone 14 opened
+
+Milestone: M14 (review defects, catch-up, and reachability)   Status: **in progress**
+
+**What happened**
+
+- Ran a whole-product review at `ce0668c`: read `docs/requirements.md` against the code, then
+  attacked the four surfaces with probe tests that were deleted afterwards. Four blockers,
+  six should-fix defects, and a list of completeness gaps. The gate was green throughout —
+  that is the finding, not a footnote: every blocker sits in a path the suite reaches
+  through a seam the tests stub differently from production (a fresh allocator per call, a
+  handler called directly instead of a rendered form, `generatedInvoice` never compared
+  with `GetInvoice`).
+- Opened **Milestone 14** in `PLAN.md` with the fixes, the owner decisions, and the
+  acceptance criteria. `PLAN.md` § "Where we are / what is next" now names M14 as the next
+  task.
+
+**The blockers, in one line each**
+
+1. `store.generatedInvoice` hardcodes `ComputeTotals(arith, true)` while the worker renders
+   with the configured (false) flag, so an auto-sent recurring invoice prints
+   **"GST not collected"** beside **$100.00** of GST, and its subtotal disagrees with the
+   P&L.
+2. The same function never sets `BuyerDetailsRequired`, so a tax invoice over $1,000
+   generated on the automatic path omits the buyer's address (F4.10).
+3. `Allocator.Allocate` records the number before the caller's transaction commits, so one
+   rolled-back issue poisons that sequence for the life of the process and invoice issuance
+   stops until a restart.
+4. `match.html` nests `line_actions` inside the bulk form; the HTML parser drops nested
+   forms, so every per-line action — Un-match, Match, Match another amount — posts to
+   `/statements/match/business`. Matching cannot be done from the UI.
+
+**Owner decisions taken this session**
+
+- **F11.5 is a behaviour change, not a bug fix.** Skipping missed periods is wrong: it is
+  not the recipient's fault the invoice was late. Every due period is generated, oldest
+  first, bounded by a named ceiling, with the backlog visible. ADR-017 supersedes ADR-016.
+- **F4.1 (tax-invoice flag): leave it.** Derived from `GST_REGISTERED`; one business, one
+  status.
+- **F12.4 (backups in the worker): not implemented.** Backups are external. The
+  requirement's sentence is corrected instead of the code grown to match it.
+- **Deleting emails: no.** The unreachable `msg=deleted` message belonged to a recurring
+  *template*, not an email. Email history is evidence and is never deleted; the dead
+  message is the defect.
+- F12.8, Q2, F1.8: fix.
+
+**Evidence**
+
+- Review probes (each a temporary `zz_probe_*_test.go`, deleted after running, tree clean):
+  - generated document: `subtotal=$1,000.00 gst=$100.00` with label `"GST not collected"`
+  - allocator: `retry refused — number "INV-2026-0007" already issued for sequence 7`
+  - nested forms, parsed with `golang.org/x/net/html`: one form in the DOM, both buttons
+    pointing at `/statements/match/business`
+  - `inTx` panic: `subsequent transactions failed 10/10`
+  - PDF bomb: `4,186 B upload → 100 s, 458 GB allocated`
+  - P&L drill-through: `Uncategorised = $25.00 (1 row)` → link returns `0` rows
+- `go build ./...`, `go vet ./...`, `gofmt -l .`, `go test ./...` clean before any M14
+  change, which is how the review's point stands: green is not correct.
+
+**Deferred / open**
+
+- Everything in M14's deliverables. Nothing in this entry is fixed yet — this session
+  opened the milestone and recorded the decisions; the fixes land under M14.
+- Two reviewer suspicions were tested and **rejected**: the CSV confirm-balance flow is
+  sound (a wrong opening, a wrong closing, and zero/zero are all refused), and the
+  allocator does not reuse a number (it blocks issuance instead).
+
+**Next**
+
+- Work M14 top to bottom. Start with deliverable 1 (the two money/document blockers), because
+  a wrong document in a customer's inbox outranks everything else here. Every fix gets a
+  test that fails when the fix is reverted, and the mutation is run.
+
+---
+
+## 2026-11-29 — M14 fixed: blockers, decisions, and the gaps the owner chose
+
+Milestone: M14 (review defects, catch-up, and reachability)   Status: **in progress — all
+deliverables done and demonstrated; the adversarial review is the remaining item**
+
+**What happened**
+
+Every M14 deliverable is implemented and demonstrated. The four blockers and five should-fix
+defects are closed, and each has a test that **fails when the fix is reverted** (the mutation
+was run for each one; results below). Owner decisions were applied as stated, including the
+one behaviour change (F11.5).
+
+**Blockers**
+
+1. **Generated-invoice GST mode.** `store.generatedInvoice` took a hardcoded `true`; it now
+   takes `gstRegistered` and also sets `BuyerDetailsRequired` from the same call, so the
+   auto-emailed document matches the ledger in both modes. New
+   `TestGeneratedInvoiceMatchesWhatTheDatabaseSays` asserts the equality with `GetInvoice` that
+   *is* the requirement, in both modes. Mutation: reverting to `true` fails with
+   `subtotal on the document = $1,000.00, the ledger says $1,100.00` and
+   `an unregistered business's document claims $100.00 of GST`.
+2. **Allocator poisoning.** `Allocate` now returns a `release` the caller invokes on the
+   failure path (`store.Issue`, `store.GenerateDueTemplate` collect one per period). New
+   `TestARolledBackGenerationDoesNotPoisonTheSequence` and
+   `TestARolledBackIssueDoesNotPoisonTheSequence` share **one** allocator across a rollback and
+   a retry, which is what production does and what the old per-call `newAllocator` masked.
+   Mutation: 10/10 retries refused with `already issued for sequence 1`.
+3. **Nested forms on the matching screen.** `match.html` now declares the bulk forms empty and
+   outside the tables, with checkboxes and buttons joining by `form=` id — which is also how the
+   invoice editor's "Add a line" already worked. New `template_structure_test.go` parses the
+   **rendered** page with `golang.org/x/net/html` (test-only dependency, justified in
+   `docs/dependencies.md`) and asserts every submit button's nearest form action. Mutation:
+   restoring the old template fails with `"Match" submits to /statements/match/business, want
+   /statements/match/payment — a nested form was dropped by the parser`.
+4. (B2 is the same function as B1 and is covered by the same test: `BuyerDetailsRequired` is
+   asserted equal to the read-back value and, when registered, asserted true over $1,000.)
+
+**Owner decisions applied**
+
+- **F11.5 — catch-up.** Replaced "one invoice plus a count" with `Schedule.DuePeriods`, which
+  returns **every** owed period, oldest first, bounded by `MaxCatchUpPeriods = 12` per pass with
+  the remainder reported. Each invoice is dated its own period. A pass is all-or-nothing, so a
+  failure cannot leave a hole in the middle of the history. The owner is told: `store.CaughtUpPasses`
+  derives multi-period passes from the rows themselves (they share `created_at`, because the
+  worker is a separate process and cannot hand a value back), and `/recurring` renders a warning.
+  ADR-017 written; ADR-016 marked superseded but kept, because its rejection of an *unbounded*
+  walk is what the ceiling is built on. `docs/requirements.md` F11.5 rewritten.
+- **F4.1 (tax-invoice flag): left alone**, recorded in M14's "explicitly not in this milestone"
+  and in this entry so it is not re-filed.
+- **F12.4 (backups in the worker): not implemented.** `docs/requirements.md` corrected instead —
+  backups are an external script by decision.
+- **Unreachable `msg=deleted`:** the owner was right that it was not about emails. The dead
+  message was a **recurring template** deletion the app does not offer (and should not: templates
+  are paused, and `invoices.recurring_template_id` is `ON DELETE RESTRICT`). The message is
+  deleted, with a comment saying why, rather than a delete feature being invented.
+- **F12.8, Q2, F1.8: fixed** — see below.
+
+**The rest of M14**
+
+- **Q2 keyboard matching.** The first unmatched credit's amount field is focused on load; a
+  successful match redirects with `?focus=<next line>` so Enter advances. No script is involved in
+  the submit path (Q1 still holds). Verified live.
+- **F1.8 blank usernames.** New schema v6 rebuilds `login_attempts` with a nullable `username`, so
+  a no-username attempt is recorded and counts against its IP. The migration is tested **from v5
+  with rows present**, because a table rebuild is the one migration shape that can lose data
+  silently. `TestABlankUsernameStillCountsAgainstItsClientIP`; mutation (restoring `NOT NULL`)
+  records 0 of 4 attempts.
+- **F2.5 duplicate warning** is now reachable: `duplicateCustomers` is called on both create and
+  edit re-renders. `TestDuplicateCustomerNameWarns`; mutation fails it.
+- **F12.8 grace** is `CAFF_STATEMENT_GRACE` (default 168h), validated at startup. Tested in
+  `internal/config`.
+- **`inTx` panic** now rolls back and re-raises. `TestAPanicInsideATransactionDoesNotWedgeTheStore`;
+  mutation restores the 10/10 failure.
+- **PDF decompression bomb** is bounded by `maxPageGlyphs`/`maxPageTextBytes`, and rows are built
+  with a `strings.Builder`. Measured: 20,000 draws now refused in **29 ms** with a message that
+  says so; mutation makes the test fail by naming the wrong reason, which is the only way to
+  prove the bound is what stopped it.
+- **F11.7 failed-send visibility**: an email row only counts as delivered when it is queued,
+  sending or accepted; a permanent failure keeps the invoice on both surfaces **with the server's
+  diagnostic**. `TestAPermanentSendFailureKeepsTheInvoiceOnBothSurfaces`.
+- **Void cancels queued mail**, in the void's own transaction, and `composeFor` refuses a voided
+  invoice as a second line of defence. `TestVoidingCancelsAQueuedEmail`; mutation leaves the row
+  claimable.
+- **F8.8 `Uncategorised` drill-through** now translates the label to the NULL test it means.
+  `TestUncategorisedDrillThroughFindsTheRows`.
+- **Relative `CAFF_DATA_DIR`** is a startup error naming the variable (a `file:` DSN makes SQLite
+  resolve it against `/`). Tested.
+- **Expense edit no longer zeroes a recorded GST**; an explicit zero is still honoured.
+  `TestEditingAnExpenseKeepsItsRecordedGST`.
+- **Backup temp file** is private from creation via a narrowed umask, not chmod'd after the whole
+  ledger lands.
+
+**Tested and rejected as findings** (recorded so they are not re-filed)
+
+- The `mail.QueueSend` error chain **does** satisfy `errors.Is` for `ErrSuppressed` and
+  `ErrHardBounceOnRecord`; measured, both match through the wrapping. No change.
+- The CSV confirm-balance flow is sound (unrelated to this session's fixes, re-checked).
+- The draft-only recurring option **is** reachable from the form; an earlier note suggesting
+  otherwise was wrong.
+
+**Evidence**
+
+- `go build ./...`, `go vet ./...`, `gofmt -l .`, `go test ./...` — all clean, offline.
+- Fresh database: `schema v0 -> v6: applied 6 migration(s), invoice counter at 1`.
+- Relative data dir refused: `CAFF_DATA_DIR: must be an absolute path, got "relative"`.
+- Live, through a real server on :8097: login → duplicate-customer warning rendered (1 match) →
+  recurring template created → worker generated **3 caught-up periods** (`2026-08,2026-09,2026-10`,
+  `caught_up: true`) → `/recurring` rendered `Caught up after a missed run` and
+  `3 invoices for Aug 2026 to Oct 2026` → matching page has 4 forms, **nesting depth 1**,
+  `autofocus` present → a credit was matched to a payment through the page
+  (`POST /statements/match/payment` → `?msg=matched`, line shows `Matched`). Before M14 that POST
+  went to `/statements/match/business` and matched nothing.
+- Every mutation above was run against the real tree and reverted; the tree is clean.
+
+**Deferred / open**
+
+- `docs/reviews/M14-review.md` — the adversarial review is the one M14 acceptance item not yet
+  done. Money, auth and the parser are all touched, so all three are mandatory focus areas.
+- The other should-fix items from the original review that M14 does **not** name (the home page
+  still being the M2 placeholder, the `?category=` link for `No vendor`, idempotent-cursor
+  cosmetics) remain as they were; they are not regressions and were not in scope here.
+
+**Next**
+
+- Run the M14 adversarial review, then read `docs/runbooks/deployment.md` § E–I — those stay
+  `PENDING OWNER`.
+
+---
+
 ## Handover: where this stands (end of the M0–M13 plan)
 
 **All fourteen milestones are complete.** Every acceptance criterion that can be demonstrated

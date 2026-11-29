@@ -212,6 +212,7 @@ naming the variable. Never a config file.
 | `CAFF_BASE_URL` | yes | e.g. `https://invoices.example.com`; drives cookie `Secure`, CSRF origin, TOTP RP |
 | `CAFF_TRUST_PROXY` | no | `true` behind Coolify's proxy; gates `X-Forwarded-*` |
 | `CAFF_SESSION_TTL` | no | default `720h` (30 days) absolute |
+| `CAFF_STATEMENT_GRACE` | no | default `168h` (7 days); how long a refused import's file survives the startup sweep (F12.8) |
 | `CAFF_SMTP_HOST` / `_PORT` / `_USER` / `_PASS` | yes (to send) | Stalwart |
 | `CAFF_SMTP_FROM` | yes | `Acme Welding <invoices@invoices.example.com>` |
 | `CAFF_SMTP_ENVELOPE_FROM` | no | bounce address; must be on the authenticated domain |

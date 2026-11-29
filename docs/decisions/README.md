@@ -632,7 +632,10 @@ and it is a different function whose name says so.
 
 # ADR-016 — Recurring invoices: catch-up is one invoice computed arithmetically, never a loop
 
-- Status: accepted (2026-11-29), M12
+- Status: **superseded by ADR-017** (2026-11-29, M14) — the "one invoice plus a count"
+  policy was replaced by the owner's decision that a missed period is owed, not written
+  off. The arithmetic this ADR describes, and its rejection of an unbounded walk, still
+  stand and are what ADR-017 builds its ceiling on. Originally accepted (2026-11-29), M12
 - Context: F11.5 requires that a container that was down across three periods produces
   **one** catch-up invoice and an explicit warning listing the periods skipped — "never
   back-fills several periods silently". F11.4 requires one invoice per period, for ever.
@@ -663,3 +666,51 @@ and it is a different function whose name says so.
     produced; a separate table stores a pointer that goes stale, against AGENTS.md's
     derive-don't-store rule), and generating every missed period with a "catch-up" marker
     (that is the flood, wearing a label).
+
+---
+
+# ADR-017 — Recurring invoices: a missed period is caught up, not written off
+
+- Status: **accepted (owner decision, 2026-11-29), M14. Supersedes ADR-016.**
+- Context: ADR-016 chose "one catch-up invoice plus a count of the periods skipped", to make a
+  flood impossible by construction. A whole-product review then found that the arithmetic was
+  right but the *policy* was wrong: the periods being counted were periods the business was
+  owed, and the count was a log field nobody read. The owner's ruling, in their words:
+  *"It's not the recipient's fault we didn't generate the invoice on-time."* A customer whose
+  January and February were missed is owed January and February. Skipping them is not
+  conserving anything; it is deciding the business does not want to be paid for that month.
+- Decision:
+  - Generation catches up **every** period that came due, oldest first, each invoice dated its
+    own period so the history is right rather than all stamped with the restart date.
+  - The work is **bounded per pass** by `MaxCatchUpPeriods` (12 — a year of monthly invoices).
+    A larger backlog is worked off oldest-first across successive passes, and the remainder is
+    reported (`GenerationResult.Remaining`), so a long outage is visible rather than either
+    flooding a customer in one minute or vanishing.
+  - The catch-up is **all-or-nothing per pass**: one failed period rolls the batch back and the
+    cursor stays put, so a retry restarts from the same place. A partial catch-up would leave a
+    hole in the middle of the history, which is the shape nobody notices until an accountant
+    asks.
+  - The owner is **told**. `store.CaughtUpPasses` derives "this template wrote more than one
+    period in one pass" from the rows themselves (they share `created_at`), and `/recurring`
+    renders it as a warning naming the template, the customer and the period range. The worker
+    is a separate process, so handing the fact back in memory was not an option.
+  - Idempotency is unchanged (F11.4): `(recurring_template_id, period_start)` is still unique, so
+    a second pass over the same periods generates nothing.
+- Consequences:
+  - **The risk ADR-016 was guarding against is real and is accepted.** A customer can receive
+    several months of invoices in one minute. The mitigations are the ceiling, one email per
+    period (they are separate invoices, and each has its own document and number), and the
+    visible warning so the owner can write one apologetic line rather than being surprised.
+  - The cost of being wrong is now "several invoices to one customer", where before it was
+    "months of revenue silently not invoiced". The owner chose the first, correctly: an extra
+    email is recoverable, and an unbilled month is not.
+  - The arithmetic stays a computation, not a walk: `DuePeriods` returns a bounded slice from a
+    subtraction on month or year indices, so a cursor stuck in 2019 is one calculation. The
+    walk ADR-016 rejected is still rejected — it was the *unbounded* form that was the problem,
+    and the ceiling is what makes a list safe.
+  - `Schedule.Settle` is kept only because the M12 tests pin the month/year arithmetic through
+    it; production does not call it. Deleting it would delete those tests' subject, so it stays
+    with a deprecation note.
+  - Rejected: merging a catch-up into one invoice covering several months (wrong dates, wrong
+    period on the row, and F11.4's uniqueness has nothing to key on); emailing only the newest
+    (the others exist and were never sent — the F11.7 failure, reintroduced by policy).

@@ -89,7 +89,10 @@ Recorded so they are not invented later:
   CSRF-exempt methods are GET/HEAD/OPTIONS, and no GET route in this app changes state.
 - **F1.8** Login is rate limited per client IP **and** per username, with exponential
   backoff after repeated failures. Limits are enforced in-process; state may live in
-  SQLite so it survives a restart.
+  SQLite so it survives a restart. **A failed attempt counts against its client IP even
+  when no username was supplied** — otherwise an attacker has a free channel by omitting
+  the field — while the per-username limit naturally has nothing to key on for such an
+  attempt.
 - **F1.9** Bot mitigation on the login route: a timing check (reject a submission that
   arrives sooner than **400 ms** after the form was rendered, or carries no usable
   render timestamp), a honeypot field (`website`), and optional Cloudflare Turnstile
@@ -128,7 +131,8 @@ Recorded so they are not invented later:
 - **F2.4** Customers are archived, never hard-deleted, while referenced by an invoice.
   Archive hides them from pickers but keeps history and PDF reissue intact.
 - **F2.5** Duplicate detection is advisory only: a warning on an exact name match, not
-  a hard block.
+  a hard block. The warning is rendered on the form after a save attempt, including on a
+  validation failure, so the owner sees it while looking at the name they typed.
 
 ### F3 — Vendors
 
@@ -493,9 +497,23 @@ Explicitly out of scope, and the UI must not ask for them:
     correction is a manual invoice, which carries no template link. Correcting by
     regeneration would reuse nothing but would produce two invoices for one period, which
     is exactly what this rule forbids.
-- **F11.5** A missed run (container down on the 1st) catches up exactly once on the
-  next start and never back-fills several periods silently. A long outage produces one
-  "catch-up" invoice and an explicit warning listing the periods skipped.
+- **F11.5** A missed run (a container down at a period boundary, a worker that was stopped)
+  **is caught up in full on the next start**: every period that came due is generated, oldest
+  first, each dated its own period so the history is right. **The recipient did nothing wrong
+  by not being sent an invoice on time**, so silently skipping a period is not an acceptable
+  answer — a customer whose January and February invoices were missed is owed both.
+  - Idempotency is unchanged (F11.4): the `(recurring_template_id, period_start)` unique key
+    means a second pass over the same periods generates nothing.
+  - The work is **bounded**: one pass generates at most `MaxCatchUpPeriods` periods per
+    template. A backlog larger than that is generated oldest-first across successive passes
+    rather than in one burst, and the remaining count is reported, so a long outage is visible
+    instead of either flooding a customer in one minute or being quietly dropped.
+  - A catch-up that produced more than one invoice **raises a visible warning on the recurring
+    screen** naming the periods, because the owner needs to know that a customer just received
+    several months at once. A log line is not a warning (the M14 review's gap).
+  - Superseded by the owner's decision recorded in ADR-017: the earlier wording ("one catch-up
+    invoice and a count of the periods skipped") protected against a flood by throwing away
+    periods the business was owed.
 - **F11.6** Yearly recurrence on 29 February issues on 28 February in non-leap years,
   once, and this is tested.
 - **F11.7** Recurring templates **auto-issue and auto-email** (owner decision). Rules:
@@ -524,9 +542,11 @@ Explicitly out of scope, and the UI must not ask for them:
   container healthcheck and Coolify's zero-downtime deploy rely on.
 - **F12.4** One binary, subcommands: `serve`, `worker`, `migrate`, `bootstrap-admin`,
   `healthcheck` (with `-v` for per-table row counts), `backup`, `version`. `worker` runs
-  the scheduler (recurring invoices, email queue, backups if asked) and may run in the
-  same container as `serve` under a small supervisor, or as a second Coolify application
-  using the same image and volume.
+  the scheduler (recurring invoices and the email queue) and may run in the same container
+  as `serve` under a small supervisor, or as a second Coolify application using the same
+  image and volume. **Backups are not the worker's job** (owner decision, M14): they are an
+  external scheduled script (F12.5), because a backup that lives inside the process it backs
+  up is unavailable exactly when that process is unhealthy.
 - **F12.5** Backups run as a separate script, not in-process: **`caff-invoices backup`
   (a `VACUUM INTO` over the live, keyed connection)** to a staging directory — the stock
   `sqlite3 .backup` cannot read an Adiantum-encrypted database, so the copy has to come
@@ -546,8 +566,8 @@ Explicitly out of scope, and the UI must not ask for them:
   - A `statement_files` row records the import (source format, balances, row count,
     when deleted) so the *provenance* survives even though the file does not.
   - A startup sweep deletes any orphaned statement file older than a configurable grace
-    period (default 7 days), so a crash between upload and import does not leave
-    personal financial data on disk forever.
+    period (`CAFF_STATEMENT_GRACE`, default 7 days), so a crash between upload and import
+    does not leave personal financial data on disk forever.
   - **This is the mitigation for S11**: statement files are plaintext on the volume, so
     they are short-lived by design rather than encrypted.
   - Receipt attachments for expenses are **not** covered by this rule — they are
@@ -622,7 +642,10 @@ Explicitly out of scope, and the UI must not ask for them:
 - **Q1** Works without JavaScript for reads and all form submissions. HTMX enhances;
   it does not gate.
 - **Q2** The matching screen is keyboard-operable end to end. Typing an amount and
-  pressing Enter matches and advances. This is the screen used most.
+  pressing Enter matches and advances. This is the screen used most. Concretely: the amount
+  field for the first unmatched credit is focused on load; submitting a match redirects back
+  with the next matchable line focused, so a batch is one keystroke per line and no pointer.
+  Lines that are done, and debits, are skipped rather than becoming dead stops.
 - **Q3** Invoice PDF generation takes < 200 ms and is not on the HTTP request path for
   sending.
 - **Q4** A statement PDF of 40 pages / 800 transactions parses in < 2 s.

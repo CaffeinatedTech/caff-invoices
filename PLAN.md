@@ -7,6 +7,19 @@ file, then `docs/requirements.md` for the spec. Tick checkboxes as work lands; a
 Status legend: `[ ]` not started · `[~]` in progress · `[x]` done and verified ·
 `[!]` blocked (reason recorded in `PROGRESS.md`)
 
+## Where we are / what is next
+
+- **Completed:** M0–M13. All fourteen milestones. The last handover entry is at the end
+  of `PROGRESS.md`.
+- **In progress: Milestone 14 — Review defects, catch-up, and reachability.** Every
+  deliverable is implemented and demonstrated (see the M14 entry in `PROGRESS.md`); the
+  **next task is its adversarial review**, `docs/reviews/M14-review.md`, which is the one
+  acceptance box still open. Money, auth and the parser are all touched by M14, so all
+  three are mandatory focus areas. The review is read-only and produces a report; findings
+  are then fixed under M14 and the box ticked with a reproduction, not an assertion.
+- **Then:** the owner works `docs/runbooks/deployment.md` § E–I. No agent may mark those
+  passed.
+
 ---
 
 ## 0. Ground rules
@@ -959,6 +972,153 @@ or a network path to StorJ.** Those are executed by the owner later using
 - Registry push, multi-arch image manifest.
 - Coolify configuration, volume mount, zero-downtime redeploy.
 - Live StorJ upload and restore of a real backup.
+
+---
+
+## Milestone 14 — Review defects, catch-up, and reachability
+
+**Goal:** close what a whole-product review found after M13 was declared complete, and
+fix the one requirement whose intent had been read too strictly. **This milestone changes
+behaviour that `docs/requirements.md` already specifies — read the requirement before the
+diff, and update the requirement in the same commit as the code.**
+
+**Origin:** a full review at `ce0668c` found four blockers and six should-fix defects, all
+in code paths the suite exercises through a seam the tests stub differently from
+production. The lesson to carry: a test that passes for the wrong reason is worse than no
+test. Every fix below gets a test that **fails when the fix is reverted**.
+
+**Scope boundary:** no new features. No schema change unless named below (one is: a
+nullable `login_attempts.username`). No reordering of other milestones.
+
+### Deliverables
+
+**1. Money and documents (blockers)**
+- [x] A generated recurring invoice's document must use the **configured** GST mode, not
+  a hardcoded `true`. Root cause: `store.generatedInvoice` computes totals with
+  `ComputeTotals(arith, true)` and `Amounts(true)`, then the worker renders that `Invoice`
+  with `cfg.GSTRegistered`. While unregistered the customer receives an invoice captioned
+  **"GST not collected"** showing **$100.00** of GST and a subtotal $100 short of the
+  figure every screen reports. Fix: pass `gstRegistered` in; set `BuyerDetailsRequired`
+  from the same call so the $1,000 buyer-address rule (F4.10) is honoured on generated
+  invoices too. Test: render a generated invoice through `invoicedoc.Render` in both
+  modes and assert the printed GST, subtotal and buyer address — a test that compares the
+  generated `Invoice` with what `GetInvoice` returns for the same row, because that
+  equality *is* the requirement.
+- [x] The number allocator must not be poisoned by a rolled-back allocation. Root cause:
+  `Allocator.Allocate` records the rendered number in memory, but the sequence increment
+  lives in the caller's transaction; a rollback un-draws the counter while the allocator
+  keeps the claim, so every retry re-draws the same value and is refused for ever. Fix:
+  `Allocate` returns a release to be called when the caller does not commit, **or** the
+  record is made only on the success path — decide at the call sites (`store.Issue`,
+  `store.GenerateDueTemplate`) and state it. Test: draw inside a transaction, roll it
+  back, retry with the *same* allocator, and require success. The existing tests build a
+  fresh allocator per call and would not notice; the new test must share one.
+
+**2. Catch-up (owner decision — behaviour change)**
+- [x] **F11.5's intent is corrected: a period that came due while the container was down
+  must still be invoiced.** The recipient did nothing wrong by not being sent an invoice
+  on time, so skipping periods is the wrong answer. Replace Settle's "one invoice plus a
+  count" with: generate **every** due period, oldest first, each dated its own period so
+  the history is right; bound the work by a named ceiling (a template cannot generate
+  more than `MaxCatchUpPeriods` in one pass) and when the cursor is further behind than
+  that, generate the oldest `MaxCatchUpPeriods` and report honestly how many remain, so
+  the backlog is visible rather than silently dropped. Idempotency is unchanged: the
+  `(template_id, period_start)` UNIQUE index still makes a second pass a no-op.
+- [x] The owner is told. A catch-up that generated more than one invoice raises a visible
+  warning on `/recurring` naming the periods, instead of a `slog` field nobody reads.
+- [x] **ADR-016 is superseded, not deleted.** Write ADR-017 recording the owner's
+  decision, what it replaces, the two risks (a flood of genuine invoices after a long
+  outage; a customer receiving several months at once) and the mitigations (the ceiling,
+  one email per period unless merged is chosen, the ledger warning). Leave ADR-016 in
+  place with a `Superseded by ADR-017` line, because the reasoning it records — why a
+  naive walk is dangerous — is what makes the ceiling necessary.
+- [x] `docs/requirements.md` F11.5 rewritten to match, including the sentence the owner
+  used as the rule: it is not the recipient's fault that the invoice was late.
+
+**3. Reachability (blockers and gaps)**
+- [x] The matching screen's forms are valid HTML. Root cause: `line_actions` opens forms
+  inside the bulk form, and the HTML parser drops nested forms, so **every per-line action
+  posts to `/statements/match/business`**. Matching a credit to a payment cannot be done
+  from the UI at all. Fix: one form per table (the bulk checkboxes use `form="..."`
+  attributes pointing at a form outside the table, or the per-line forms move out of the
+  bulk form's subtree) — a `<form>` element may not contain another. Test: parse the
+  rendered page with an HTML parser and assert every submit button's nearest form action
+  is the endpoint its handler expects. `golang.org/x/net/html` is a new dependency; it is
+  test-only, so justify it in `docs/dependencies.md` as "the stdlib has no HTML parser".
+- [x] F2.5's duplicate-customer warning becomes real: `store.DuplicateNames` is called by
+  the create and edit handlers on a validation failure *and* on the pre-save check, so
+  the warning in `customer_form.html` can actually render.
+- [x] Q2's keyboard operation: the matching screen must be operable by typing an amount
+  and pressing Enter, advancing to the next line. Implement as a per-line form whose
+  amount field autofocuses on the first unmatched credit and whose submit lands on the
+  next line — no JavaScript required for the submit path; the client script only moves
+  focus.
+
+**4. Robustness**
+- [x] A panic inside `store.inTx` must roll back. Root cause: no `recover` in the helper,
+  so a panic returns the connection to the pool with `BEGIN IMMEDIATE` open and **every
+  later write fails** with "cannot start a transaction within a transaction" until the
+  process restarts. Fix: `defer` the rollback and re-panic, so the HTTP layer still sees
+  the panic. Test: panic inside a transaction, recover, then require ten subsequent
+  transactions to succeed.
+- [x] Unbounded work on an uploaded PDF. Root cause: content streams are inflated by the
+  PDF library with no size limit, and glyphs sharing a baseline are joined quadratically;
+  measured 4 KB → 100 s and 458 GB allocated. Fix: bound the produced text per page (a
+  `maxPageTextBytes` on the glyph loop, refusing the document when exceeded) and build
+  rows with a `strings.Builder`. Test: a small deflated bomb must be refused in bounded
+  time and bounded allocation, and a legitimate fixture must still parse.
+
+**5. Requirement gaps named in the review**
+- [x] F12.8's sweep grace period becomes configurable: `CAFF_STATEMENT_GRACE`, default
+  `168h` (7 days), validated at startup, defaulting when unset.
+- [x] F1.8: a login attempt with a blank username must still count against the per-IP
+  limit. Root cause: `login_attempts.username` is `NOT NULL CHECK (length(trim(...))>0)`,
+  so the insert fails and is swallowed. Fix: make `username` nullable (migration), record
+  NULL for a blank one, and keep the username limit query ignoring NULLs. Test: ten blank
+  -username failures trip the per-IP lockout.
+- [x] F11.7's failed-send visibility. Root cause: `UnsentReason` and `UnsentInvoices`
+  treat *any* `email_log` row as "delivered", so a permanent send failure removes an
+  undelivered invoice from both surfaces. Fix: the predicate is "no email in an accepted
+  state", and a failed row keeps the hold reason with the server's diagnostic.
+- [x] Voiding an invoice cancels its queued email, and the send path refuses a voided
+  invoice at compose time. Nothing should be able to deliver a withdrawn invoice.
+- [x] Report drill-through: the `Uncategorised` total must link to the rows behind it (the
+  list filter accepts an explicit "no category" value), and every total F8.8 names gets a
+  link.
+- [x] Config: a relative `CAFF_DATA_DIR` is refused at startup (a `file:` DSN makes SQLite
+  resolve it against `/`).
+- [x] Small ones: the error chain from `mail.QueueSend` must survive so the handler can
+  distinguish a hard bounce from a suppression; a backup's temporary file must be created
+  `0600` rather than tightened after the fact; an expense edit must not silently zero a
+  stored GST when the flag is off (either preserve it or say so on the page).
+
+### Explicitly NOT in this milestone (owner decisions)
+
+- **F4.1's tax-invoice flag**: not added. The heading is derived from `GST_REGISTERED`,
+  and one business has one registration status. Recorded here so a future reader does not
+  re-file it as a defect.
+- **F12.4 backups in the worker**: not implemented, by decision — backups are external,
+  run by the script. The requirement's "backups if asked" sentence is corrected in
+  `docs/requirements.md` instead of the code being grown to match it.
+- **Deleting emails from the UI**: no. The only "deleted" message that was unreachable
+  belonged to a *recurring template*, not an email; email history is evidence (F10.1) and
+  is never deleted. That message is the thing to fix, not a feature to build.
+
+### Acceptance criteria
+
+- [x] Every blocker above has a test that **fails when the fix is reverted**, and the
+  mutation was run to prove it.
+- [x] Catch-up generates every due period, oldest first, dated correctly, and a second run
+  generates nothing (`go test ./internal/store -run CatchUp`).
+- [x] A rendered matching page has one form per action, proven by parsing the HTML.
+- [x] `go build ./...`, `go vet ./...`, `gofmt -l .`, `go test ./...` clean and offline.
+- [x] `docs/requirements.md` updated: F11.5 (rewritten), F12.4 (corrected), F12.8
+  (grace configurable), Q2 (keyboard flow), F2.5 (warning is real), F1.8 (blank
+  username counts).
+- [x] ADR-017 written; ADR-016 marked superseded.
+- [x] `PROGRESS.md` entry with what changed, the mutation results, and what is deferred.
+- [ ] Adversarial review in `docs/reviews/M14-review.md`: money, auth and parser are all
+  touched, so all three are mandatory focus areas.
 
 ---
 

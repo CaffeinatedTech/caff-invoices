@@ -82,6 +82,7 @@ silent misconfiguration.
 | `CAFF_BASE_URL` | yes | e.g. `https://invoices.example.com`; drives HSTS, cookie `Secure`, CSRF origin, TOTP RP |
 | `CAFF_TRUST_PROXY` | no | `true` behind Coolify's proxy; gates `X-Forwarded-*`. Default `false` (S8) |
 | `CAFF_SESSION_TTL` | no | Go duration, default `720h` (30 days) absolute |
+| `CAFF_STATEMENT_GRACE` | no | Go duration, default `168h` (7 days). How long a refused statement import's file is kept before the startup sweep deletes it (F12.8) |
 | `CAFF_SMTP_HOST` / `_PORT` / `_USER` / `_PASS` | all four together | Stalwart. Host unset = mail not configured |
 | `CAFF_SMTP_FROM` | with SMTP | `Acme Welding <invoices@example.com>`; stored as the bare address |
 | `CAFF_SMTP_ENVELOPE_FROM` | no | bounce address; must be on the authenticated domain |
