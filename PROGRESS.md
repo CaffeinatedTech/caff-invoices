@@ -2856,3 +2856,48 @@ was in maybe one run in four before.
 This is worth recording because the first instinct was "flaky test", and the second
 `-count=3` reproduction from a cold clone proved it was not. Running the gate once is not
 running the gate.
+
+---
+
+## Handover: where this stands (end of the M0–M13 plan)
+
+**All fourteen milestones are complete.** Every acceptance criterion that can be demonstrated
+without a host, a registry, a domain or a bucket has been demonstrated with recorded output;
+the rest is the `PENDING OWNER` checklist above and in `docs/runbooks/deployment.md`.
+
+Verified at HEAD from a fresh `git clone`, offline:
+
+```
+go build ./...                    ✓
+go vet ./...                      ✓
+gofmt -l .                        ✓ (empty)
+go test ./...                     ✓ (12 packages, offline)
+CGO_ENABLED=0 linux/amd64,arm64   ✓ (both statically linked, "not a dynamic executable")
+```
+
+Numbers, for orientation: 86 commits, 152 Go files (56 of them tests), ~27k lines of
+production code, 16 ADRs, 15 adversarial reviews, 7 direct dependencies (audited in
+`docs/dependencies.md`), schema v10, and three executable drills (`make at-rest`,
+`make restore-drill`, `make log-redaction`).
+
+**What a fresh session should know before touching anything:**
+
+1. **Read `AGENTS.md`, then this file's last three entries, then the milestone's review in
+   `docs/reviews/`.** The reviews are where the real defects were found; the code comments
+   explain why each guard exists, often citing the review that found its absence.
+2. **The deploy half is not done and cannot be done here.** No Docker daemon, registry,
+   Coolify, StorJ credentials or DNS. Do not mark any of § E–I in the deployment runbook as
+   passed by proxy.
+3. **Two things are deliberately accepted, not pending:** expense receipts are plaintext in
+   `/data/blobs/` (S11), and an expense delete is hard (it now records an audit row in the same
+   transaction — M13). Both are decisions with a recorded reason, not oversights.
+4. **The most repeatable defect class in this codebase is "the test passed for the wrong
+   reason".** It has happened in eight milestones. If you add a test, break the code it claims
+   to protect and confirm the test fails; that habit is why the audits in `PROGRESS.md` have
+   survivor tables rather than tick marks.
+5. **`//go:embed` bakes templates and `app.css` into the binary.** After editing either, run
+   `make css` if it is a class, and rebuild before checking — a check against a stale binary
+   has misled this project twice.
+
+If the goal is to ship: the next action is the owner's — work down `docs/runbooks/deployment.md`
+§ E through § I, which is the handover checklist above.
