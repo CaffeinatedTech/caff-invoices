@@ -521,7 +521,12 @@ func receiptFromMultipart(r *http.Request) (*store.ReceiptUpload, error) {
 		return nil, errors.New("That file could not be read.")
 	}
 	if len(data) == 0 {
-		return nil, nil
+		// An empty file is a refusal, not "no attachment". Returning nil here made the
+		// expense save without the receipt and say nothing, so an owner who believed they
+		// had attached it lost it silently — the one failure they would never notice
+		// (docs/reviews/M10-expenses.md N-7). A chosen-but-empty file is a mistake to
+		// report, and a request with no file at all never reaches here.
+		return nil, errors.New("That receipt file is empty.")
 	}
 	if len(data) > maxReceiptUpload {
 		return nil, fmt.Errorf("A receipt must be %d MB or smaller.", maxReceiptUpload>>20)

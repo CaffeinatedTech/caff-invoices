@@ -910,3 +910,29 @@ func TestAServedReceiptFilenameIsNotTheUploadedName(t *testing.T) {
 		t.Error("the uploaded filename reached the Content-Disposition header")
 	}
 }
+
+// TestAnEmptyReceiptIsReportedNotEmptyIsSilentlyDropped is the review's N-7.
+//
+// A chosen-but-empty file used to be treated as "no attachment": the expense saved without
+// it and the page said nothing, so an owner who believed they had attached the receipt lost
+// it with no way to tell.
+func TestAnEmptyReceiptIsReportedNotSilentlyDropped(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	csrf := env.csrfToken(cookies)
+
+	rec := env.uploadExpense("/expenses", url.Values{
+		"csrf_token": {csrf}, "description": {"Materials"},
+		"spent_on": {"2026-08-10"}, "amount": {"50.00"},
+	}, cookies, "empty.pdf", []byte{})
+	if rec.Code == http.StatusSeeOther {
+		t.Fatal("an empty receipt was accepted as if it were an attachment")
+	}
+	if !strings.Contains(rec.Body.String(), "empty") {
+		t.Errorf("the refusal does not say the file was empty: %q", rec.Body.String())
+	}
+	if n, _ := store.ListExpenses(context.Background(), env.store.DB(), store.ExpenseFilters{}); len(n) != 0 {
+		t.Errorf("an empty receipt created %d expense rows", len(n))
+	}
+}

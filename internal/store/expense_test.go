@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -609,8 +610,18 @@ func TestReadRefusesATraversalKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"../victim", "../../etc/passwd", "..%2fvictim"} {
-		if data, err := blobs.Read(key); err == nil {
+		data, err := blobs.Read(key)
+		if err == nil {
 			t.Errorf("Read(%q) returned %q, want a refusal", key, data)
+			continue
+		}
+		// The refusal must be the key guard's own ValidationError, not an incidental
+		// "file not found" from the join. Without this assertion, deleting Read's check
+		// still "refuses" (the path it builds does not exist) and the guard rots
+		// silently — the M10 review's F5 in its second form.
+		var ve *ValidationError
+		if !errors.As(err, &ve) || ve.Field != "receipt" {
+			t.Errorf("Read(%q) error = %v, want a ValidationError on receipt from the key guard", key, err)
 		}
 	}
 }
