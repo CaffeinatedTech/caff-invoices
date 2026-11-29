@@ -1201,6 +1201,9 @@ mistakes are recorded because both will happen again.
   the attribute and did nothing) and the same three rules shipped in `app.css`.
 - `/favicon.ico` was a 404. Added a small SVG favicon, served from `/static/`.
 
+  (That favicon was drawn wrong and has since been fixed — see "the favicon was not a
+  mug" below.)
+
 Console is now clean on every page.
 
 **Evidence — the browser session**
@@ -3794,3 +3797,37 @@ caught by a test that presents the cookie and asserts the attribute — not by r
   are what the request named.
 - No per-page transition/animation on switching. It is a full page load, and animating a
   background on a form submission is a distraction rather than a delight.
+
+## 2026-11-29 — the favicon was not a mug
+
+> What is the favicon supposed to be? Is it supposed to be a coffee mug?
+
+It was meant to be, and it was drawing a capital **P**. Asked while looking at the browser
+tab, which is the only place it is ever seen.
+
+**The defect.** `web/static/favicon.svg` was added in `c2c2936` to stop `/favicon.ico` 404ing
+— a console-hygiene fix, never a design brief — and the body path was traced wrong. It ran
+`M9 10 → right 10 → 180° arc of r=4 bulging right → down 1 → down 4 → left 3 → up 4 → close`,
+so the top edge ended in a right-hand bulge and the only protrusion pointed **down**. That is
+a "P" with a descender, or a flag. The handle was a separate thin filled ring floating beside
+it, which read as a bullet, not a handle.
+
+Nobody could have caught this in a test, and no test should: it is a drawing. It was caught by
+looking at it, which is the right instrument. Worth recording anyway, because the same trap is
+one keystroke away in any hand-written SVG path.
+
+**The fix.** The body is now a mug — a square-ish cylinder, rounded only at the bottom
+(`M5 8h16v13a4 4 0 0 1-4 4H9a4 4 0 0 1-4-4V8z`) — and the handle is a **stroked** open arc
+(`M22.2 11h1.3a4.6 4.6 0 0 1 0 9.2h-1.3`, `stroke-width` 2.8, round caps) rather than a
+hairline filled ring, so it survives being drawn 16 px wide. Same three palette colours as
+`app.css` (`#0f172a` tile, `#f8fafc` body, `#94a3b8` handle), same 32×32 viewBox, no
+dependency, still one SVG served from `/static/`.
+
+**Evidence.** Rendered with `rsvg-convert` at 256, 64, 32 and 16 px and read each: a mug at
+all four, legible at 16 px because the handle is a stroke. `web/static/README.md` needed no
+change — the embed globs `static/*.svg`, so the replacement is picked up with no code edit.
+`go test ./internal/web` green; the XML parses.
+
+**Deferred.** There is still no brand mark anywhere else (no logo on the sign-in page, no
+wordmark in the layout), and `requirements.md` does not ask for one. This fixes the drawing
+that exists rather than deciding the identity — that is an owner decision, not a defect.
