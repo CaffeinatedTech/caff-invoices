@@ -437,6 +437,14 @@ type transactionRow struct {
 	CanExpense bool
 	// SuggestedAmount is the amount a match form pre-fills with: what is left of the line.
 	SuggestedAmount string
+	// NextLineID is the line the screen should put the keyboard on after this one is
+	// matched: the next credit that still has room (Q2). Zero means there is none, and the
+	// form omits the field rather than posting a zero the handler has to special-case.
+	NextLineID int64
+	// KeyboardTarget marks the one line whose amount field takes focus on load, so the
+	// flow "type an amount, press Enter, advance" needs no mouse and no pointer. It is
+	// rendered as `autofocus` on that line's amount input.
+	KeyboardTarget bool
 }
 
 // matchRow is one existing link on a line, with the form that removes it.
@@ -528,6 +536,15 @@ func (s *Server) handleMatch(w http.ResponseWriter, r *http.Request) {
 	for i := range model.Others {
 		s.fillLineDetail(ctx, &model.Others[i], model.CSRF)
 	}
+	// Q2: wire each matchable line to the next one and pick the line that takes focus.
+	// Business lines come first on the screen, so the walk follows the rendered order — a
+	// "next" that points at a line further up would send the caret backwards, which is
+	// worse than not moving it.
+	//
+	// ?focus=<id> is how a completed match hands the caret on: the previous line is now
+	// done, so without it every match would send the owner back to the top of the list.
+	focusID, _ := strconv.ParseInt(strings.TrimSpace(q.Get("focus")), 10, 64)
+	s.wireKeyboardMatching(&model, focusID)
 
 	switch q.Get("msg") {
 	case "business":
@@ -543,6 +560,55 @@ func (s *Server) handleMatch(w http.ResponseWriter, r *http.Request) {
 		model.Error = e
 	}
 	s.renderPage(w, r, "match.html", http.StatusOK, model)
+}
+
+// wireKeyboardMatching makes F7.7's/Q2's keyboard flow possible: each matchable line
+// carries the id of the next one, and one line takes focus on load — the line named by
+// focusID if it is still a candidate, otherwise the first one.
+//
+// The flow is "type an amount, press Enter, advance". Enter submits the form; the handler
+// then redirects back to this screen with that line's successor focused, which is why the
+// handler needs the `next` field rather than the screen needing to remember anything. No
+// script is involved in the submit path, so it works with JavaScript off — Q1 — and the
+// only client-side behaviour is a focus move, which is an enhancement.
+//
+// A line is a candidate when it can still be matched (a credit with room left). Lines that
+// are done, or that are debits, are skipped: advancing onto a line with nothing to type
+// would be a dead stop in the middle of a batch.
+func (s *Server) wireKeyboardMatching(model *matchPage, focusID int64) {
+	// Business lines render above the others, so the visual order is Business then Others.
+	all := make([]*transactionRow, 0, len(model.Business)+len(model.Others))
+	for i := range model.Business {
+		all = append(all, &model.Business[i])
+	}
+	for i := range model.Others {
+		all = append(all, &model.Others[i])
+	}
+
+	var candidates []*transactionRow
+	for _, row := range all {
+		if row.CanMatch {
+			candidates = append(candidates, row)
+		}
+	}
+	for i, row := range candidates {
+		if i+1 < len(candidates) {
+			row.NextLineID = candidates[i+1].ID
+		}
+	}
+	// Prefer the requested line, but only if it is still a candidate: after a match it is
+	// not, and focusing a line with nothing to type would be a dead stop.
+	if focusID != 0 {
+		for _, row := range candidates {
+			if row.ID == focusID {
+				row.KeyboardTarget = true
+				return
+			}
+		}
+	}
+	if len(candidates) > 0 {
+		candidates[0].KeyboardTarget = true
+	}
 }
 
 // fillLineDetail adds the links and suggestions one line needs to be actionable.
@@ -657,7 +723,11 @@ func (s *Server) handleMatchPayment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	s.redirectMatch(w, r, "matched", "")
+	// Q2: carry on to the next line that still has room, so the flow is "type, Enter,
+	// advance" rather than "type, Enter, find the next field with the mouse". The id comes
+	// from the form the screen rendered; an absent or stale one simply lands on the top of
+	// the list, which is a usable place to be.
+	s.redirectMatchNext(w, r, "matched", "", r.FormValue("next"))
 }
 
 // handleMarkBusiness classifies selected lines in bulk (F7.6.3).
@@ -730,12 +800,20 @@ func (s *Server) handleUnmatch(w http.ResponseWriter, r *http.Request) {
 // redirectMatch sends back to the matching list with an error, rather than a 500 for a
 // recoverable input problem.
 func (s *Server) redirectMatch(w http.ResponseWriter, r *http.Request, msg, errMsg string) {
+	s.redirectMatchNext(w, r, msg, errMsg, "")
+}
+
+// redirectMatchNext is redirectMatch plus the line to focus on arrival (Q2).
+func (s *Server) redirectMatchNext(w http.ResponseWriter, r *http.Request, msg, errMsg, focus string) {
 	q := r.URL.Query()
 	if msg != "" {
 		q.Set("msg", msg)
 	}
 	if errMsg != "" {
 		q.Set("err", errMsg)
+	}
+	if focus != "" {
+		q.Set("focus", focus)
 	}
 	target := "/statements/match"
 	if len(q) > 0 {

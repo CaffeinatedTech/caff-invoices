@@ -173,6 +173,12 @@ func (s *Server) handleCustomerCreate(w http.ResponseWriter, r *http.Request) {
 			if termsErr != "" {
 				form.Errors["payment_terms_days"] = termsErr
 			}
+			// F2.5's advisory duplicate warning. It lives on the re-render because that is
+			// when the owner is looking at what they typed: the store's DuplicateNames was
+			// written and tested at M4 but never called by a handler, so customerForm.Duplicates
+			// was always nil and the template's warning block could not render. Warning, not a
+			// block — two customers may legitimately share a name.
+			form.Duplicates = s.duplicateCustomers(r, in.Name, 0)
 			// Q5, and the acceptance criterion: the same form, values preserved, 422.
 			s.renderPage(w, r, "customer_form.html", http.StatusUnprocessableEntity, form)
 			return
@@ -213,6 +219,23 @@ func (s *Server) handleCustomerEdit(w http.ResponseWriter, r *http.Request) {
 		Errors: map[string]string{},
 	}
 	s.renderPage(w, r, "customer_form.html", http.StatusOK, form)
+}
+
+// duplicateCustomers returns the advisory exact-name matches for a name (F2.5).
+//
+// A lookup failure is logged and returns nothing rather than failing the form: the warning is
+// advisory, and refusing to render a customer because a convenience query failed would be a
+// worse trade than losing the warning.
+func (s *Server) duplicateCustomers(r *http.Request, name string, excludeID int64) []store.Customer {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	dupes, err := store.DuplicateNames(r.Context(), s.st.DB(), name, excludeID)
+	if err != nil {
+		s.logger.WarnContext(r.Context(), "check for duplicate customers", "err", err)
+		return nil
+	}
+	return dupes
 }
 
 // inputFromCustomer maps a stored customer back to the form's shape.
@@ -269,6 +292,8 @@ func (s *Server) handleCustomerUpdate(w http.ResponseWriter, r *http.Request) {
 			if termsErr != "" {
 				form.Errors["payment_terms_days"] = termsErr
 			}
+			// F2.5, excluding the row being edited so it does not warn about itself.
+			form.Duplicates = s.duplicateCustomers(r, in.Name, id)
 			s.renderPage(w, r, "customer_form.html", http.StatusUnprocessableEntity, form)
 			return
 		}
