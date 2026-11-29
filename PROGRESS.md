@@ -2810,3 +2810,28 @@ openssl rand -hex 32
   that gap and `TestReportCSVMatchesThePage` asserts the two artifacts agree.
 - **`govulncheck` reads the module cache and the Go vulnerability database**; it needs network
   on a cold cache. It is clean against this tree's pinned versions today.
+
+### M13 review outcome: OK with notes, four findings, all closed
+
+`docs/reviews/M13-hardening.md` — a whole-surface pass (not a diff), 19 mutations (17 killed),
+three drills run, a live authenticated probe. Verdict **OK with notes**: the security surface
+(auth gate, CSRF, uploads, secrets, SQL, money) survived everything, and the weak spots were
+the ones this project already knows how to pin.
+
+- **F1 (P1) — a 100 KB `?q=` was an unhandled 500 on `/customers` and `/vendors.** `MaxSearchLen`
+  and its check lived in one file and three of the five list screens used it; the other two
+  reached SQLite, got `LIKE or GLOB pattern too complex`, and logged at ERROR for user input.
+  Fixed by hoisting the check into one `store.CheckSearchLen` that all five call, plus the
+  `ValidationError` → flash mapping the two handlers were missing. Verified live: 100 KB now
+  returns 200 with "Search must be 200 characters or fewer."
+- **F2 (P2, surviving mutant) — the CSV-cents test checked only the amount pair, never the GST
+  pair,** so a formatted figure in a vendor `gst_cents` cell survived. The exact defect the test
+  exists for. Fixture now seeds a vendor expense and both pairs are checked; the mutation fails.
+- **F3 (P2) — the static handler's path guard, tested directly, still does not change the
+  outcome**: `fs.Sub` refuses `..` on its own. The guard is kept and its comment now says it is
+  defence in depth rather than the thing that stops traversal. That is the honest result of
+  trying to pin it and failing.
+- **F4 (P2)** — two comments described the sequence rollback in opposite terms. Fixed.
+
+**M13 is closed for everything provable locally.** The deploy half is the handover checklist
+above, every item `PENDING OWNER`.

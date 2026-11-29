@@ -950,6 +950,10 @@ or a network path to StorJ.** Those are executed by the owner later using
 - [x] Handover checklist in `PROGRESS.md` § "M13 — handover checklist", one concrete command
   per remaining step.
 
+- [x] Review executed: `docs/reviews/M13-hardening.md`, a whole-surface pass. **OK with notes**:
+  one P1 (a 100 KB search was an unhandled 500 on `/customers` and `/vendors` — the length
+  bound lived in three of five list screens) and three P2s, all fixed and mutation-verified.
+
 **Explicitly NOT verified here (recorded as pending, never as done)**
 - `docker build`, image size, non-root and no-shell assertions at runtime.
 - Registry push, multi-arch image manifest.
