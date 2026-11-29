@@ -210,7 +210,7 @@ func scanRecurring(row rowScanner) (RecurringTemplate, error) {
 // loadTemplateLines reads a template's lines in line order.
 func loadTemplateLines(ctx context.Context, q execer, templateID int64) ([]InvoiceLine, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT id, line_no, description, quantity_milli, unit_price_cents, gst_treatment
+		`SELECT id, line_no, item_code, description, quantity_milli, unit_price_cents, gst_treatment
 		   FROM recurring_invoice_lines WHERE recurring_invoice_id = ? ORDER BY line_no`,
 		templateID)
 	if err != nil {
@@ -221,13 +221,15 @@ func loadTemplateLines(ctx context.Context, q execer, templateID int64) ([]Invoi
 	var out []InvoiceLine
 	for rows.Next() {
 		var (
-			l       InvoiceLine
-			treat   string
-			qty, pr int64
+			l        InvoiceLine
+			itemCode sql.NullString
+			treat    string
+			qty, pr  int64
 		)
-		if err := rows.Scan(&l.ID, &l.LineNo, &l.Description, &qty, &pr, &treat); err != nil {
+		if err := rows.Scan(&l.ID, &l.LineNo, &itemCode, &l.Description, &qty, &pr, &treat); err != nil {
 			return nil, fmt.Errorf("store: scan template line: %w", err)
 		}
+		l.ItemCode = itemCode.String
 		l.Quantity, l.UnitPrice = money.QuantityMilli(qty), money.Cents(pr)
 		l.Treatment = invoice.Treatment(treat)
 		total, err := l.invoiceLine().Total()
@@ -341,9 +343,9 @@ func insertTemplateLines(ctx context.Context, ex execer, templateID int64, lines
 	for i, l := range lines {
 		if _, err := ex.ExecContext(ctx,
 			`INSERT INTO recurring_invoice_lines
-			   (recurring_invoice_id, line_no, description, quantity_milli, unit_price_cents, gst_treatment)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-			templateID, i+1, l.Description, int64(l.Quantity), int64(l.UnitPrice), string(l.Treatment)); err != nil {
+			   (recurring_invoice_id, line_no, item_code, description, quantity_milli, unit_price_cents, gst_treatment)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			templateID, i+1, orNull(strings.TrimSpace(l.ItemCode)), l.Description, int64(l.Quantity), int64(l.UnitPrice), string(l.Treatment)); err != nil {
 			return fmt.Errorf("store: insert template line %d: %w", i+1, err)
 		}
 	}
@@ -720,7 +722,7 @@ func insertGeneratedInvoice(ctx context.Context, ex execer, tmpl RecurringTempla
 	lines := make([]InvoiceLineInput, 0, len(tmpl.Lines))
 	for _, l := range tmpl.Lines {
 		lines = append(lines, InvoiceLineInput{
-			Description: l.Description, Quantity: l.Quantity,
+			ItemCode: l.ItemCode, Description: l.Description, Quantity: l.Quantity,
 			UnitPrice: l.UnitPrice, Treatment: l.Treatment,
 		})
 	}

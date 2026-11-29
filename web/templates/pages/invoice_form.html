@@ -4,6 +4,8 @@
     <h1 class="text-2xl font-semibold tracking-tight">{{if .IsEdit}}Edit draft{{else}}New invoice{{end}}</h1>
     <a class="text-sm text-slate-600 underline underline-offset-4" href="/invoices">Back to invoices</a>
   </div>
+  {{template "flash" .}}
+
   <p class="mt-1 text-sm text-slate-600">
     A draft has no number. The number is allocated the moment you issue it, and after
     that the amounts cannot be changed.
@@ -39,6 +41,59 @@
     </div>
 
     {{template "invoice_lines_editor" .}}
+
+    {{/* Adding an item without losing the draft (M15, F3a.4).
+         A <details> rather than a modal: it opens and closes natively, is keyboard
+         accessible, and needs no script and no dialog component — the owner offered
+         "a modal or expand a section", and this is the second, which costs nothing.
+
+         The controls are part of the *invoice* form, not a form of their own. A nested
+         <form> is invalid HTML (the parser drops it) and, worse, a nested submit would post
+         only the expander's fields — losing the customer, the dates and every line. So the
+         Add-item button carries formaction, exactly like "Add a line" above, and the whole
+         editor travels with it. Nothing is saved as an invoice: the handler returns the same
+         editor with the new code filled into a row. */}}
+  <details class="mt-3 rounded-lg border border-slate-200 bg-white" {{if .NewItem.Errors}}open{{end}}>
+    <summary class="cursor-pointer px-4 py-2 text-sm font-medium text-slate-700">
+      Add a new item to the catalogue
+    </summary>
+    <div class="border-t border-slate-200 px-4 py-3">
+      <p class="text-xs text-slate-500">
+        Use this when a code you need is not in the list. It is added to the catalogue and
+        filled into a line here; the invoice itself is still saved with the button at the
+        bottom.
+      </p>
+      <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <input type="hidden" name="next_line" value="{{.NextLine}}">
+        <div>
+          <label for="f_new_item_code" class="block text-sm font-medium">Item code</label>
+          <input id="f_new_item_code" name="new_item_code" value="{{.NewItem.Code}}" maxlength="60"
+                 class="mt-1 block w-full rounded-md border px-2 py-1 font-mono text-sm {{if index .NewItem.Errors "code"}}border-red-500{{else}}border-slate-300{{end}}">
+          {{with index .NewItem.Errors "code"}}<p class="mt-1 text-xs text-red-700" role="alert">{{.}}</p>{{end}}
+        </div>
+        <div class="sm:col-span-2">
+          <label for="f_new_item_description" class="block text-sm font-medium">Description</label>
+          <input id="f_new_item_description" name="new_item_description" value="{{.NewItem.Description}}" maxlength="500"
+                 class="mt-1 block w-full rounded-md border px-2 py-1 text-sm {{if index .NewItem.Errors "description"}}border-red-500{{else}}border-slate-300{{end}}">
+          {{with index .NewItem.Errors "description"}}<p class="mt-1 text-xs text-red-700" role="alert">{{.}}</p>{{end}}
+        </div>
+        <div>
+          <label for="f_new_item_unit_price" class="block text-sm font-medium">Unit price</label>
+          <input id="f_new_item_unit_price" name="new_item_unit_price" value="{{.NewItem.UnitPrice}}" inputmode="decimal"
+                 class="mt-1 block w-full rounded-md border px-2 py-1 text-sm tabular-nums {{if index .NewItem.Errors "unit_price"}}border-red-500{{else}}border-slate-300{{end}}">
+          {{with index .NewItem.Errors "unit_price"}}<p class="mt-1 text-xs text-red-700" role="alert">{{.}}</p>{{end}}
+        </div>
+        <div class="flex items-end">
+          {{/* formnovalidate: the expander's fields are optional for the invoice's own save,
+               so the browser must not refuse to submit the draft because they are blank. */}}
+          <button type="submit" formaction="/invoices/item" formmethod="post" formnovalidate
+                  class="rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100">
+            Add item
+          </button>
+        </div>
+      </div>
+    </div>
+  </details>
 
     {{template "field" (dict "name" "notes" "label" "Notes" "type" "textarea" "value" .Notes "error" (index .Errors "notes") "rows" 3 "hint" "Printed on the invoice.")}}
 
@@ -79,10 +134,25 @@
   <p class="mt-2 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900" role="alert">{{.}}</p>
   {{end}}
 
-  <div class="mt-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+  {{/* One datalist for every row: the browser attaches it by id, so a list per row would
+       be the same content repeated. The values are the codes; the labels show the
+       description and price so the list is readable, which is what a datalist's
+       label attribute is for. */}}
+  <datalist id="item-codes">
+    {{range .Items}}<option value="{{.Code}}" label="{{.Description}} — {{.UnitPrice.Format}}"></option>{{end}}
+  </datalist>
+
+  {{/* relative: the sr-only <label>s inside the rows are position:absolute, and without a
+       positioned ancestor they resolve against the viewport — so at 375px they widened the
+       document to the table's full width and the whole page scrolled sideways, while the
+       table itself sat inside overflow-x-auto and did not. Measured at 375x812: scrollWidth
+       514 vs clientWidth 375, and removing the sr-only labels dropped it back to 375. The
+       wrapper is already the table's scroll container, so it is the right containing block. */}}
+  <div class="relative mt-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
     <table class="min-w-full text-sm">
       <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
         <tr>
+          <th class="px-3 py-2 font-medium">Item</th>
           <th class="px-3 py-2 font-medium">Description</th>
           <th class="px-3 py-2 font-medium">Qty</th>
           <th class="px-3 py-2 font-medium">Unit price</th>
@@ -94,6 +164,18 @@
         {{range .Lines}}
         {{$row := .}}
         <tr>
+          <td class="px-3 py-2">
+            <label class="sr-only" for="f_line_{{.Index}}_item_code">Item code</label>
+            {{/* list= is the picker; data-item-code is what the autofill listens for. Both
+                 work with JavaScript off: the datalist is drawn by the browser, and a posted
+                 code with no description is filled in on the server. */}}
+            <input id="f_line_{{.Index}}_item_code" name="line_item_code" value="{{.ItemCode}}"
+                   list="item-codes" autocomplete="off" placeholder="Code"
+                   data-item-code="1"
+                   {{if index $row.RowFields "item_code"}}aria-invalid="true" aria-describedby="f_line_{{.Index}}_item_code_err"{{end}}
+                   class="block w-28 rounded-md border border-slate-300 px-2 py-1 font-mono text-sm">
+            {{with index $row.RowFields "item_code"}}<p id="f_line_{{$row.Index}}_item_code_err" class="mt-1 text-xs text-red-700" role="alert">{{.}}</p>{{end}}
+          </td>
           <td class="px-3 py-2">
             <label class="sr-only" for="f_line_{{.Index}}_description">Description</label>
             <input id="f_line_{{.Index}}_description" name="line_description" value="{{.Description}}"

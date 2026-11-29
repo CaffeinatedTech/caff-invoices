@@ -89,6 +89,7 @@ func TestMigrateFromEmptyReachesLatest(t *testing.T) {
 		"invoice_lines",
 		"invoice_sequences",
 		"invoices",
+		"items",
 		"login_attempts",
 		"payments",
 		"receipt_blobs",

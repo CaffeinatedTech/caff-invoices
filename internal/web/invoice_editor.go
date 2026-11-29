@@ -15,6 +15,7 @@ package web
 // and if one is posted it is ignored, because nothing here reads it.
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -46,6 +47,16 @@ type invoiceEditor struct {
 	Customers []store.Customer
 	// Customer is the selected customer, so the detail panel can show their terms.
 	Customer store.Customer
+	// Items is the catalogue picker (F3a): active items only. It feeds the datalist on
+	// every row, so a code can be typed or browsed without a second screen.
+	Items []store.Item
+	// NewItem is the "add a new item" expander's form, pre-filled by the quick-create
+	// round trip when it refuses so the owner does not retype what they just entered.
+	NewItem itemForm
+	// NextLine is the index a newly created item's code goes into, sent with the
+	// quick-create form and echoed back, so the round trip fills the row the owner was
+	// working on rather than the last one.
+	NextLine int
 
 	// Errors maps a field name to its message.
 	Errors  map[string]string
@@ -71,6 +82,9 @@ type invoiceEditor struct {
 
 // lineRow is one line of the editor, as a form row.
 type lineRow struct {
+	// ItemCode is the catalogue code for this row, optional (F4.2b). It is the value the
+	// datalist completes and the key the autofill listens for.
+	ItemCode    string
 	Description string
 	Quantity    string
 	UnitPrice   string
@@ -85,6 +99,11 @@ type lineRow struct {
 	// "That is not a quantity", and the template cannot index a map with a
 	// computed key without a function.
 	RowError string
+	// RowFields carries the per-field messages for a row that has more than one field
+	// capable of being refused, so the item-code error can sit under the item code rather
+	// than under the description. RowError stays for the single-message case because two
+	// forms already render it.
+	RowFields map[string]string
 }
 
 // editorTotals are the formatted figures the editor shows.
@@ -166,6 +185,7 @@ func (s *Server) editorFromInvoice(r *http.Request, inv store.Invoice) invoiceEd
 	}
 	for i, l := range inv.Lines {
 		model.Lines = append(model.Lines, lineRow{
+			ItemCode:    l.ItemCode,
 			Description: l.Description,
 			Quantity:    l.Quantity.Format(),
 			UnitPrice:   l.UnitPrice.Format(),
@@ -216,7 +236,12 @@ func (s *Server) editorInput(r *http.Request) (store.InvoiceDraftInput, invoiceE
 		extraRows = 1
 	}
 
-	rows, lines, invalid := parseLineRows(r, model.Errors)
+	// The catalogue lookup is passed here and only here: an invoice is where a code is
+	// meant to fill in a description and a price (the JavaScript-off path), while a
+	// recurring template's rows are edited wholesale and must stay as typed.
+	rows, lines, invalid := parseLineRowsWith(r, model.Errors, func(ctx context.Context, code string) (store.Item, error) {
+		return store.FindItem(ctx, s.st.DB(), code)
+	})
 	model.Lines = append(model.Lines, rows...)
 	in.Lines = append(in.Lines, lines...)
 	if invalid {
@@ -227,6 +252,12 @@ func (s *Server) editorInput(r *http.Request) (store.InvoiceDraftInput, invoiceE
 	}
 	if len(model.Lines) == 0 {
 		model.Lines = []lineRow{blankLine(0)}
+	}
+	// The add-item expander's target row defaults to a fresh line: the owner is normally
+	// adding an item precisely because the row they are on has nothing they want in it.
+	model.NextLine = len(model.Lines) - 1
+	if model.NextLine < 0 {
+		model.NextLine = 0
 	}
 	model.CanIssue = len(in.Lines) > 0 && in.CustomerID > 0
 	model.Number = "" // a draft has no number; an issued invoice never reaches the editor
@@ -247,12 +278,19 @@ func resolveRowErrors(model *invoiceEditor) {
 func resolveRowErrorsForRows(rows []lineRow, errors map[string]string) {
 	for i := range rows {
 		n := rows[i].Index + 1
-		for _, suffix := range []string{"description", "quantity", "unit_price", "treatment"} {
+		// One map per row, built from the field-name convention, so a template can put a
+		// message under the input it belongs to (the item code and the description are two
+		// different cells in the same row).
+		fields := map[string]string{}
+		for _, suffix := range []string{"item_code", "description", "quantity", "unit_price", "treatment"} {
 			if msg, ok := errors[fmt.Sprintf("line_%d_%s", n, suffix)]; ok {
-				rows[i].RowError = msg
-				break
+				fields[suffix] = msg
+				if rows[i].RowError == "" {
+					rows[i].RowError = msg
+				}
 			}
 		}
+		rows[i].RowFields = fields
 	}
 }
 
@@ -347,13 +385,35 @@ func parseFormDate(s string) (time.Time, error) {
 // save. Appending the zero value was a real defect (found by the M5 review): a mis-typed
 // price became a legal $0.00 line and could be issued. money.Parse refuses the value; the
 // only correct response to a refusal is to stop.
+// findItemFunc is the lookup parseLineRows uses to fill a row from a code. It is a func
+// value rather than a direct store call so a test can drive the JavaScript-off fallback
+// without a database; production passes the store.
+type findItemFunc func(ctx context.Context, code string) (store.Item, error)
+
+// parseLineRows parses the posted rows with no catalogue lookup: a code is kept as typed
+// and nothing is filled in. It is the signature the recurring-template form keeps, because
+// a template's rows are edited wholesale and a filled-in description that the owner did not
+// type would be a surprise on every later invoice.
 func parseLineRows(r *http.Request, errors map[string]string) (rows []lineRow, lines []store.InvoiceLineInput, invalid bool) {
+	return parseLineRowsWith(r, errors, nil)
+}
+
+func parseLineRowsWith(r *http.Request, errors map[string]string, find findItemFunc) (rows []lineRow, lines []store.InvoiceLineInput, invalid bool) {
+	codes := r.Form["line_item_code"]
 	descriptions := r.Form["line_description"]
 	quantities := r.Form["line_quantity"]
 	prices := r.Form["line_unit_price"]
 	treatments := r.Form["line_treatment"]
-	for i := range descriptions {
+	// A browser omits trailing empty inputs, and the code column is first — so a form with
+	// no items at all posts no line_item_code key and the loop must key off the count that
+	// is always present. Descriptions and quantities are required fields; codes are not.
+	n := len(descriptions)
+	if len(codes) > n {
+		n = len(codes)
+	}
+	for i := 0; i < n; i++ {
 		row := lineRow{Index: i}
+		row.ItemCode = strings.TrimSpace(at(codes, i))
 		row.Description = at(descriptions, i)
 		row.Quantity = at(quantities, i)
 		row.UnitPrice = at(prices, i)
@@ -362,12 +422,34 @@ func parseLineRows(r *http.Request, errors map[string]string) (rows []lineRow, l
 			row.Treatment = string(invoice.TreatmentGST)
 		}
 		row.Treatments = treatmentOptions(row.Treatment)
+
+		// The JavaScript-off path for picking an item: a code with no description or price
+		// fills them from the catalogue. Doing this on the server is not a nicety — without
+		// it, a code and nothing else would be stored as an empty line, or refused, and the
+		// owner would see no reason why.
+		//
+		// A code that is NOT in the catalogue is kept as typed: a line may legitimately
+		// carry a code from another system, and refusing it would make a migration
+		// impossible. Only an existing entry fills anything in.
+		if find != nil && row.ItemCode != "" &&
+			strings.TrimSpace(row.Description) == "" && strings.TrimSpace(row.UnitPrice) == "" {
+			if it, err := find(r.Context(), row.ItemCode); err == nil {
+				row.Description = it.Description
+				row.UnitPrice = it.UnitPrice.FormatInput()
+			}
+		}
+
 		rows = append(rows, row)
 
-		if strings.TrimSpace(row.Description) == "" && strings.TrimSpace(row.UnitPrice) == "" {
+		if strings.TrimSpace(row.Description) == "" && strings.TrimSpace(row.UnitPrice) == "" &&
+			strings.TrimSpace(row.ItemCode) == "" {
 			continue // a blank row the user added and left alone
 		}
-		line := store.InvoiceLineInput{Description: row.Description, Treatment: invoice.Treatment(row.Treatment)}
+		line := store.InvoiceLineInput{
+			ItemCode:    row.ItemCode,
+			Description: row.Description,
+			Treatment:   invoice.Treatment(row.Treatment),
+		}
 		parsed := true
 		if q, err := money.ParseQuantity(row.Quantity); err == nil {
 			line.Quantity = q

@@ -46,6 +46,7 @@ func Render(inv store.Invoice, id Identity, gstRegistered bool) ([]byte, string,
 	lines := make([]pdf.Line, 0, len(inv.Lines))
 	for _, l := range inv.Lines {
 		lines = append(lines, pdf.Line{
+			ItemCode:    l.ItemCode,
 			Description: l.Description,
 			Quantity:    l.Quantity,
 			UnitPrice:   l.UnitPrice,

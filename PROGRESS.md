@@ -3105,3 +3105,101 @@ production code, 16 ADRs, 15 adversarial reviews, 7 direct dependencies (audited
 
 If the goal is to ship: the next action is the owner's — work down `docs/runbooks/deployment.md`
 § E through § I, which is the handover checklist above.
+
+---
+
+## M15 — item codes on invoice lines (owner feedback, 2026-11-29)
+
+The owner tested the product by hand and asked for one thing on New Invoice: "I want line
+items to have a product code, like a SKU. InvoiceNinja calls it 'item', as well as the
+description. I should be able to type in the item field and it shows a list of available
+items, or allows me to add a new one, that should show a modal or expand a section with a
+form asking for item, description, unit price."
+
+Planned first in `docs/plan-line-items-m15.md` (kept, because the reasoning is worth more
+than the diff). Built as a new milestone rather than folded into M14, whose review box
+stays open and unaffected.
+
+**The decision that shaped everything (ADR-018).** `invoice_lines.item_code` is a **text
+snapshot**, not a FK to `items`. An issued invoice is immutable (F4.7); a FK would make a
+legal document's contents a function of a mutable catalogue. So:
+
+- the catalogue price is a *default* — the line's own price is what is charged, and nothing
+  in the totals path reads `items`;
+- renaming a code **propagates** to the lines and templates that carry it, in the same
+  transaction — a label, never an amount; a document naming a code the catalogue no longer
+  has is unfindable;
+- deleting is refused while any line or template uses the code, via an `items_in_use` view
+  that unions both tables so the guard cannot be written for invoices and forgotten for
+  templates; archiving is the ordinary removal path;
+- a code that is *not* in the catalogue is legal on a line, because that is what a
+  migration from another system looks like.
+
+**What landed.** Migration `0007_items_v7.sql` (`items`, `items_in_use`, nullable
+`item_code` on `invoice_lines` and `recurring_invoice_lines`); `internal/store/item.go`
+(create/update-with-propagation/archive/unarchive/delete-while-unused, case-insensitive
+uniqueness, bounded search); the code carried through create → read → issue → generated
+recurring invoice → `invoicedoc` → PDF, with an `ITEM` column that appears only when a line
+has a code (`GeneratorVersion` 1 → 2, fixture regenerated); `/items` list/new/edit screens
+and the nav entry; the invoice editor's item column, `datalist` picker, and add-item
+expander; the server-side fill for the JavaScript-off path; `app.js` autofill; the same
+column on the recurring form.
+
+**Two bugs found while doing it, both by looking rather than by testing:**
+
+1. *The add-item form could not work as a nested `<form>`.* A nested form is invalid HTML
+   (the parser drops it) and — worse — would have posted only the expander's own fields,
+   losing the customer, the dates and every line. It is now part of the invoice form with
+   `formaction="/invoices/item"`, the same shape as "Add a line". A handler test would
+   never have caught this, because a handler test posts to the handler.
+2. *The page scrolled sideways at 375 px, and had done since M5.* `label.sr-only` is
+   `position: absolute`; inside a `overflow-x-auto` table wrapper with no positioned
+   ancestor it resolves against the viewport, so the labels widened the *document* to the
+   table's full width (measured: `scrollWidth` 514 vs `clientWidth` 375) while the table
+   itself scrolled correctly inside its wrapper. Removing the labels dropped the document
+   back to 375, which identified it. Fixed by making the existing scroll wrappers
+   `relative` — in all six templates that have both, not just the one I found it in. The
+   new Item column is what made it visible: it widened the table enough to notice.
+
+**Evidence.**
+
+```
+go build ./... / go vet ./... / gofmt -l .        ✓ clean
+go test ./...                                     ✓ 12 packages, offline (web ~27s)
+make check (fmt, css-check, vet, build, test)     ✓; css-check 192 classes, 4 print rules
+```
+
+New tests, by package: store (code stored and read back, NULL when absent,
+case-insensitive uniqueness, validation field names, rename propagates and leaves the
+price alone, rename is case-insensitive, delete refused while used, delete allowed when
+unused, archive leaves the line alone, bounded search, code survives issuing, generated
+recurring invoice keeps the template's code); money (`FormatInput` round-trips through
+`Parse`, no `$` or grouping); PDF (`ITEM` column present only when used, a code changes the
+bytes); web (picker rendered on the editor and the recurring form, a bare code is filled
+from the catalogue, an unknown code is kept, the add-item round trip fills a row without
+losing the typed line and saves no invoice, a duplicate is explained and fills from the
+existing entry, every new route refuses without a session and without CSRF, CRUD through
+the form with a mis-typed price as a 422).
+
+**Browser pass** (real Chrome, dev database migrated v6 → v7): the editor at 375 px and
+1440 px (no sideways scroll, 44 px touch targets, table scrolls in its wrapper); the
+datalist populated; typing a code with the wrong case filled description and price; the
+add-item expander submitted and returned with `Item BLT-03 added to the catalogue and
+filled into the line.` and the code in a new row; the detail page's Item column; the items
+list at both widths; the item edit page showing Delete disabled because the code is in use;
+and an issued invoice PDF with:
+
+```
+ITEM              DESCRIPTION                                        QTY      UNIT PRICE      AMOUNT
+GATE-01           Gate frame, hot-dip galvanised          1        $110.00         $110.00
+                  On-site welding                         2         $95.00         $190.00
+```
+
+**Also fixed unasked, because it was in the way:** `web/templates/pages/match.html`
+carried three class names (`q2-here`, `q2-form` twice) with no rule in `app.css`, which
+made `make css-check` fail on the tree before this work started. They were vestigial —
+nothing reads them, no CSS referenced them — so they were removed.
+
+**Deferred, deliberately:** stock levels, units of measure, per-customer pricing, item
+categories, and an item picker on the expense form (expenses record a total and a GST
+amount, not lines, so a code has nothing to attach to). Nothing asked for them.

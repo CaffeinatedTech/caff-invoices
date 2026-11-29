@@ -41,6 +41,22 @@ func (c Cents) FormatSigned() string {
 	return "+" + c.Format()
 }
 
+// FormatInput renders the amount as a form value: plain "110.00", with a leading
+// "-" for a credit and no currency symbol or thousands separators.
+//
+// It exists because Format is what a document prints and Parse is what a form accepts,
+// and a value rendered back into an <input> should be the plainest spelling of itself
+// rather than one the parser merely tolerates. Zero is "0.00", never "": in a price
+// field a zero is a statement (this item is free) where a blank reads as "not filled in".
+func (c Cents) FormatInput() string {
+	mag, frac := splitCents(c)
+	s := strconv.FormatUint(mag, 10) + "." + frac
+	if c < 0 {
+		return "-" + s
+	}
+	return s
+}
+
 // splitCents returns the whole dollars and the two cent digits of |c|. The
 // magnitude is computed in uint64 so that the most negative Cents still
 // formats: negating it in int64 would overflow.

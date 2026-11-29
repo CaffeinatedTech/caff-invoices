@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/phpdave11/gofpdf"
@@ -38,7 +39,11 @@ import (
 // a customer. Bump it whenever a render of the same invoice would differ.
 //
 // v1: the first layout. Two faces of DejaVu Sans Condensed, A4 portrait.
-const GeneratorVersion = 1
+// v2: an ITEM column, present only when a line carries an item code (M15). A
+// document with no codes renders exactly as v1 did, but the version is bumped
+// anyway: the renderer changed, and a stored v1 document must stay identifiable as
+// the older layout rather than being indistinguishable from a v2 with no codes.
+const GeneratorVersion = 2
 
 // Seller is the supplier identity printed at the top of the page (F9.4, F5a.3).
 // The ABN is always printed; it identifies the supplier whether or not it is
@@ -75,6 +80,11 @@ type Bank struct {
 // computed it; the renderer never re-derives it, so the number on the page is
 // the number the ledger holds.
 type Line struct {
+	// ItemCode is the catalogue code the line was written with, or empty (F4.2b).
+	// It is printed in its own column, and that column exists only when at least one
+	// line has a code — an owner who never uses items gets the document they had
+	// before, not a column of dashes.
+	ItemCode    string
 	Description string
 	Quantity    money.QuantityMilli
 	UnitPrice   money.Cents
@@ -360,13 +370,28 @@ const (
 	metaRowHeight = 13.0
 )
 
-// tableHeader prints the column captions and returns the y below them.
+// showsItems reports whether any line carries an item code, which is what decides
+// whether the ITEM column exists at all. It is a property of the document rather than a
+// caller-supplied flag so the column cannot disagree with the rows beneath it.
+func (d Document) showsItems() bool {
+	for _, l := range d.Lines {
+		if strings.TrimSpace(l.ItemCode) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// tableHeader prints the column captions.
 func (p *painter) tableHeader() {
 	w := p.columns()
 	p.pdf.SetFillColor(241, 245, 249)
 	p.pdf.SetTextColor(71, 85, 105)
 	p.pdf.SetFont(fontFamily, "B", 8)
 	p.pdf.SetX(marginLeft)
+	if w.item > 0 {
+		p.pdf.CellFormat(w.item, rowPad, "ITEM", "", 0, "L", true, 0, "")
+	}
 	p.pdf.CellFormat(w.desc, rowPad, "DESCRIPTION", "", 0, "L", true, 0, "")
 	p.pdf.CellFormat(w.qty, rowPad, "QTY", "", 0, "R", true, 0, "")
 	p.pdf.CellFormat(w.price, rowPad, "UNIT PRICE", "", 0, "R", true, 0, "")
@@ -374,7 +399,9 @@ func (p *painter) tableHeader() {
 }
 
 type colWidths struct {
-	desc, qty, price, amount float64
+	// item is zero when the document has no item codes, which is what makes the
+	// column conditionally present rather than a flag threaded through every cell.
+	item, desc, qty, price, amount float64
 }
 
 func (p *painter) columns() colWidths {
@@ -382,7 +409,11 @@ func (p *painter) columns() colWidths {
 	qty := 48.0
 	price := 88.0
 	amount := 92.0
-	return colWidths{desc: total - qty - price - amount, qty: qty, price: price, amount: amount}
+	item := 0.0
+	if p.doc.showsItems() {
+		item = 76.0
+	}
+	return colWidths{item: item, desc: total - item - qty - price - amount, qty: qty, price: price, amount: amount}
 }
 
 func (p *painter) table() {
@@ -403,6 +434,12 @@ func (p *painter) table() {
 		}
 		startY := p.pdf.GetY()
 		p.pdf.SetX(marginLeft)
+		// The code is one short token, so it is a single line on the row's first line
+		// rather than a wrapped cell: a wrapped code would move the description down and
+		// re-align the figures against the wrong row.
+		if w.item > 0 {
+			p.pdf.CellFormat(w.item, rowLineHeight, cleanText(line.ItemCode), "", 0, "L", false, 0, "")
+		}
 		// The description wraps; the figures are right-aligned on the first line.
 		p.pdf.MultiCell(w.desc, rowLineHeight, cleanText(line.Description), "", "L", false)
 		endY := p.pdf.GetY()

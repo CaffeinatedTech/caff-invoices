@@ -141,6 +141,40 @@ Recorded so they are not invented later:
 - **F3.2** Same archival and minimum-viable rules as customers. No invoices are issued
   to vendors; vendors only appear on expenses.
 
+### F3a — Items (product codes)
+
+Added 2026-11-29 after the owner tested the product by hand: invoice lines carry a
+product code, the way InvoiceNinja calls a line's "item" as well as its description.
+
+- **F3a.1** A catalogue entry is: **code** (required, unique ignoring case, at most 60
+  characters, no line breaks or tabs), **description** (required, at most 500
+  characters — the same bound as a line's), and a **default unit price** in integer
+  cents, which may be zero. Entries are archived, never deleted while a document uses
+  the code (F3a.5).
+- **F3a.2** **An invoice line may carry an item code.** It is optional: a line with no
+  code is complete. The code is stored **on the line**, as the string it was written
+  with, and is printed beside the description on the invoice PDF and on the invoice
+  detail page. The `ITEM` column appears on a document only when at least one line has a
+  code, so a business that does not use codes sees the document it always saw.
+- **F3a.3** The code on the line is a **snapshot, not a reference** (ADR-018). The
+  catalogue's price is a *default* for a new line, never something a total is computed
+  from: the line's own unit price is what is charged (F4.4). Renaming an entry's code
+  rewrites the code on the lines and templates that carry it, in the same transaction;
+  changing its price does not touch any line.
+- **F3a.4** The invoice editor offers the catalogue as a picker (a `datalist`), and
+  choosing a code fills the row's description and price **only when those fields are
+  empty**, so a description the owner typed is never overwritten. A code posted with no
+  description and no price is filled in on the server, so the flow completes with
+  JavaScript off. A code that is **not** in the catalogue is kept as typed: a line may
+  carry a code from a previous system.
+- **F3a.5** An entry can be created **from the invoice editor**, without leaving the
+  draft, and it is then filled into a line. It cannot be deleted while any invoice line
+  or recurring template carries its code; archiving is the ordinary removal path and
+  leaves every document unchanged. A recurring template's lines carry codes too, so a
+  generated invoice keeps them (F11.2).
+- **F3a.6** Deleting a code, archiving one, or creating one from the editor writes an
+  audit row (`entity = item`), like every other record change.
+
 ### F4 — Invoices
 
 - **F4.1** Fields: customer, invoice number, issue date, due date, line items, notes,
@@ -155,6 +189,9 @@ Recorded so they are not invented later:
   `1.5` hours is `1500`), never as a float — a `REAL` quantity times a price is a float in
   a money path, which F4.3 forbids. A quantity needing more than three decimal places is
   rejected at the boundary rather than rounded silently.
+- **F4.2b** A line may also carry an **item code** (F3a.2), an optional catalogue
+  label. It is a snapshot of what was written, not a foreign key, and the line's own
+  unit price remains the authority for the money (F3a.3, ADR-018).
 - **F4.3** Money is stored as **integer cents** in SQLite, never floats. All arithmetic
   happens in `int64` cents or `shopspring`-style decimal-free code we own. Rounding is
   half-up to the cent, applied at the documented point (per line, then summed) and

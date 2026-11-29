@@ -1336,3 +1336,43 @@ func TestCaughtUpPassesFindsAMultiPeriodBatch(t *testing.T) {
 		t.Errorf("To = %s, want %s", b.To.Format("2006-01-02"), want.Format("2006-01-02"))
 	}
 }
+
+// TestGeneratedInvoiceKeepsItsTemplatesItemCodes is F11.2 for the new column: a template's
+// lines are snapshotted at issue time, so a code on the template becomes a code on every
+// invoice it generates, and a later edit to the template does not reach back.
+func TestGeneratedInvoiceKeepsItsTemplatesItemCodes(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	now := sydDate(t, 2026, time.January, 1)
+
+	tmpl, err := CreateRecurringTemplate(ctx, db, now, RecurringInput{
+		CustomerID: cust,
+		Reference:  "Servicing",
+		Frequency:  invoice.FrequencyMonthly,
+		AnchorDay:  1,
+		Active:     true,
+		AutoSend:   false,
+		Lines: []InvoiceLineInput{{
+			ItemCode: "SVC-01", Description: "Quarterly servicing", Quantity: money.Qty(1),
+			UnitPrice: money.FromDollars(220), Treatment: invoice.TreatmentGST,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRecurringTemplate() error = %v", err)
+	}
+	generate(t, db, tmpl, now, &fakeSender{held: "test"})
+
+	var invoiceID int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT id FROM invoices WHERE recurring_template_id = ?`, tmpl).Scan(&invoiceID); err != nil {
+		t.Fatalf("read the generated invoice: %v", err)
+	}
+	inv, err := GetInvoice(ctx, db, invoiceID, true)
+	if err != nil {
+		t.Fatalf("GetInvoice() error = %v", err)
+	}
+	if got := inv.Lines[0].ItemCode; got != "SVC-01" {
+		t.Errorf("generated line ItemCode = %q, want SVC-01", got)
+	}
+}

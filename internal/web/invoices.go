@@ -189,6 +189,7 @@ func (s *Server) handleInvoiceNew(w http.ResponseWriter, r *http.Request) {
 	}
 	model := s.blankEditor(r, customerID)
 	s.loadPicker(r, &model)
+	model.Items = s.itemPicks(r)
 	s.finishEditor(&model)
 	s.renderPage(w, r, "invoice_form.html", http.StatusOK, model)
 }
@@ -201,6 +202,7 @@ func (s *Server) handleInvoiceCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	in, model := s.editorInput(r)
 	s.loadPicker(r, &model)
+	model.Items = s.itemPicks(r)
 
 	// A row that did not parse means the input list is not what the owner wrote,
 	// so saving it would store a document they never saw. Refused before any store
@@ -248,6 +250,7 @@ func (s *Server) handleInvoiceEdit(w http.ResponseWriter, r *http.Request) {
 
 	model := s.editorFromInvoice(r, inv)
 	s.loadPicker(r, &model)
+	model.Items = s.itemPicks(r)
 	s.finishEditor(&model)
 	s.renderPage(w, r, "invoice_form.html", http.StatusOK, model)
 }
@@ -283,6 +286,7 @@ func (s *Server) handleInvoiceUpdate(w http.ResponseWriter, r *http.Request) {
 	in, model := s.editorInput(r)
 	model.IsEdit, model.ID = true, id
 	s.loadPicker(r, &model)
+	model.Items = s.itemPicks(r)
 
 	if model.unsaveable() {
 		s.renderPage(w, r, "invoice_form.html", http.StatusUnprocessableEntity, model)
@@ -325,6 +329,7 @@ func (s *Server) renderEditorError(w http.ResponseWriter, r *http.Request, model
 	model.IssueDate = in.IssueDate.Format("2006-01-02")
 	model.DueDate = in.DueDate.Format("2006-01-02")
 	model.Notes = in.Notes
+	model.Items = s.itemPicks(r)
 	s.finishEditor(&model)
 	// After the store's message has been added, not before: the first version called
 	// this before the assignment above, so a refusal from the store (a line over the
@@ -347,6 +352,10 @@ func (s *Server) handleInvoiceTotals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, model := s.editorInput(r)
+	// The picker is re-sent with every recalculation: the lines table is swapped wholesale,
+	// so a datalist that only existed in the first render would vanish the first time a
+	// price changed.
+	model.Items = s.itemPicks(r)
 	s.renderPartial(w, r, "invoice_lines_editor", model)
 }
 
@@ -406,6 +415,9 @@ type invoiceDetailPage struct {
 	CanPay bool
 	// PaymentBlocked is the sentence explaining why it is not, or empty.
 	PaymentBlocked string
+	// ShowItemCodes is true when at least one line has one, so the column appears only on
+	// invoices that use it — the same rule the PDF follows (M15).
+	ShowItemCodes bool
 }
 
 // storedDocument is the view of one stored rendering. It carries the formatted
@@ -537,6 +549,12 @@ func (s *Server) invoiceDetailModel(r *http.Request, inv store.Invoice) invoiceD
 			AmountPaid:  inv.AmountPaid.Format(),
 			Outstanding: inv.Outstanding().Format(),
 		},
+	}
+	for _, l := range inv.Lines {
+		if l.ItemCode != "" {
+			model.ShowItemCodes = true
+			break
+		}
 	}
 	if inv.IsDraft() {
 		// The confirmation shows the number that will be allocated, so the promise

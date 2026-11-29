@@ -2,6 +2,7 @@ package money
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -165,5 +166,42 @@ func TestFromDollarsPanicsOnOverflow(t *testing.T) {
 			}()
 			_ = FromDollars(n)
 		}()
+	}
+}
+
+// TestFormatInputRoundTripsThroughParse pins the form-value format to the form parser, so a
+// price rendered into an <input> is always one Parse accepts and returns unchanged. The
+// interesting cases are the ones with grouping and a minus sign, where Format and FormatInput
+// deliberately differ.
+func TestFormatInputRoundTripsThroughParse(t *testing.T) {
+	cases := []struct {
+		cents Cents
+		want  string
+	}{
+		{0, "0.00"},
+		{1, "0.01"},
+		{99, "0.99"},
+		{100, "1.00"},
+		{11000, "110.00"},
+		{123456, "1234.56"},
+		{MaxLineTotalCents, "10000000000.00"},
+		{-123456, "-1234.56"},
+	}
+	for _, tc := range cases {
+		got := tc.cents.FormatInput()
+		if got != tc.want {
+			t.Errorf("FormatInput(%d) = %q, want %q", int64(tc.cents), got, tc.want)
+		}
+		if strings.ContainsAny(got, "$,") {
+			t.Errorf("FormatInput(%d) = %q: a form value must carry no currency symbol or grouping", int64(tc.cents), got)
+		}
+		back, err := Parse(got)
+		if err != nil {
+			t.Errorf("Parse(FormatInput(%d)) = Parse(%q) error = %v", int64(tc.cents), got, err)
+			continue
+		}
+		if back != tc.cents {
+			t.Errorf("round trip %d -> %q -> %d", int64(tc.cents), got, int64(back))
+		}
 	}
 }

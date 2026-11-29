@@ -105,10 +105,12 @@ type recurringFormPage struct {
 	Frequencies []filterOption
 	// AnchorDays offers 1-31 with the reason for the clamp beside it.
 	AnchorDays []filterOption
-	Form       recurringForm
-	Message    string
-	Error      string
-	Valid      bool
+	// Items feeds the line rows' code picker (M15). Active items only.
+	Items   []store.Item
+	Form    recurringForm
+	Message string
+	Error   string
+	Valid   bool
 }
 
 // recurringForm is the typed values, restated on a validation failure.
@@ -378,6 +380,7 @@ func (s *Server) fillRecurringForm(model *recurringFormPage) {
 	if len(model.Form.Lines) == 0 {
 		model.Form.Lines = []lineRow{blankLine(0)}
 	}
+	model.Items = s.itemPicksFromContext(context.Background())
 }
 
 // handleRecurringCreate stores a new template.

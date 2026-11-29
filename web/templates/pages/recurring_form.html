@@ -69,10 +69,18 @@
       invoice.
     </p>
 
-    <div class="mt-2 overflow-x-auto">
+    {{/* A template's lines carry item codes too (F11.2: a generated invoice snapshots
+         these rows, so a code here becomes the code on every invoice it generates). The
+         datalist is the same one the manual editor uses. */}}
+    <datalist id="item-codes">
+      {{range .Items}}<option value="{{.Code}}" label="{{.Description}} — {{.UnitPrice.Format}}"></option>{{end}}
+    </datalist>
+
+    <div class="relative mt-2 overflow-x-auto">
       <table class="min-w-full text-sm">
         <thead class="text-left text-xs uppercase tracking-wide text-slate-500">
           <tr>
+            <th class="px-3 py-2 font-medium">Item</th>
             <th class="px-3 py-2 font-medium">Description</th>
             <th class="px-3 py-2 font-medium">Qty</th>
             <th class="px-3 py-2 font-medium">Unit price</th>
@@ -83,6 +91,12 @@
           {{range .Form.Lines}}
           {{$row := .}}
           <tr>
+            <td class="px-3 py-2">
+              <label class="sr-only" for="f_line_{{.Index}}_item_code">Item code</label>
+              <input id="f_line_{{.Index}}_item_code" name="line_item_code" value="{{.ItemCode}}"
+                     list="item-codes" autocomplete="off" placeholder="Code"
+                     class="block w-28 rounded-md border border-slate-300 px-2 py-1 font-mono text-sm">
+            </td>
             <td class="px-3 py-2">
               <label class="sr-only" for="f_line_{{.Index}}_description">Description</label>
               <input id="f_line_{{.Index}}_description" name="line_description" value="{{.Description}}"

@@ -17,6 +17,11 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done and verified
   acceptance box still open. Money, auth and the parser are all touched by M14, so all
   three are mandatory focus areas. The review is read-only and produces a report; findings
   are then fixed under M14 and the box ticked with a reproduction, not an assertion.
+- **Also completed: Milestone 15 — item codes (owner feedback, 2026-11-29).** Asked for
+  during manual testing; planned in [`docs/plan-line-items-m15.md`](docs/plan-line-items-m15.md)
+  and built. The catalogue (`/items`), the code on a line, the picker, the add-from-the-editor
+  round trip, and the conditional `ITEM` column on the PDF. ADR-018 records the one decision
+  that shaped it. M14's review box stays open and is unaffected.
 - **Then:** the owner works `docs/runbooks/deployment.md` § E–I. No agent may mark those
   passed.
 
@@ -1119,6 +1124,34 @@ nullable `login_attempts.username`). No reordering of other milestones.
 - [x] `PROGRESS.md` entry with what changed, the mutation results, and what is deferred.
 - [ ] Adversarial review in `docs/reviews/M14-review.md`: money, auth and parser are all
   touched, so all three are mandatory focus areas.
+
+---
+
+## Milestone 15 — item codes (owner feedback)
+
+Requested by the owner after manual testing. Plan:
+[`docs/plan-line-items-m15.md`](docs/plan-line-items-m15.md). Requirements: F3a, F4.2b.
+Decision: ADR-018.
+
+- [x] Migration `0007_items_v7.sql`: `items`, the `items_in_use` view, and a nullable
+  `item_code` on `invoice_lines` and `recurring_invoice_lines`.
+- [x] `internal/store/item.go`: create, update (code rename propagates), archive,
+  unarchive, delete-while-unused, case-insensitive uniqueness, bounded search.
+- [x] The code is carried through create → read → issue → generated recurring invoice, and
+  through `invoicedoc` into the PDF.
+- [x] `ITEM` column on the PDF and the detail page, present only when a line has a code;
+  `GeneratorVersion` bumped to 2 and the committed fixture regenerated.
+- [x] `/items` screens (list, new, edit, archive, restore, delete refusal) and the nav entry.
+- [x] The invoice editor: an item column, a `datalist` picker, the add-item expander, the
+  server-side fill for the JavaScript-off path, and `app.js` autofill for the same.
+- [x] The recurring form carries the same column and picker.
+- [x] Tests: store (uniqueness, propagation, delete refusal, archive, issuing, generated
+  template codes), money (`FormatInput` round trip), PDF (column present/absent, bytes
+  change), web (picker rendered, server fill, unknown code kept, add-item round trip,
+  duplicate, auth+CSRF, CRUD).
+- [x] Browser pass at 375 px and 1440 px: the fix for a pre-existing sideways-scroll defect
+  at 375 px (`sr-only` labels escaping the table's scroll container) is included.
+- [x] `make check` clean; `docs/requirements.md`, ADR-018, `PLAN.md`, `PROGRESS.md` updated.
 
 ---
 

@@ -107,9 +107,13 @@ type InvoiceLine struct {
 	ID          int64
 	LineNo      int
 	Description string
-	Quantity    money.QuantityMilli
-	UnitPrice   money.Cents
-	Treatment   invoice.Treatment
+	// ItemCode is the catalogue code the line was written with, or empty for none
+	// (F4.2b, M15). It is a snapshot: the catalogue can be renamed or archived without
+	// this string changing, which is what F4.7 requires of an issued document.
+	ItemCode  string
+	Quantity  money.QuantityMilli
+	UnitPrice money.Cents
+	Treatment invoice.Treatment
 	// Total is quantity × unit price, rounded once (ADR-006).
 	Total money.Cents
 }
@@ -118,6 +122,9 @@ type InvoiceLine struct {
 // without the id and the total, so a form cannot post a total that is then
 // stored or trusted.
 type InvoiceLineInput struct {
+	// ItemCode is the catalogue code, optional: a line with no code is a completed line,
+	// not a half-filled one.
+	ItemCode    string
 	Description string
 	Quantity    money.QuantityMilli
 	UnitPrice   money.Cents
@@ -180,6 +187,9 @@ func validateLines(lines []InvoiceLineInput) error {
 	}
 	for i, l := range lines {
 		field := fmt.Sprintf("line_%d", i+1)
+		if len(strings.TrimSpace(l.ItemCode)) > maxItemCodeLen {
+			return &ValidationError{Field: field + "_item_code", Message: fmt.Sprintf("An item code must be %d characters or fewer.", maxItemCodeLen)}
+		}
 		switch {
 		case strings.TrimSpace(l.Description) == "":
 			return &ValidationError{Field: field + "_description", Message: "Every line needs a description."}
@@ -320,9 +330,9 @@ func invoiceIssued(ctx context.Context, ex execer, id int64) (bool, error) {
 func insertLines(ctx context.Context, ex execer, table, parentColumn string, parentID int64, lines []InvoiceLineInput) error {
 	for i, l := range lines {
 		if _, err := ex.ExecContext(ctx,
-			`INSERT INTO `+table+` (`+parentColumn+`, line_no, description, quantity_milli, unit_price_cents, gst_treatment)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-			parentID, i+1, strings.TrimSpace(l.Description), int64(l.Quantity),
+			`INSERT INTO `+table+` (`+parentColumn+`, line_no, item_code, description, quantity_milli, unit_price_cents, gst_treatment)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			parentID, i+1, orNull(strings.TrimSpace(l.ItemCode)), strings.TrimSpace(l.Description), int64(l.Quantity),
 			int64(l.UnitPrice), string(l.Treatment)); err != nil {
 			return fmt.Errorf("store: insert line %d: %w", i+1, err)
 		}
@@ -608,7 +618,7 @@ func scanInvoice(row rowScanner) (Invoice, error) {
 // loadLines reads an invoice's lines and computes each one's total.
 func loadLines(ctx context.Context, q execer, invoiceID int64) ([]InvoiceLine, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT id, line_no, description, quantity_milli, unit_price_cents, gst_treatment
+		`SELECT id, line_no, item_code, description, quantity_milli, unit_price_cents, gst_treatment
 		   FROM invoice_lines WHERE invoice_id = ? ORDER BY line_no`, invoiceID)
 	if err != nil {
 		return nil, fmt.Errorf("store: read invoice lines: %w", err)
@@ -619,13 +629,15 @@ func loadLines(ctx context.Context, q execer, invoiceID int64) ([]InvoiceLine, e
 	for rows.Next() {
 		var (
 			l         InvoiceLine
+			itemCode  sql.NullString
 			quantity  int64
 			unitPrice int64
 			treatment string
 		)
-		if err := rows.Scan(&l.ID, &l.LineNo, &l.Description, &quantity, &unitPrice, &treatment); err != nil {
+		if err := rows.Scan(&l.ID, &l.LineNo, &itemCode, &l.Description, &quantity, &unitPrice, &treatment); err != nil {
 			return nil, fmt.Errorf("store: scan invoice line: %w", err)
 		}
+		l.ItemCode = itemCode.String
 		l.Quantity, l.UnitPrice, l.Treatment = money.QuantityMilli(quantity), money.Cents(unitPrice), invoice.Treatment(treatment)
 		total, err := l.invoiceLine().Total()
 		if err != nil {

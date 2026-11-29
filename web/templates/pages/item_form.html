@@ -1,0 +1,77 @@
+{{define "content" -}}
+<div class="mx-auto w-full max-w-2xl">
+  <div class="flex items-center justify-between gap-3">
+    <h1 class="text-2xl font-semibold tracking-tight">{{if .IsEdit}}Edit item{{else}}New item{{end}}</h1>
+    <a class="text-sm text-slate-600 underline underline-offset-4" href="/items">Back to items</a>
+  </div>
+
+  <form method="post" action="{{if .IsEdit}}/items/{{.ID}}{{else}}/items{{end}}" class="mt-4">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+
+    {{/* Code is a plain field, not the shared "field" partial, because it is the one field
+         that renders in a monospace face: a code is read character by character, and
+         0/O and 1/l matter. */}}
+    <div class="mt-3">
+      <label for="f_code" class="block text-sm font-medium">Item code <span class="text-red-700" aria-hidden="true">*</span></label>
+      <input id="f_code" name="code" value="{{.Code}}" required maxlength="60"
+             {{if index .Errors "code"}}aria-invalid="true" aria-describedby="f_code_err"{{end}}
+             class="mt-1 block w-full rounded-md border px-3 py-2 font-mono text-sm {{if index .Errors "code"}}border-red-500{{else}}border-slate-300{{end}}">
+      <p class="mt-1 text-xs text-slate-500">
+        Shown beside the description on the invoice and in its PDF. Codes are compared
+        ignoring case, so <span class="font-mono">BLT-01</span> and <span class="font-mono">blt-01</span>
+        are the same item.
+      </p>
+      {{with index .Errors "code"}}<p id="f_code_err" class="mt-1 text-sm text-red-700" role="alert">{{.}}</p>{{end}}
+    </div>
+
+    {{template "field" (dict "name" "description" "label" "Description" "value" .Description "error" (index .Errors "description") "required" true "hint" "Filled into the line when this item is picked. You can still edit it on the invoice.")}}
+    {{template "field" (dict "name" "unit_price" "label" "Default unit price" "value" .UnitPrice "error" (index .Errors "unit_price") "inputmode" "decimal" "hint" "A starting figure only — the invoice line keeps whatever price you give it. Leave blank for zero.")}}
+
+    <div class="mt-6 flex flex-wrap items-center gap-3">
+      <button type="submit"
+              class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+        {{if .IsEdit}}Save changes{{else}}Create item{{end}}
+      </button>
+      <a class="text-sm text-slate-600 underline underline-offset-4" href="/items">Cancel</a>
+    </div>
+  </form>
+
+  {{if .IsEdit}}
+  <section class="mt-8 rounded-lg border border-slate-200 bg-white p-4">
+    <h2 class="text-sm font-medium">Removing this item</h2>
+    {{if .InUse}}
+    <p class="mt-1 text-sm text-slate-700">
+      This code is on an invoice or a recurring template, so it cannot be deleted — the
+      documents that carry it have to keep making sense.
+    </p>
+    {{end}}
+    <div class="mt-3 flex flex-wrap items-center gap-3">
+      {{/* Both are separate forms: a destructive action must not be a button inside the
+           edit form above, or pressing Enter in a text field would trigger it. */}}
+      <form method="post" action="/items/{{.ID}}/archive" data-confirm="Archive this item? It stays on every invoice that already uses it, and stops appearing in the picker.">
+        <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+        <button type="submit"
+                class="rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-100">Archive</button>
+      </form>
+      {{if .InUse}}
+      <form method="post" action="/items/{{.ID}}/delete" data-confirm="Archive it instead — deleting is not available while a document uses this code.">
+        <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+        <button type="submit" disabled
+                class="rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-400 disabled:opacity-50">Delete</button>
+      </form>
+      {{else}}
+      <form method="post" action="/items/{{.ID}}/delete" data-confirm="Delete this item permanently? Nothing uses its code, so this cannot be undone — but you could just archive it.">
+        <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+        <button type="submit"
+                class="rounded-md border border-red-300 px-3 py-1.5 text-sm text-red-800 hover:bg-red-100">Delete</button>
+      </form>
+      {{end}}
+    </div>
+    <p class="mt-2 text-xs text-slate-500">
+      Archiving is the usual choice: the item leaves the picker, and every invoice that
+      already carries the code is unchanged.
+    </p>
+  </section>
+  {{end}}
+</div>
+{{- end}}

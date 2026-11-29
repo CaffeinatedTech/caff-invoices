@@ -230,6 +230,17 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /vendors/{id}/restore", s.handleVendorRestore)
 	mux.HandleFunc("POST /vendors/{id}/delete", s.handleVendorDelete)
 
+	// The item catalogue (M15, F3a). Managing one changes what the invoice picker offers, so
+	// every write is a POST behind CSRF; the two read screens are GETs.
+	mux.HandleFunc("GET /items", s.handleItemsList)
+	mux.HandleFunc("GET /items/new", s.handleItemNew)
+	mux.HandleFunc("POST /items", s.handleItemCreate)
+	mux.HandleFunc("GET /items/{id}/edit", s.handleItemEdit)
+	mux.HandleFunc("POST /items/{id}", s.handleItemUpdate)
+	mux.HandleFunc("POST /items/{id}/archive", s.handleItemArchive)
+	mux.HandleFunc("POST /items/{id}/restore", s.handleItemRestore)
+	mux.HandleFunc("POST /items/{id}/delete", s.handleItemDelete)
+
 	mux.HandleFunc("GET /invoices", s.handleInvoicesList)
 	mux.HandleFunc("GET /invoices/new", s.handleInvoiceNew)
 	mux.HandleFunc("POST /invoices", s.handleInvoiceCreate)
@@ -249,6 +260,10 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /invoices/{id}/email", s.handleInvoiceEmail)
 	mux.HandleFunc("GET /invoices/{id}/email/preview", s.handleInvoiceEmailPreview)
 	mux.HandleFunc("POST /invoices/totals", s.handleInvoiceTotals)
+	// Adding a catalogue item from inside the editor (M15). It creates an item and returns
+	// the editor with the row filled in; it never creates an invoice, so an abandoned page
+	// leaves nothing behind.
+	mux.HandleFunc("POST /invoices/item", s.handleInvoiceAddItem)
 	// Payments (M8, F5). Recording one is a POST because it writes a row that changes
 	// what the customer owes; deleting one is a POST because it changes a balance
 	// (F5.5) and an audit row is written with it.

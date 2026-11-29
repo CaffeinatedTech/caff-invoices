@@ -20,6 +20,7 @@
   <input id="{{$id}}" name="{{.name}}" type="{{if .type}}{{.type}}{{else}}text{{end}}"
          value="{{.value}}"
          {{if .required}}required{{end}}
+         {{with .inputmode}}inputmode="{{.}}"{{end}}
          {{with .autocomplete}}autocomplete="{{.}}"{{end}}
          {{if .error}}aria-invalid="true" aria-describedby="{{$id}}_err"{{end}}
          class="mt-1 block w-full rounded-md border px-3 py-2 text-sm {{if .error}}border-red-500{{else}}border-slate-300{{end}}">

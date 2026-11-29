@@ -714,3 +714,47 @@ and it is a different function whose name says so.
   - Rejected: merging a catch-up into one invoice covering several months (wrong dates, wrong
     period on the row, and F11.4's uniqueness has nothing to key on); emailing only the newest
     (the others exist and were never sent — the F11.7 failure, reintroduced by policy).
+
+# ADR-018 — Item codes are snapshots on the line, not foreign keys
+
+- Status: accepted (2026-11-29), from owner feedback during manual testing ("line items
+  should have a product code, like a SKU").
+- Context: invoice lines need a product code, and a code needs a catalogue behind it —
+  a list to pick from, with a description and a default price. Two ways to model that:
+  - **A foreign key.** `invoice_lines.item_id REFERENCES items(id)`. Referential
+    integrity for free; the database guarantees a line's item exists.
+  - **A text snapshot.** `invoice_lines.item_code TEXT`, with the catalogue as a
+    *picker*, and the line storing whatever code it was written with.
+  - What decides it is F4.7: **an issued invoice is immutable.** A FK means the content
+    of a legal document is a function of a mutable table: rename an item and every
+    historical invoice silently renames with it, deleting one either fails (broken
+    cascade) or rewrites history. The catalogue exists to make *typing* faster, not to
+    be the authority for what a document says.
+- Decision: **snapshot.** `invoice_lines.item_code` and
+  `recurring_invoice_lines.item_code` are nullable `TEXT` (NULL means "no code"), with
+  no reference to `items`. Consequences, all deliberate:
+  - The catalogue price is a **default** offered when the code is picked; the line's own
+    `unit_price_cents` is what the invoice charges (F4.4). Nothing in the totals path
+    reads `items`.
+  - **Renaming a code propagates** to every line and template carrying it, in the same
+    transaction (`UpdateItem`). This is a considered exception to "documents do not
+    change": a code is a *label*, not an amount, and a document naming a code the
+    catalogue no longer contains is a document the owner cannot look anything up
+    against. Amounts, descriptions and dates are never touched by a catalogue edit.
+  - **Deleting is refused while any line or template uses the code**, enforced by the
+    `items_in_use` view (which unions both tables, so the guard cannot be written for
+    invoices and forgotten for templates). Archiving is the ordinary removal path: it
+    hides the item from the picker and leaves every document alone, which is the same
+    rule customers and vendors already follow (F2.4/F3.2).
+  - A code that is **not** in the catalogue is legal on a line. That is what a migration
+    from another system looks like, and refusing it would make the app unusable for the
+    first invoice after a cut-over.
+- Consequences:
+  - The price of being wrong is a stale *label*, never a stale amount. A missed rename
+    shows an old code; it cannot change what a customer was charged.
+  - There is one more table and one more screen, which is the cost of a picker that can
+    hold an item the owner has not invoiced yet (a `SELECT DISTINCT` over past lines
+    cannot, and cannot be archived either).
+  - Rejected: a FK with `ON DELETE RESTRICT` and a rename cascade (a cascade writes to
+    issued invoices, which is exactly what F4.7 forbids); storing both the code and a
+    FK (two truths, and a schema that has to decide which wins when they disagree).

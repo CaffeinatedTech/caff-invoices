@@ -504,3 +504,51 @@ func TestRenderDoesNotLeakTheWallClock(t *testing.T) {
 		t.Errorf("the PDF carries the current year (%d), not the invoice's", time.Now().Year())
 	}
 }
+
+// TestItemColumnAppearsOnlyWhenACodeIsUsed is M15's layout rule, and it is two
+// assertions because either half alone is a defect: a document with codes must show
+// them (or the code on the line is invisible on the only artefact the customer
+// keeps), and a document without them must not gain a column of dashes (or every
+// existing invoice changes shape for a feature it does not use).
+func TestItemColumnAppearsOnlyWhenACodeIsUsed(t *testing.T) {
+	withCodes := sample(t)
+	withCodes.Lines[0].ItemCode = "GATE-01"
+	withCodes.Lines[1].ItemCode = "REPAIR-02"
+
+	got := extract(t, withCodes)
+	if !strings.Contains(got, "ITEM") {
+		t.Errorf("the ITEM column heading is missing from a document that has codes:\n%s", got)
+	}
+	for _, code := range []string{"GATE-01", "REPAIR-02"} {
+		if !strings.Contains(got, code) {
+			t.Errorf("item code %q is not on the page", code)
+		}
+	}
+
+	withoutCodes := sample(t)
+	if strings.Contains(extract(t, withoutCodes), "ITEM") {
+		t.Error("a document with no item codes printed an ITEM column")
+	}
+}
+
+// TestItemCodeChangesTheBytes is the determinism test's other half: the code is part of
+// the document, so two documents that differ only by a code must not render the same
+// bytes. Without this, a code could be silently dropped from the layout and the
+// byte-identical test would still pass.
+func TestItemCodeChangesTheBytes(t *testing.T) {
+	plain := sample(t)
+	coded := sample(t)
+	coded.Lines[0].ItemCode = "GATE-01"
+
+	a, err := Render(plain)
+	if err != nil {
+		t.Fatalf("Render(plain) error = %v", err)
+	}
+	b, err := Render(coded)
+	if err != nil {
+		t.Fatalf("Render(coded) error = %v", err)
+	}
+	if bytes.Equal(a, b) {
+		t.Fatal("a line's item code did not change the rendered bytes")
+	}
+}
