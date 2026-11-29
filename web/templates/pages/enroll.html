@@ -14,12 +14,12 @@
 
   <section class="mt-6 rounded-lg border border-slate-200 bg-white p-5">
     <h2 class="text-sm font-semibold">Secret</h2>
-    <p class="mt-2 break-all rounded bg-slate-100 p-3 font-mono text-sm">{{.Secret}}</p>
+    <p class="totp-secret mt-2 break-all rounded bg-slate-100 p-3 font-mono text-sm">{{.Secret}}</p>
     <p class="mt-2 text-xs text-slate-500">
       Or paste this URI into an app that accepts one. The secret is shown only
       while this page is open.
     </p>
-    <p class="mt-2 break-all rounded bg-slate-100 p-3 font-mono text-xs">{{.URI}}</p>
+    <p class="totp-secret mt-2 break-all rounded bg-slate-100 p-3 font-mono text-xs">{{.URI}}</p>
   </section>
 
   <form method="post" action="/settings/2fa/confirm" class="mt-6 space-y-3">

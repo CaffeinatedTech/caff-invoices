@@ -210,6 +210,9 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /logout", s.handleLogout)
 
 	mux.HandleFunc("GET /{$}", s.handleHome)
+	// The dashboard's customer search. A GET because it only reads, and a partial because
+	// it is an HTMX swap target: there is no full page at this URL to want.
+	mux.HandleFunc("GET /search/customers", s.handleCustomerSearch)
 
 	mux.HandleFunc("GET /customers", s.handleCustomersList)
 	mux.HandleFunc("GET /customers/new", s.handleCustomerNew)
@@ -317,6 +320,7 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /settings/suppressions", s.handleSuppressionAdd)
 	mux.HandleFunc("POST /settings/suppressions/{id}/clear", s.handleSuppressionClear)
 	mux.HandleFunc("POST /settings/sessions/{id}/revoke", s.handleRevokeSession)
+	mux.HandleFunc("POST /settings/theme", s.handleSetTheme)
 	mux.HandleFunc("POST /settings/password", s.handleChangePassword)
 	mux.HandleFunc("POST /settings/2fa/enable", s.handleEnable2FA)
 	mux.HandleFunc("POST /settings/2fa/confirm", s.handleConfirm2FA)

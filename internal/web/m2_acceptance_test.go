@@ -18,6 +18,12 @@ import (
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 )
 
+// dashboardMarker is a string that appears in the dashboard and nowhere else in the
+// shell, so "was page content served?" is a question with an unambiguous answer. It is
+// not the heading: an unauthenticated response must contain no part of the page's
+// content, and the heading is content.
+const dashboardMarker = "Unpaid invoices"
+
 // TestUnauthenticatedGetsNoPage is the first acceptance criterion: every route
 // except the allow-list redirects to /login, never a 500 and never a rendered page.
 //
@@ -38,7 +44,7 @@ func TestUnauthenticatedGetsNoPage(t *testing.T) {
 			}
 			// The critical assertion: no page content leaked. A redirect with a body
 			// containing the dashboard would still be an information disclosure.
-			if strings.Contains(rec.Body.String(), "Signed in") {
+			if strings.Contains(rec.Body.String(), dashboardMarker) {
 				t.Error("an unauthenticated response contains page content")
 			}
 		})
@@ -100,7 +106,7 @@ func TestAllowListCannotBeBypassedByPathShapes(t *testing.T) {
 	} {
 		t.Run(path, func(t *testing.T) {
 			rec := env.do(http.MethodGet, path, nil, nil)
-			if strings.Contains(rec.Body.String(), "Signed in") {
+			if strings.Contains(rec.Body.String(), dashboardMarker) {
 				t.Fatalf("%s served authenticated content without a session (status %d)", path, rec.Code)
 			}
 			if rec.Code == http.StatusOK && strings.Contains(rec.Header().Get("Location"), "settings") {
@@ -126,7 +132,7 @@ func TestSessionSurvivesRestart(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("after a restart the session gives %d, want 200: %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "Signed in") {
+	if !strings.Contains(rec.Body.String(), dashboardMarker) {
 		t.Error("after a restart the page is not the authenticated shell")
 	}
 }

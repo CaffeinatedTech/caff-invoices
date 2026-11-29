@@ -6,6 +6,8 @@ import (
 	"context"
 	"net/http"
 	"strings"
+
+	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 )
 
 // page is the shared shell model every template receives. Page-specific models
@@ -23,6 +25,11 @@ type page struct {
 	CSRF     string
 	// BusinessName labels the shell.
 	BusinessName string
+	// Theme is the allow-listed colour scheme written to <html data-theme="…">. It is
+	// resolved from the account row here, on every render, so the correct palette is in
+	// the first byte: a script reading localStorage would paint the wrong theme for a
+	// frame and would not work at all with JavaScript off (Q1).
+	Theme string
 }
 
 // shell builds the common part of a page model from the request's session.
@@ -30,24 +37,32 @@ func (s *Server) shell(r *http.Request, title string) page {
 	return s.shellFor(r.Context(), r, title)
 }
 
-// shellFromContext is shell for a caller that has a context but no request.
-func (s *Server) shellFromContext(ctx context.Context, title string) page {
-	return s.shellFor(ctx, nil, title)
-}
-
-// shellFor is shell split so a page with no *http.Request of its own (the login
-// model, built from a context) can still produce the shell fields.
+// shellFor builds the shell fields. The request is needed for the CSRF token; it is a
+// parameter rather than the only entry point because a future caller with a context but no
+// request should not have to invent one.
 func (s *Server) shellFor(ctx context.Context, r *http.Request, title string) page {
 	p := page{
 		Title:        title,
 		Version:      s.cfg.Version,
 		BusinessName: s.cfg.BusinessName,
+		// Default before the read, so a page always has a palette even if the row cannot
+		// be read (the login page on a database that has not been bootstrapped yet).
+		Theme: string(store.ThemeLight),
 	}
 	if _, ok := sessionFrom(ctx); ok {
 		p.SignedIn = true
 		if r != nil {
 			p.CSRF = csrfFromRequest(r, s.secureCookie())
 		}
+	}
+	// The palette is the account row's, on every page including the sign-in screen: the
+	// preference is account-wide, and the login page already reads the row for the username
+	// and the 2FA flag. A read failure leaves the light default rather than failing the
+	// render — the palette is not worth a 500, and light is the safe answer.
+	if theme, err := store.ReadTheme(ctx, s.st.DB()); err != nil {
+		s.logger.WarnContext(ctx, "read theme preference", "err", err)
+	} else {
+		p.Theme = string(theme)
 	}
 	return p
 }

@@ -136,3 +136,210 @@ textarea[name="line_description"] {
     break-after: avoid;
   }
 }
+
+/* ============================================================================
+   Dark mode (owner request, 2026-11-29: "add a dark mode, switchable in settings").
+
+   Read this before adding another palette or another per-utility dark variant, because the
+   approach is deliberate and the obvious alternatives were rejected:
+
+   **Why tokens, not a variant on every utility.** The templates carry ~1000 palette
+   utilities. Writing a variant beside each would be ~1000 edits that every future
+   screen has to remember, and the failure is silent: a new page that forgets its own
+   variant is a white card on a black page, noticed only by eye. Instead
+   the *palette* is redefined once, below: `--color-slate-50` becomes near-black,
+   `--color-white` becomes the card surface, and every `bg-white`/`text-slate-600`
+   already in the markup follows. One place to change, and a new screen is dark by
+   virtue of using the same tokens as the old ones.
+
+   That flip is only correct because two idioms in this markup are load-bearing and
+   are handled by name further down: the primary button (`bg-slate-900 text-white`)
+   and the invoice document preview (an image, and a document must keep its own
+   colours). Everything else is a surface, a border or text on that surface, which
+   is exactly what a flip is good at.
+
+   **Why the attribute on <html>, not a media query and not localStorage.** The
+   choice lives on the account row and arrives with the page render (see
+   internal/store/theme.go). A "follow the system" media query would ignore the owner's
+   explicit choice; localStorage would flash the wrong theme for a frame
+   before script corrected it, and would not work with JavaScript off — which this
+   app otherwise does not require (Q1). The server knows the preference, so the
+   correct palette is on the first byte.
+
+   **The cost, stated plainly:** `bg-slate-50` means two different colours in the two
+   themes. That is the price of one definition instead of a thousand, and it is why
+   the two exceptions below are commented rather than assumed.
+   ========================================================================= */
+
+:root {
+  color-scheme: light;
+}
+
+/* The flipped palette. Values are Tailwind's own slate ramp, reversed: slate-50 and
+   slate-100 become the darkest surfaces, slate-900 the lightest, and the accent tints
+   (amber/emerald/red/sky) are darkened and desaturated so a warning banner still reads
+   as a warning without glowing on a black page. `--color-white` is the card surface
+   rather than pure white, because pure white next to slate-900 is glare. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces. A dark theme cannot separate a card from its page by luminance alone — the
+     step needed for a visible contrast at these levels is a grey slab that looks like mud —
+     so the separation is carried by the BORDER (1.68:1 against the card) and the recessed
+     fills, with a small lift for the card itself. Measured with the WCAG formula rather
+     than eyeballed; the numbers are in the M15b review notes. */
+  --color-white: oklch(20.5% 0.032 264);    /* card surface, was #fff */
+  --color-slate-50: oklch(13.5% 0.028 264); /* page background, was near-white */
+  --color-slate-100: oklch(24.5% 0.033 264); /* table header, badge fill */
+  --color-slate-200: oklch(36.5% 0.032 264); /* card border, divider — the visible edge */
+  --color-slate-300: oklch(45% 0.032 264);  /* form control border */
+  /* 60% not 56%: slate-400 is used for real text, not only for a disabled control — the
+     "deleted" line on an invoice's payments table, and the em-dash placeholder in a cell.
+     At 56% it measured 3.85:1 on a card (below AA); at 60% it is 4.54:1. A muted tone that
+     cannot be read is not muted, it is missing. */
+  --color-slate-400: oklch(60% 0.03 264);   /* muted text, disabled */
+
+  /* Text. Inverted so the two ends of the ramp swap: slate-900 is the brightest text and
+     slate-500 the dimmest that still clears AA on both the page and a card. */
+  --color-slate-500: oklch(70% 0.028 264);  /* secondary text: 6.1:1 on a recessed fill */
+  --color-slate-600: oklch(78% 0.024 264);  /* body text: 9.0:1 on a card */
+  --color-slate-700: oklch(84% 0.02 264);   /* emphasised body text */
+  --color-slate-800: oklch(90% 0.014 264);  /* hover fill / heading text */
+  --color-slate-900: oklch(95% 0.01 264);   /* primary text: 15.3:1 on a card */
+
+  /* Semantic tints: keep the hue, invert the lightness relationship, and let the
+     existing `text-amber-900`/`bg-amber-50` pairs keep their contrast. */
+  --color-amber-50: oklch(27% 0.05 85);
+  --color-amber-100: oklch(34% 0.06 85);
+  --color-amber-300: oklch(52% 0.09 85);
+  --color-amber-900: oklch(88% 0.09 85);
+
+  --color-emerald-50: oklch(26% 0.04 165);
+  --color-emerald-100: oklch(33% 0.05 165);
+  --color-emerald-300: oklch(50% 0.09 165);
+  --color-emerald-700: oklch(80% 0.1 165);
+  --color-emerald-900: oklch(88% 0.08 165);
+
+  --color-red-50: oklch(26% 0.05 25);
+  --color-red-100: oklch(33% 0.07 25);
+  --color-red-200: oklch(38% 0.08 25);
+  --color-red-300: oklch(50% 0.11 25);
+  --color-red-500: oklch(62% 0.16 25);
+  --color-red-700: oklch(78% 0.13 25);
+  --color-red-800: oklch(84% 0.11 25);
+  --color-red-900: oklch(88% 0.09 25);
+
+  --color-sky-100: oklch(33% 0.06 240);
+  --color-sky-900: oklch(86% 0.07 240);
+}
+
+/* Exception 1: the primary button. `bg-slate-900 text-white` is the app's one button
+   idiom (29 occurrences, all identical), and after the flip it would be pale-on-dark,
+   which reads as a disabled control. Restore its meaning: a solid, high-contrast
+   button. `:where()` keeps the specificity at zero so a `hover:` utility still wins. */
+:root[data-theme="dark"] :where(.bg-slate-900) {
+  background-color: oklch(93% 0.013 264);
+  color: oklch(20% 0.032 264);
+}
+
+/* The hover state has to be restored here too, because this rule is unlayered and an
+   unlayered rule beats a `hover:` utility in @layer utilities regardless of specificity
+   (the same fact input.css records at the top of the touch-target block). Without this the
+   30 primary buttons do not change on hover in dark mode. */
+:root[data-theme="dark"] :where(.bg-slate-900:hover) {
+  background-color: oklch(85% 0.013 264);
+}
+
+/* Exception 2: content that is *not* a surface. Three cases, all the same fact — the
+   thing on screen is a document or a secret with colours of its own, and inverting it
+   would show the owner something different from what a customer or an authenticator
+   app sees:
+
+     - the email preview's <pre>, which is the plain-text body a recipient receives;
+       (There is no invoice-document preview element: the invoice is a PDF download, so
+       the sheet does not pretend to style one);
+     - the TOTP secret and URI, which are copied by hand into an authenticator and are
+       easier to transcribe dark-on-light.
+
+   All three keep a white page and dark ink. `:where()` keeps specificity at zero so a
+   utility class on the element still wins.
+
+   The TOTP secret/URI blocks are <p>s with a `totp-secret` marker class, not <pre>. The
+   first version selected `p.font-mono`, which also caught the Message-ID line on an
+   invoice's email-attempt table — one full-width white slab per send attempt, down a page
+   the owner visits. A class that exists for this purpose cannot collide with a `<p>` that
+   merely happens to be monospace (found by the M15b review, F6).
+
+   Deliberately NOT an inline code span: it appears inside running prose (a
+   configuration variable's name in a warning banner), where a white background made the
+   text invisible — measured on the settings page. Inline code inherits the prose colours,
+   and only a block-level <pre> gets the document treatment. */
+:root[data-theme="dark"] :where(pre) {
+  background-color: #fff;
+  color: #0f172a;
+}
+
+/* The TOTP secret and URI: monospace text the owner copies by hand, on its own surface.
+   Scoped to an explicit marker, not to a font utility: see the note above. */
+:root[data-theme="dark"] :where(.totp-secret) {
+  background-color: #fff;
+  color: #0f172a;
+}
+
+/* Native controls follow the tokens: without this the date picker's popup, the
+   checkbox tick and the select dropdown stay bright in a dark page, because the
+   browser paints them, not the stylesheet. `color-scheme` above is the part that
+   browsers honour for those; these two declarations handle the controls whose own
+   background the UA does not tint. */
+:root[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]),
+:root[data-theme="dark"] select,
+:root[data-theme="dark"] textarea {
+  background-color: var(--color-white);
+  color: var(--color-slate-900);
+}
+:root[data-theme="dark"] ::placeholder {
+  color: var(--color-slate-400);
+}
+
+/* Printing is always the light document, whatever the screen preference: a dark
+   invoice or a dark P&L is unreadable on paper and wastes a cartridge. This sits
+   after the dark rules so it wins for the printed page only. */
+@media print {
+  :root[data-theme="dark"] {
+    color-scheme: light;
+    --color-white: #fff;
+    --color-slate-50: #f8fafc;
+    --color-slate-100: #f1f5f9;
+    --color-slate-200: #e2e8f0;
+    --color-slate-300: #cbd5e1;
+    --color-slate-400: #94a3b8;
+    --color-slate-500: #64748b;
+    --color-slate-600: #475569;
+    --color-slate-700: #334155;
+    --color-slate-800: #1e293b;
+    --color-slate-900: #0f172a;
+    --color-amber-50: #fffbeb;
+    --color-amber-100: #fef3c7;
+    --color-amber-300: #fcd34d;
+    --color-amber-900: #78350f;
+    --color-emerald-50: #ecfdf5;
+    --color-emerald-100: #d1fae5;
+    --color-emerald-300: #6ee7b7;
+    --color-emerald-700: #047857;
+    --color-emerald-900: #064e3b;
+    --color-red-50: #fef2f2;
+    --color-red-100: #fee2e2;
+    --color-red-200: #fecaca;
+    --color-red-300: #fca5a5;
+    --color-red-500: #ef4444;
+    --color-red-700: #b91c1c;
+    --color-red-800: #991b1b;
+    --color-red-900: #7f1d1d;
+    --color-sky-100: #e0f2fe;
+    --color-sky-900: #0c4a6e;
+  }
+  :root[data-theme="dark"] :where(.bg-slate-900) {
+    background-color: #0f172a;
+    color: #fff;
+  }
+}

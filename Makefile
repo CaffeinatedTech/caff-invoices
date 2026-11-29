@@ -50,7 +50,27 @@ css:
 ##   ran into the ATTEMPTS heading. The check lives in a script because doing it in
 ##   a Makefile recipe needs three levels of shell quoting, which is how a check
 ##   becomes something nobody trusts.
+##
+##   It also regenerates the sheet and diffs it against the committed one (M15b
+##   review, F1). Without that, `web/input.css` and `web/static/app.css` can diverge
+##   and every check still passes, because the scripts all read the committed file —
+##   which is how a dark-mode token change was briefly shipped without being the
+##   value the source said. Needs the tailwindcss CLI; `css-check` degrades to the
+##   script-only check when it is absent, so `make check` still works on a machine
+##   without it.
 css-check:
+	@if command -v $(TAILWIND) >/dev/null 2>&1; then \
+		$(TAILWIND) -i web/input.css -o /tmp/app.css.check --minify >/dev/null 2>&1 || { \
+			echo "css-check: tailwindcss failed; run 'make css'"; exit 1; }; \
+		if ! diff -q /tmp/app.css.check web/static/app.css >/dev/null; then \
+			echo "css-check: web/static/app.css differs from what web/input.css generates."; \
+			echo "css-check: run 'make css' and commit the result."; \
+			exit 1; \
+		fi; \
+		echo "css-check: web/static/app.css matches web/input.css"; \
+	else \
+		echo "css-check: tailwindcss not on PATH; skipped the regenerate-and-diff check" >&2; \
+	fi
 	@python3 scripts/css-check.py
 
 ## run: start the server with the current environment

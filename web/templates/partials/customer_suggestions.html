@@ -1,0 +1,35 @@
+{{/* The dashboard's customer search results. Rendered inside
+     #customer-search-results by an HTMX swap, so it must be a fragment with no
+     surrounding page furniture. Every row links to the customer; nothing here writes.
+
+     Rows are <div>s, not <li>s, and the anchor carries `w-full`: app.css sets an
+     unlayered `li a, p a, …` touch-target rule for links in running prose (44 px,
+     inline-block), and an unlayered rule beats Tailwind's layered `.flex`. Measured at
+     375 px, a row inside an <li> computed to `display: inline-block` and shrank to its
+     content, so the customer's name truncated to "Test…" in a 300 px card. A plain
+     <div> is not prose, so the rule does not apply and the row is the same flex row at
+     every width. */}}
+{{define "customer_suggestions" -}}
+{{if .SearchRefused}}
+<p class="rounded border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900" role="alert">{{.SearchRefused}}</p>
+{{else if .TooShort}}
+<p class="text-sm text-slate-500">Keep typing — two characters or more.</p>
+{{else if .Suggestions}}
+<div class="divide-y divide-slate-100 rounded-lg border border-slate-200">
+  {{range .Suggestions}}
+  <a class="flex w-full items-center justify-between gap-3 px-3 py-2 text-sm hover:bg-slate-50"
+     href="/customers/{{.ID}}">
+    <span class="min-w-0 flex-1">
+      <span class="block truncate font-medium">{{.Name}}</span>
+      {{with .Email}}<span class="block truncate text-xs text-slate-500">{{.}}</span>{{end}}
+    </span>
+    {{with .Unpaid}}<span class="shrink-0 whitespace-nowrap text-xs tabular-nums text-amber-900">{{.}}</span>{{end}}
+  </a>
+  {{end}}
+</div>
+{{else if .Query}}
+<p class="text-sm text-slate-600">No customer matches “{{.Query}}”.
+  <a class="underline underline-offset-2" href="/customers/new">Add one</a>
+</p>
+{{end}}
+{{- end}}

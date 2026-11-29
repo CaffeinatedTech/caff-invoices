@@ -46,7 +46,11 @@ import (
 // v3: Paid and Outstanding rows once anything has been received, and a PAID mark
 // beside the heading when the invoice is settled (F9.6, owner decision). A document
 // for an unpaid invoice renders exactly as v2 did.
-const GeneratorVersion = 3
+// v4: the line figures left their columns. In v1–v3 the quantity, unit price and line
+// total were drawn at the wrong x, so a page carrying an ITEM column printed them
+// under DESCRIPTION and left AMOUNT empty (see the comment in table). The figures
+// themselves were always the stored ones; only their place on the page was wrong.
+const GeneratorVersion = 4
 
 // Seller is the supplier identity printed at the top of the page (F9.4, F5a.3).
 // The ABN is always printed; it identifies the supplier whether or not it is
@@ -472,7 +476,12 @@ func (p *painter) table() {
 		if rowHeight < rowMinHeight {
 			rowHeight = rowMinHeight
 		}
-		p.pdf.SetXY(marginLeft+w.desc, startY)
+		// Start the figures after every column already drawn, not after the
+		// description alone: MultiCell leaves the cursor at its own left edge, so
+		// SetXY(marginLeft+w.desc) would stamp QTY over the description whenever the
+		// ITEM column is present (it is drawn first but is not part of desc).
+		figuresX := marginLeft + w.item + w.desc
+		p.pdf.SetXY(figuresX, startY)
 		p.pdf.CellFormat(w.qty, rowHeight, line.Quantity.Format(), "", 0, "R", false, 0, "")
 		p.pdf.CellFormat(w.price, rowHeight, line.UnitPrice.Format(), "", 0, "R", false, 0, "")
 		p.pdf.CellFormat(w.amount, rowHeight, line.Total.Format(), "", 1, "R", false, 0, "")

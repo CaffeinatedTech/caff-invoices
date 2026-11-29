@@ -1,34 +1,264 @@
 {{define "content" -}}
-<h1 class="text-2xl font-semibold tracking-tight">Signed in</h1>
-<p class="mt-3 max-w-prose text-sm leading-6 text-slate-700">
-  The account, sessions and the authentication gate are in place. Customers,
-  invoices and the rest arrive in later milestones.
-</p>
-<dl class="mt-6 grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
-  <div class="rounded-lg border border-slate-200 bg-white p-4">
-    <dt class="font-medium">Build</dt>
-    <dd class="mt-1 text-slate-700">{{.Version}}</dd>
+{{/* The dashboard (M15 follow-up). Reading order is the order the questions get asked:
+     what is owed to me, what came in and went out this month, who paid, what will bill
+     itself next, and who is this customer. Every figure links to the screen that owns
+     it, so this page is a starting point rather than a second place to keep in step.
+
+     The layout is one column at 375px and two columns from `md` up: the money panel
+     and the search share the top row on a desktop and stack on a phone. */}}
+<div class="flex flex-wrap items-end justify-between gap-3">
+  <div>
+    <h1 class="text-2xl font-semibold tracking-tight">Dashboard</h1>
+    <p class="mt-1 text-sm text-slate-600">
+      {{with .Business}}{{.}} · {{end}}{{.Today}}
+    </p>
   </div>
-  <div class="rounded-lg border border-slate-200 bg-white p-4">
-    <dt class="font-medium">Health</dt>
-    <dd class="mt-1 text-slate-700">
-      <a class="underline underline-offset-2" href="/healthz">/healthz</a>
-      is a decrypting database read.
-    </dd>
+  <a href="{{.NewInvoiceHref}}"
+     class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">New invoice</a>
+</div>
+
+{{template "flash" .}}
+
+{{/* items-start: the two cards are different heights by nature (four figures versus a
+     search box), and a grid stretches them to match, which left the search card a large
+     empty panel on a desktop. */}}
+<div class="mt-6 grid grid-cols-1 items-start gap-4 md:grid-cols-2">
+  {{/* Money over the window. Income and expenses are both shown and neither is hidden
+       inside a "net": which half moved is the question. */}}
+  <section class="rounded-lg border border-slate-200 bg-white p-5">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <h2 class="text-sm font-medium uppercase tracking-wide text-slate-500">Last 30 days</h2>
+      <p class="text-xs text-slate-500">{{.Window}}</p>
+    </div>
+    {{with .MoneyErr}}
+    <p class="mt-2 rounded border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900" role="alert">{{.}}</p>
+    {{else}}
+    <dl class="mt-3 space-y-3 text-sm">
+      <div class="flex items-baseline justify-between gap-3">
+        <dt class="text-slate-700">Income <span class="text-xs text-slate-500">(ex GST, {{.Money.IncomeCount}} invoice{{if ne .Money.IncomeCount 1}}s{{end}})</span></dt>
+        <dd class="text-lg font-semibold tabular-nums">{{.Money.Income.Format}}</dd>
+      </div>
+      {{/* Two expense figures, both labelled, because they answer different questions and
+           the Difference subtracts the second one. The first is what left the account; the
+           second is what it cost, which is the P&L's figure (F8.4) and the only one net
+           profit can use without double-counting claimable GST. Showing only the inc-GST
+           one next to the difference made the three lines look like they did not add up. */}}
+      <div class="flex items-baseline justify-between gap-3">
+        <dt class="text-slate-700">Expenses paid <span class="text-xs text-slate-500">(inc GST, {{.Money.ExpenseCount}} recorded)</span></dt>
+        <dd class="text-lg font-semibold tabular-nums">{{.Money.Expenses.Format}}</dd>
+      </div>
+      {{if .Money.DifferenceUsesExGST}}
+      <div class="flex items-baseline justify-between gap-3">
+        <dt class="text-sm text-slate-600">Cost ex GST <span class="text-xs text-slate-500">(GST {{.Money.ExpensesGST.Format}} claimed back)</span></dt>
+        <dd class="text-sm tabular-nums text-slate-600">{{.Money.ExpensesExGST.Format}}</dd>
+      </div>
+      {{end}}
+      <div class="flex items-baseline justify-between gap-3 border-t border-slate-200 pt-3">
+        <dt class="font-medium">Difference</dt>
+        <dd class="text-lg font-semibold tabular-nums {{if .Money.Difference.IsNegative}}text-red-800{{end}}">{{.Money.Difference.FormatSigned}}</dd>
+      </div>
+      <div class="flex items-baseline justify-between gap-3">
+        <dt class="text-slate-600 text-xs">Payments received <span class="text-slate-500">({{.Money.ReceivedCount}})</span></dt>
+        <dd class="text-sm tabular-nums text-slate-600">{{.Money.Received.Format}}</dd>
+      </div>
+    </dl>
+    <p class="mt-3 text-xs text-slate-500">
+      Income and the difference are ex GST, like the profit and loss: it is the only basis on
+      which a GST-registered business's income and spending are comparable. Payments received
+      is separate, so the same work is not counted twice.
+      <a class="underline underline-offset-2" href="/reports">Full report</a>
+    </p>
+    {{end}}
+  </section>
+
+  {{/* The customer search. A plain GET form, so it works with JavaScript off; HTMX
+       upgrades it to live suggestions while typing. */}}
+  <section class="rounded-lg border border-slate-200 bg-white p-5">
+    <h2 class="text-sm font-medium uppercase tracking-wide text-slate-500">Find a customer</h2>
+    <form method="get" action="/customers" class="mt-3 flex flex-wrap items-end gap-2">
+      <div class="min-w-0 flex-1">
+        <label for="customer-q" class="sr-only">Search customers</label>
+        <input id="customer-q" name="q" type="search" value="" autocomplete="off"
+               placeholder="Name or email"
+               hx-get="/search/customers" hx-trigger="input changed delay:250ms, search"
+               hx-target="#customer-search-results" hx-swap="innerHTML"
+               class="block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+      </div>
+      <button type="submit"
+              class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">
+        Search
+      </button>
+    </form>
+    <div id="customer-search-results" class="mt-3"></div>
+    <p class="mt-3 text-xs text-slate-500">
+      Submitting goes to the full customer list. Typing narrows it here.
+    </p>
+  </section>
+</div>
+
+{{/* Unpaid first among the lists: it is the only one that asks the owner to do
+     something. */}}
+<section class="mt-6">
+  <div class="flex flex-wrap items-baseline justify-between gap-2">
+    <h2 class="text-lg font-semibold tracking-tight">Unpaid invoices</h2>
+    {{if not .UnpaidErr}}
+    <p class="text-sm text-slate-600">
+      <span class="font-medium text-slate-900">{{.Unpaid.Total.Total.Format}}</span> owing
+      {{if .Unpaid.Total.OverdueCount}}· <span class="font-medium text-amber-900">{{.Unpaid.Total.OverdueTotal.Format}} overdue</span> on {{.Unpaid.Total.OverdueCount}} invoice{{if ne .Unpaid.Total.OverdueCount 1}}s{{end}}{{end}}
+    </p>
+    {{end}}
   </div>
-  <div class="rounded-lg border border-slate-200 bg-white p-4">
-    <dt class="font-medium">Sessions</dt>
-    <dd class="mt-1 text-slate-700">
-      <a class="underline underline-offset-2" href="/settings/sessions">Manage</a>
-      — a 30-day sliding session, capped absolutely.
-    </dd>
-  </div>
-  <div class="rounded-lg border border-slate-200 bg-white p-4">
-    <dt class="font-medium">Two-factor</dt>
-    <dd class="mt-1 text-slate-700">
-      <a class="underline underline-offset-2" href="/settings">Settings</a>
-      — optional, off by default.
-    </dd>
-  </div>
-</dl>
+  {{with .UnpaidErr}}
+  <p class="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="alert">{{.}}</p>
+  {{else}}
+    {{if .Unpaid.Invoices}}
+    <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+      <table class="min-w-full text-sm">
+        <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+          <tr>
+            <th class="px-4 py-2 font-medium">Number</th>
+            <th class="hidden px-4 py-2 font-medium sm:table-cell">Customer</th>
+            <th class="hidden px-4 py-2 font-medium sm:table-cell">Due</th>
+            <th class="px-4 py-2 text-right font-medium">Outstanding</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {{range .Unpaid.Invoices}}
+          <tr class="hover:bg-slate-50">
+            <td class="px-4 py-2">
+              <a class="whitespace-nowrap font-medium underline-offset-4 hover:underline" href="/invoices/{{.ID}}">{{.Number}}</a>
+              {{/* Only the facts worth a badge. The list is already "issued or part-paid"
+                   and nothing else, so printing "issued" on every row is noise; "part-paid"
+                   is worth knowing because it explains why the amount is lower than the
+                   invoice total. The value is printed, not compared to a literal, so a
+                   status rename cannot silently drop the badge. */}}
+              {{if .IsPartPaid}}<span class="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-700">part-paid</span>{{end}}
+              {{if .Overdue}}<span class="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-900">overdue</span>{{end}}
+              {{/* Measured at 375 px: four columns needed 424 px of a 342 px card, which
+                   wrapped the invoice number over four lines and pushed the Outstanding
+                   heading off the edge. Below `sm` the customer and the due date move
+                   under the number instead — the same crowding-out rule the payments
+                   screen uses — so the row says everything without a sideways scroll. */}}
+              <span class="mt-0.5 block text-xs text-slate-600 sm:hidden">
+                {{if .Customer.Name}}{{.Customer.Name}} · {{end}}due {{.DueDate.Format "2 Jan 2006"}}
+              </span>
+            </td>
+            <td class="hidden px-4 py-2 sm:table-cell">
+              {{if .Customer.Name}}<a class="underline-offset-4 hover:underline" href="/customers/{{.Customer.ID}}">{{.Customer.Name}}</a>{{else}}<span class="text-slate-400">—</span>{{end}}
+            </td>
+            <td class="hidden px-4 py-2 tabular-nums text-slate-600 sm:table-cell">{{.DueDate.Format "2 Jan 2006"}}</td>
+            <td class="whitespace-nowrap px-4 py-2 text-right tabular-nums">{{.Outstanding.Format}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    <p class="mt-2 text-xs text-slate-500">
+      {{if gt .Unpaid.Total.Count .UnpaidLimit}}Showing the {{.UnpaidLimit}} soonest due of {{.Unpaid.Total.Count}}.
+      {{else}}{{.Unpaid.Total.Count}} invoice{{if ne .Unpaid.Total.Count 1}}s{{end}}. {{end}}
+      <a class="underline underline-offset-2" href="/invoices?status=overdue">Overdue</a> ·
+      <a class="underline underline-offset-2" href="/invoices?status=issued">Unpaid</a> ·
+      <a class="underline underline-offset-2" href="/invoices?status=part-paid">Part-paid</a>
+    </p>
+    {{else}}
+    {{template "empty" (dict "title" "Nothing is owed" "body" "No issued invoice has money outstanding. Drafts are not debts and voided invoices are not payable, so neither appears here." "actionHref" "/invoices/new" "actionLabel" "Write an invoice")}}
+    {{end}}
+  {{end}}
+</section>
+
+<div class="mt-6 grid grid-cols-1 items-start gap-4 md:grid-cols-2">
+  {{/* Recent payments. Five rows, because the page is a summary: the full list is one
+       link away and shows every row with its reference. */}}
+  <section>
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <h2 class="text-lg font-semibold tracking-tight">Recent payments</h2>
+      <a class="text-xs text-slate-600 underline underline-offset-2" href="/payments">All payments</a>
+    </div>
+    {{with .RecentErr}}
+    <p class="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="alert">{{.}}</p>
+    {{else}}
+      {{if .Recent}}
+      <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+        <table class="min-w-full text-sm">
+          <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+            <tr>
+              <th class="px-4 py-2 font-medium">Received</th>
+              <th class="px-4 py-2 font-medium">Invoice</th>
+              <th class="px-4 py-2 text-right font-medium">Amount</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            {{range .Recent}}
+            <tr class="hover:bg-slate-50">
+              <td class="px-4 py-2 tabular-nums text-slate-600">{{.PaidOn.Format "2 Jan 2006"}}</td>
+              <td class="px-4 py-2">
+                <a class="font-medium underline-offset-4 hover:underline" href="/invoices/{{.InvoiceID}}">{{.InvoiceNumber}}</a>
+                {{if .CustomerName}}<span class="block text-xs text-slate-500">{{.CustomerName}}</span>{{end}}
+              </td>
+              <td class="px-4 py-2 text-right tabular-nums">{{.Amount.Format}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{else}}
+      <p class="mt-3 rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-600">
+        No payments in the last 30 days.
+      </p>
+      {{end}}
+    {{end}}
+  </section>
+
+  {{/* Upcoming recurring invoices. The date and the total are what the scheduler will
+       do, computed by the same schedule and the same line arithmetic (F11.2). */}}
+  <section>
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <h2 class="text-lg font-semibold tracking-tight">Upcoming recurring invoices</h2>
+      <a class="text-xs text-slate-600 underline underline-offset-2" href="/recurring">All templates</a>
+    </div>
+    {{with .UpcomingErr}}
+    <p class="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="alert">{{.}}</p>
+    {{else}}
+      {{if .Upcoming}}
+      <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+        <table class="min-w-full text-sm">
+          <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+            <tr>
+              <th class="px-4 py-2 font-medium">Next issue</th>
+              <th class="px-4 py-2 font-medium">Customer</th>
+              <th class="px-4 py-2 text-right font-medium">Total</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            {{range .Upcoming}}
+            <tr class="hover:bg-slate-50">
+              <td class="px-4 py-2 tabular-nums text-slate-600">
+                {{.NextIssue.Format "2 Jan 2006"}}
+                {{if .Due}}<span class="ml-1 rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-900">due</span>{{end}}
+              </td>
+              <td class="px-4 py-2">
+                {{if .CustomerID}}<a class="underline-offset-4 hover:underline" href="/customers/{{.CustomerID}}">{{.CustomerName}}</a>{{else}}{{.CustomerName}}{{end}}
+                {{with .Reference}}<span class="block text-xs text-slate-500">{{.}}</span>{{end}}
+              </td>
+              <td class="px-4 py-2 text-right tabular-nums">{{if .TotalOK}}{{.Total.Format}}{{else}}<span class="text-slate-400">—</span>{{end}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      <p class="mt-2 text-xs text-slate-500">
+        Issued and emailed automatically unless the template says otherwise.
+        A row marked <span class="rounded bg-amber-100 px-1 py-0.5 text-amber-900">due</span>
+        is already owed and the worker has not caught up yet.
+      </p>
+      {{else}}
+      <p class="mt-3 rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-600">
+        No active recurring invoices.
+        <a class="underline underline-offset-2" href="/recurring/new">Set one up</a>
+        if a customer pays the same amount every month.
+      </p>
+      {{end}}
+    {{end}}
+  </section>
+</div>
 {{- end}}

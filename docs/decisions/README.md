@@ -802,3 +802,37 @@ and it is a different function whose name says so.
     produced a PDF contradicting the ledger); a separate "statement" PDF alongside the
     invoice (a second document to explain, and the invoice itself is the obvious place for
     the figure).
+
+# ADR-020 — Dark mode is a redefined palette, not `dark:` on every utility
+
+- Status: accepted (2026-11-29, owner request: "add a dark mode, switchable in settings")
+- Context: the templates carry roughly a thousand palette utilities (`bg-white`,
+  `text-slate-600`, `border-slate-200`). Two ways to make them dark:
+  - **`dark:` variants on every utility.** Tailwind's own mechanism. It needs one edit per
+    utility, every future screen must remember them, and the failure mode is silent: a
+    card that forgets `dark:bg-slate-800` is white on a black page, noticed only by eye.
+  - **Redefine the palette once.** Tailwind v4 emits `var(--color-slate-600)` from a
+    `@theme` block, so setting those custom properties under `[data-theme="dark"]` changes
+    every existing utility at once. No template changes at all.
+- Decision: redefine the palette in one block in `web/input.css`, keyed on
+  `<html data-theme="dark">`, which the server renders from the account's saved preference.
+  Two idioms are handled by name because a flip gets them wrong:
+  - **the primary button** (`bg-slate-900 text-white`, 30 identical occurrences) would become
+    pale-on-dark and read as disabled, so it is restored to a solid high-contrast control;
+  - **document content** (`<pre>` for the email body, the TOTP secret, the invoice preview)
+    keeps its own white-on-dark-ink colours: the owner must see what a recipient sees.
+  Print resets the palette to light unconditionally.
+- Consequences:
+  - `bg-slate-50` means two different colours in the two themes. That is the price, and it
+    is why the two exceptions above are commented rather than assumed.
+  - A new screen is dark for free, as long as it uses the same tokens — which every screen
+    does, because the tokens are what the existing markup already uses.
+  - The preference lives on the account row rather than in the browser, so it needs no
+    script (Q1) and cannot flash the wrong theme. The cost is a non-secret hint cookie so
+    the session-less sign-in page can honour it.
+  - Contrast is checked with the WCAG formula and recorded as numbers, not chosen by feel:
+    text ≥ 4.5:1 on page and card, and the card is delineated by a border at ≥ 1.5:1 because
+    a luminance step big enough to read as a card at this level is a grey slab.
+- Alternatives rejected: `dark:` per utility (a thousand edits and a permanent tax);
+  `prefers-color-scheme` only (ignores an explicit choice); localStorage + inline script
+  (flash, and dead with JavaScript off).

@@ -12,7 +12,35 @@
 </p>
 {{end}}
 
+{{/* Appearance first: it is the section a person comes to this page expecting to change,
+     and it applies immediately (the chosen palette is on the page that renders next,
+     because the server reads the saved preference on every render). */}}
 <section class="mt-8 rounded-lg border border-slate-200 bg-white p-5">
+  <h2 class="text-lg font-semibold tracking-tight">Appearance</h2>
+  <p class="mt-1 text-sm text-slate-600">
+    The colour scheme for this account, on every page and on the sign-in screen. It is
+    saved with the account rather than in this browser, so it follows you to any device
+    and needs no JavaScript.
+  </p>
+  <form method="post" action="/settings/theme" class="mt-4 flex flex-wrap items-end gap-3">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <div class="min-w-0">
+      <label for="theme" class="block text-sm font-medium">Colour scheme</label>
+      <select id="theme" name="theme" class="mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm">
+        {{range .ThemeOptions}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+      </select>
+    </div>
+    <button type="submit"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+      Save
+    </button>
+  </form>
+  <p class="mt-2 text-xs text-slate-500">
+    A printed invoice or report is always light, whatever this is set to.
+  </p>
+</section>
+
+<section class="mt-6 rounded-lg border border-slate-200 bg-white p-5">
   <h2 class="text-lg font-semibold tracking-tight">Email</h2>
   {{if .EmailConfigured}}
   <p class="mt-1 text-sm text-slate-600">

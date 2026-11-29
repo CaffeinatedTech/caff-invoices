@@ -1,8 +1,10 @@
 package web
 
-// The authenticated shell's pages: home, settings, sessions, password, TOTP.
+// The authenticated shell's pages: settings, sessions, password, TOTP. (The dashboard,
+// which is also the authenticated home, lives in dashboard.go.)
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,16 +13,6 @@ import (
 	"github.com/CaffeinatedTech/caff-invoices/internal/auth"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 )
-
-// homePage is the model for home.html.
-type homePage struct {
-	page
-}
-
-// handleHome renders the dashboard placeholder.
-func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
-	s.renderPage(w, r, "home.html", http.StatusOK, homePage{page: s.shell(r, "Dashboard")})
-}
 
 // settingsPage is the model for settings.html.
 type settingsPage struct {
@@ -44,15 +36,35 @@ type settingsPage struct {
 	// unconfigured").
 	EmailConfigured bool
 	EmailMissing    []string
+	// Theme is the saved colour scheme and ThemeOptions the select's closed list. The
+	// list is built here rather than in the template so the values are the ones
+	// store.ParseTheme accepts and nothing else.
+	Theme        string
+	ThemeOptions []filterOption
+}
+
+// themeOptions returns the colour-scheme select's options, with selected resolved.
+func themeOptions(selected string) []filterOption {
+	return []filterOption{
+		{Value: string(store.ThemeLight), Label: "Light", Selected: selected != string(store.ThemeDark)},
+		{Value: string(store.ThemeDark), Label: "Dark", Selected: selected == string(store.ThemeDark)},
+	}
 }
 
 // handleSettings renders the settings page.
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	// One read of the theme per render: the shell already resolved it (page.Theme), and if
+	// that read failed it fell back to light. Reading it a second time here was a duplicate
+	// query whose "do not present a failure as a choice" comment described a distinction the
+	// code did not make — themeOptions("") marks Light either way (M15b review, F10).
+	shell := s.shell(r, "Settings")
 	model := settingsPage{
-		page:       s.shell(r, "Settings"),
+		page:       shell,
 		BreakGlass: s.auth.TwoFactorDisabled(),
+		Theme:      shell.Theme,
 	}
+	model.ThemeOptions = themeOptions(shell.Theme)
 	// The mail preflight lives on this page because "is email configured?" is a question
 	// the owner asks from Settings, not from an invoice they just tried to send.
 	if s.sender != nil {
@@ -78,6 +90,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	// ?saved=password is stateless, cannot be replayed into another session, and
 	// survives a refresh without re-submitting anything.
 	switch r.URL.Query().Get("msg") {
+	case "theme":
+		model.Message = "Appearance saved."
 	case "password":
 		model.Message = "Password changed. Other sessions were signed out."
 	case "2fa-enabled":
@@ -86,6 +100,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		model.Message = "Two-factor authentication is off."
 	}
 	switch r.URL.Query().Get("err") {
+	case "theme":
+		model.Error = "Choose a colour scheme from the list."
+	case "noaccount":
+		model.Error = "There is no account to save that against yet."
 	case "password":
 		model.Error = "The current password was not correct."
 	case "weak":
@@ -397,4 +415,36 @@ func shorten(s string, max int) string {
 // one call.
 func isBadCredentials(err error) bool {
 	return err != nil && err.Error() == auth.ErrBadCredentials.Error()
+}
+
+// handleSetTheme saves the colour scheme and returns to settings.
+//
+// A POST with a CSRF token like every other write, because it changes stored state: the
+// theme is an account preference, not a cookie, so it is a row update and not something a
+// link may do. The value is validated against the closed list before it is stored, so an
+// unknown form value never becomes a CSS attribute.
+func (s *Server) handleSetTheme(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
+	if err := r.ParseForm(); err != nil {
+		http.Redirect(w, r, "/settings?err=theme", http.StatusSeeOther)
+		return
+	}
+	theme, err := store.ParseTheme(r.FormValue("theme"))
+	if err != nil {
+		http.Redirect(w, r, "/settings?err=theme", http.StatusSeeOther)
+		return
+	}
+	if err := store.SetTheme(r.Context(), s.st.DB(), theme); err != nil {
+		if errors.Is(err, store.ErrNoAccount) {
+			http.Redirect(w, r, "/settings?err=noaccount", http.StatusSeeOther)
+			return
+		}
+		s.logger.ErrorContext(r.Context(), "save theme", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if err := store.Audited(r.Context(), s.st.DB(), "account", 1, "theme-changed", string(theme)); err != nil {
+		s.logger.WarnContext(r.Context(), "audit theme change", "err", err)
+	}
+	http.Redirect(w, r, "/settings?msg=theme", http.StatusSeeOther)
 }

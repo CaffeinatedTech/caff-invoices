@@ -202,9 +202,13 @@ func TestHomePageRenders(t *testing.T) {
 			t.Errorf("body is missing %q", want)
 		}
 	}
-	// Q1: the page content must be in the served HTML, not fetched by script.
-	if !strings.Contains(body, "Signed in") {
-		t.Error("page content is not server-rendered: heading absent from the response")
+	// Q1: the page content must be in the served HTML, not fetched by script. The
+	// heading used to be the placeholder's "Signed in"; it is now the dashboard's first
+	// section, which is content no client script produces.
+	for _, want := range []string{"Dashboard", "Unpaid invoices", "Last 30 days"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page content is not server-rendered: %q absent from the response", want)
+		}
 	}
 	// The signed-in shell carries the CSRF token for hx-headers and the logout form.
 	if !strings.Contains(body, "X-CSRF-Token") {

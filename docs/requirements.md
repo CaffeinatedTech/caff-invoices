@@ -593,7 +593,9 @@ Explicitly out of scope, and the UI must not ask for them:
     same transaction that records the generation, so a crash cannot leave an issued
     invoice that was never sent or a send with no invoice.
   - **A failed send never silently disappears**: it surfaces as an error badge on the
-    invoice and in a dashboard list, and is retried per F10.7.
+    invoice and in the held-invoices list on the recurring screen (F11a.4 states what the
+    dashboard shows, and a failed *send* is not the same fact as an *upcoming run*), and is
+    retried per F10.7.
   - **A generation that cannot be sent — suppressed address, hard bounce on record,
     no customer email — issues the invoice and holds it as `unsent` with a loud flag**
     rather than skipping it or sending to a bad address. An invoice that exists but was
@@ -614,6 +616,51 @@ Explicitly out of scope, and the UI must not ask for them:
   an overdue flag where it applies, newest first. A template that has not run yet says so.
   This is a read-only panel and deliberately outside the form: removing a row there is not a
   way to withdraw an invoice a customer already has.
+
+### F11a — Dashboard
+
+The home screen answers five questions, in the order they get asked. It is a starting point,
+not a second set of books: every figure links to the screen that owns it, and every figure is
+that screen's own reader rather than a second sum, so the two cannot disagree.
+
+- **F11a.1** **Unpaid invoices**, soonest due first, with the total owing and the overdue part
+  broken out (count and amount). A draft is not a debt and a voided invoice is not payable, so
+  neither appears — the list is the invoices `Invoice.Outstanding` makes positive, not a status
+  filter that could drift from the invoice page's derivation.
+- **F11a.2** **Income and expenses for the last 30 days**, as a range of Sydney calendar days
+  ending today, both figures shown plus their difference. Income is issued-invoice value **ex
+  GST** by issue date; expenses are shown **inc GST** (what left the account) *and* **ex GST**
+  (what it cost), and the difference uses the ex-GST figure. **Payments received is a third,
+  separate figure** (F8.2).
+  - **The difference is the P&L's number**, not a second formula: for the same period it must
+    equal `ProfitAndLoss.NetProfit`, so the dashboard and the report cannot disagree about a
+    month. That is why the ex-GST cost is subtracted rather than the cash that left the
+    account — a registered business can claim the GST back, so treating it as a cost would
+    understate the figure by money it recovers.
+  - **"Ex GST" means F8.4's rule, including its second half**: for an **unregistered** business
+    the GST recorded on a purchase is part of its cost, so the two expense figures are the
+    same number and no claim line is shown. Taking GST out anyway would raise the figure by
+    money that cannot be recovered, which is the wrong direction to be wrong in.
+  - GST is never added to income or subtracted from it as though it were profit.
+- **F11a.3** **Recent payments**, newest first, each with its date, invoice number (linking to
+  the invoice) and customer. Deleted payments do not appear (F5.5).
+- **F11a.4** **Upcoming recurring invoices**: the next issue date and total for each active
+  template, soonest first, computed by the same schedule arithmetic the scheduler uses
+  (F11.1) and the same line totals a generated invoice will carry (F11.2). A template marked
+  `due` is one the worker has not caught up with yet.
+- **F11a.5** **A customer search bar.** A GET — it reads and changes nothing — returning
+  suggestions with the customer's unpaid total. It is a full-page submit with JavaScript off
+  and live suggestions with it (progressive enhancement, Q1). It is bounded by the same search
+  length limit as every other list (an oversized query is a message, not a 500).
+- **F11a.6** **A section that fails to load says so.** An empty list and an unreadable one look
+  identical, and on this screen "nothing overdue" and "we could not read your invoices" are
+  different answers; each section carries its own warning and the rest of the page still
+  renders. A dashboard that quietly drops a figure is worse than one that says it could not be
+  built.
+- **F11a.7** **The clock is injected**, not read in the query layer: the window and `overdue`
+  are both functions of now, and a test that cannot move it can only assert the easy half.
+- **F11a.8** **Nothing about personal bank lines appears here** (ADR-010). The dashboard is not
+  a reconciliation nag and has no unreconciled counter, percentage or adjustment.
 
 ### F12 — Operations
 
@@ -738,6 +785,29 @@ Explicitly out of scope, and the UI must not ask for them:
 - **Q6** `go build ./...`, `go vet ./...`, `gofmt -l .`, `go test ./...` clean, offline,
   before anything is called done.
 - **Q7** Idle RSS comfortably under 100 MB.
+- **Q9** **Dark mode is an account preference, applied server-side.** The owner chooses light
+  or dark in Settings; the choice is a column on the account row and is written into
+  `<html data-theme="…">` on every render, so the correct palette is in the first byte.
+  - **No flash and no script.** A `localStorage` + inline-script approach would paint the
+    wrong theme for a frame and would not work with JavaScript off (Q1); a
+    `prefers-color-scheme` media query would ignore an explicit choice. The server knows the
+    preference, so neither is needed.
+  - **Implemented by redefining the palette, not by `dark:` on every utility.** One block in
+    `web/input.css` flips the colour tokens; a new screen is dark because it uses the same
+    tokens as every other, not because someone remembered to add a variant. The two cases a
+    flip gets wrong are handled by name: the primary button (`bg-slate-900 text-white`)
+    and genuine document content (`<pre>`, the TOTP secret), which keep their own colours.
+  - **Contrast is measured, not eyeballed, and asserted in the build.** Body, secondary and
+    muted text all ≥ 4.5:1 on both the page and a card (muted is used for real text, so the
+    3:1 large-text allowance is not claimed for it); the card is delineated by a border at
+    ≥ 1.5:1 because a luminance step large enough to read as a card is a grey slab.
+    `scripts/css-check.py` fails the build when a pair drops below its floor.
+  - **Print is always light.** A dark P&L or invoice is unreadable on paper; the palette is
+    reset in `@media print` and `scripts/css-check.py` asserts the rule exists (a print-only
+    regression is invisible on screen).
+  - **The sign-in page follows the choice** through a non-secret hint cookie, because there is
+    no session to read the row with. A fresh browser gets light, and a crafted cookie is
+    ignored (allow-listed on read) rather than becoming a CSS attribute.
 - **Q8** Usable at 375 px wide, since invoices get chased from a phone. The page measure is
   `max-w-6xl` (72rem) on a wide screen: the invoice editor's line table is eight columns, and
   a narrower page squeezed the description — the only field with real text — to a few words.

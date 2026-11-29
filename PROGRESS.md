@@ -3493,3 +3493,304 @@ Two process notes, both costing time:
   all along).
 - `go test` with a debug `t.Logf` slice that is too short silently shows nothing; the panel
   was fine.
+
+### M15 follow-up 5 — the PDF line items lost their figures (2026-11-29)
+
+> The invoice PDF template is missing the Amount value in the line items.
+
+Reproduced from the owner's screenshot: a rendered invoice with an item code printed the
+quantity, unit price and line total underneath the **description**, and left the **AMOUNT**
+column empty. The figures were present and correct in the text layer — `pdftotext -layout`
+showed them next to the right words — which is why nothing noticed.
+
+**Cause.** `painter.table` positions each row's figures with `SetXY(marginLeft+w.desc, startY)`,
+i.e. "just past the description column". The ITEM column (M15, `GeneratorVersion` 2) is drawn
+*before* the description but is not part of `w.desc`, so every figure was drawn `w.item` (76pt)
+too far left — QTY landed on the end of the description, and AMOUNT landed in the space
+between UNIT PRICE and AMOUNT. It is exactly the class of bug the ITEM column introduced, and
+only documents that carry a code were affected; the owner has been using item codes since M15,
+so every invoice issued since then printed this way. The figures themselves were always the
+store's (no re-derivation), so no money figure was ever wrong — the *amount* column was simply
+empty and the numbers sat in the wrong place.
+
+**Fix.** `figuresX := marginLeft + w.item + w.desc`, with the reason in a comment: the origin
+is after every column already drawn, not after the description alone. `GeneratorVersion` 3 → 4
+(the renderer changed; a stored v3 document stays identifiable) and the committed fixture
+regenerated.
+
+**Why the tests missed it, and what now catches it.** Every layout assertion in
+`internal/pdf/pdf_test.go` reads flat extracted text, and flat text cannot see an x coordinate —
+`TestEveryFigureOnThePageComesFromTheDocument` found `$110.00` on the page and was satisfied
+while AMOUNT was empty. New `TestFiguresSitInTheColumnsTheyBelongTo` extracts word bounding
+boxes (`pdftotext -bbox-layout`) and asserts each of QTY, UNIT PRICE and AMOUNT holds exactly
+the right figure on the line's row, banded to that row by the item code's own y. Mutation-checked:
+with the fix reverted it fails on all three columns, with the fix it passes. This is the M6 debt
+"checked by reading extracted text, not screenshotted" being paid off — at least for the one
+part of the layout where a figure can silently move.
+
+**Evidence.** `go build ./...`, `go vet ./...`, `gofmt -l .` clean; `go test ./...` all 14
+packages ok offline. Rendered the sample with an item code to PNG and read the page: AMOUNT now
+carries `$110.00` in the right-hand column, aligned with the header. Fixture
+`docs/reviews/fixtures/invoice-sample.pdf` regenerated (new sha256).
+
+**Deferred.** Nothing. A visual regression check for the whole page (the M6 debt in full) still
+does not exist; this one test covers the figures, not the document.
+
+## 2026-11-29 — dashboard (owner feedback)
+
+Milestone: 15a (dashboard)   Status: done
+Requirements: F11a (new). Owner ask: "make the dashboard more useful — unpaid invoices,
+recent payments, income and expenses in the last 30 days, customer search bar, upcoming
+recurring invoices."
+
+**What happened**
+
+- The placeholder home page is gone. `/` now reads one aggregate
+  (`internal/store/dashboard.go`, `store.ReadDashboard`) and renders five sections.
+- The design decision that mattered: **no new arithmetic**. Unpaid invoices come from
+  `ListInvoices` (so status, outstanding and overdue are the same derivation the invoice
+  page shows); recent payments and the cash figure come from `ListPayments` (so a deleted
+  payment is excluded in one place, F5.5); upcoming recurring invoices come from
+  `ListRecurringTemplates` through the same `invoice.Schedule` the worker uses and the
+  same `invoice.ComputeTotals` a generated invoice uses. The dashboard therefore cannot
+  drift from the screens it links to. The alternative — five hand-written SUM queries —
+  would have been shorter to write and wrong the first time a rule changed.
+- The 30-day window is a **range of Sydney calendar days** (`LastDays(now, 30)`, inclusive
+  at both ends), not a rolling 720 hours. Two reasons: a payment at 11:30 pm belongs to
+  the day the payments screen shows, and Australia/Sydney has two UTC offsets a year.
+- **The difference is the P&L's number.** The first version subtracted the inc-GST spend,
+  which is the honest answer to "what left the account" and the wrong answer to "what did
+  I make": for the same month the dashboard and the P&L differed by the GST on the
+  expenses. Caught by opening `/reports` in the same browser session and comparing. Fixed
+  by subtracting the ex-GST cost with report.go's rule for both registration modes, and by
+  showing *both* expense figures labelled — what left the account, and what it cost with
+  the GST that is claimed back — because with only one of them on screen the three lines
+  looked like they did not add up. Verified live: `$50.00 paid − $4.55 GST = $45.45`, and
+  `$554.54 − $45.45 = $509.09`, which is exactly the P&L's net profit for the same year.
+- Payments received is a third, separate figure (F8.2) — the dashboard says so in a
+  sentence under the figures, because the number an owner expects to be "income" is
+  usually the cash one.
+- `GET /search/customers` is the search bar's live half: a GET (it reads), behind the auth
+  gate, rendered as one partial. Typing debounces to it; submitting goes to `/customers`.
+  The suggestions carry what the customer owes, because "does Acme still owe me?" is why
+  someone types a name there.
+- Each section carries its own read error. An empty list and an unreadable one look
+  identical, and on this screen "nothing overdue" and "we could not read your invoices"
+  are opposite answers.
+
+**Two real defects, both found by measuring at 375 px rather than by looking:**
+
+- The unpaid table needed 424 px inside a 342 px card, so the invoice number wrapped over
+  four lines and the Outstanding heading sat off the edge. Below `sm` the customer and due
+  date now move under the number (the same rule the payments screen already uses), and the
+  table no longer scrolls at 375 px: wrapper 342, content 342.
+- A search suggestion rendered inside an `<li>` was **de-flexed**: `app.css` sets an
+  unlayered `li a, p a, …` touch-target rule, and an unlayered rule beats Tailwind's
+  layered `.flex`. Measured, the anchor computed to `display: inline-block` and was 127 px
+  wide instead of 300, so the name truncated to "Test…". Rows are `<div>`s now and the
+  anchor carries `w-full`; the fix is pinned by `TestDashboardSuggestionRowIsNotProse`.
+  This is the second time this file's unlayered rules have beaten a utility class — the
+  first is recorded in `web/input.css`.
+- Also fixed from the screenshots: the two top cards were stretched to equal height by the
+  grid, leaving the search card a large empty panel at 1440 px (`items-start`). And the
+  empty unpaid state said "Every issued invoice has been paid" on a brand-new install,
+  which asserts something that is not true; it now says no issued invoice has money
+  outstanding.
+
+**Evidence**
+
+- `make check` clean: `gofmt -l .` empty, `go vet ./...`, `go build ./...`,
+  `go test ./...` (all packages ok), `scripts/css-check.py` (197 classes, 4 print rules).
+- New tests: `internal/store/dashboard_test.go` (window is inclusive and in Sydney; drafts
+  and void excluded from unpaid; income ex GST / expenses inc GST / distinct received;
+  deleted payment leaves the list and the total; the difference equals the P&L's net profit
+  for the same window with a registered business, and does not strip unrecoverable GST for
+  an unregistered one; upcoming excludes inactive and ended templates; search reports unpaid
+  and refuses an oversized query) and
+  `internal/web/dashboard_test.go` (page shows all five sections with real rows; a paid
+  invoice leaves the list and its totals; the search endpoint returns a fragment, explains
+  a one-character query, offers to add a customer, refuses an oversized query, treats `%`
+  as data; the route is behind the gate and is a GET; the page parses and every submit
+  button has a form; the suggestion row is not prose).
+- Live in Chrome against the dev database, at 1440x1000 and 375x812 (a real emulated
+  viewport, not a resized headless window): `document.documentElement.scrollWidth == 375`,
+  every table wrapper `clientWidth == scrollWidth`, the search input 44 px tall, and a real
+  HTMX search for "test" returning "Test customer · test@example.com · $310.00 owing" with
+  a link to `/customers/1`. A fresh database (`CAFF_DEV_DATA_DIR=/tmp/devfresh`) was
+  checked for the empty states.
+
+**Deferred / open**
+
+- The unpaid list shows at most 8 and the payments/upcoming lists 5, each with a link to
+  the full screen. No paging on the dashboard itself; if that ever matters the store
+  functions already take a limit.
+- Reads are full scans of the invoice, payment and expense tables in Go, exactly like
+  `ListInvoices` and the P&L already are, with the same ~10k-row ceiling and the same
+  upgrade path (a materialised `amount_paid_cents`). Recorded as a `ponytail:` comment in
+  `dashboard.go` rather than left implicit.
+- F11.7 said a failed send "surfaces in a dashboard list"; the held-invoices list is on
+  the recurring screen, and the dashboard shows upcoming runs, which is a different fact.
+  `requirements.md` now says where a held invoice actually appears, rather than promising
+  a dashboard list that does not exist.
+
+**Review round**
+
+An adversarial review is in `docs/reviews/M15a-dashboard.md` (no P1; two P2, five P3). All
+were fixed rather than waived, and the response is appended to that report:
+
+- **P2-1, the one real bug:** `overdue` was taken from `ListInvoices`, which derives it from
+  `time.Now()`, so the `now` parameter threading through `ReadDashboard` was dead and F11a.7
+  was untrue. The reviewer proved it with a clock injected two months after a due date and an
+  overdue count of zero. Now re-derived from `invoice.State` with the injected clock, the same
+  way `report.go` does it for the P&L, and pinned by a test that uses a 2099 due date so the
+  wall clock cannot make it pass.
+- **P2-2:** the per-customer "owing" figure in the search had no test at all; deleting its
+  draft/void guard left the suite green. Now covered with a draft, a void and a paid invoice.
+- **P3-1:** I had written comments claiming a failed read costs one section while the code
+  returned on the first error. Fixed the code, not the comment — `ReadDashboard` returns a
+  Dashboard whose sections each carry their own error — and added a test that breaks exactly
+  one reader by renaming the recurring tables.
+- **P3-2:** the header claimed the sections shared a scan and they did not (the invoice table
+  was read twice, the payments table twice, plus a third invoice scan per search keystroke).
+  Now genuinely shared: one invoice scan, one payment scan. The comment records the remaining
+  cost and the ceiling it inherits.
+- P3-3 (GST flag hard-coded in the search), P3-4 (dead fields, a byte-counted "two characters",
+  a `printf "%s"` status comparison in a template) and P3-5 (three surviving mutations) are
+  also fixed; the three mutations now fail their tests.
+
+**Review round**
+
+`docs/reviews/M15b-dark-mode.md`. No P1. Six P2/P3 findings fixed rather than waived:
+
+- **F4 (P2), the important one:** the hint cookie's justification was false — `/login` already
+  read the account row twice — so the cookie was deleted along with its plumbing (~90 lines
+  net). The sign-in page reads the row like every other page. This also removed the stale-hint
+  case (dark shown for an account changed to light from another device).
+- **F6 (P2):** the "document content" rule selected `p.font-mono`, which also matched the
+  Message-ID line on the invoice's email-attempt table — one full-width white slab per send
+  attempt on a frequently-visited page. Replaced with an explicit `totp-secret` marker class on
+  the two blocks that actually need it (the review caught a bug my own browser pass missed
+  because no send had been attempted).
+- **F7 (P2):** nothing tested that signing in set the hint — deleting the call left the suite
+  green. Moot after F4, but the replacement test asserts the *row* decides on the anonymous
+  page with no cookies at all, which is the property that now matters.
+- **F1:** `web/input.css` and the committed `app.css` had diverged (a token was 60% in the
+  sheet, 56% in the source) and every check passed, because they all read the committed file.
+  `make css-check` now regenerates and diffs, so that class of drift fails the build; verified
+  by mutating both the sheet and the source.
+- **F2/F3/F8/F9/F10/F13:** a dead `.invoice-document` selector (there is no document preview
+  element — the invoice is a PDF download) and the matching false claim in Q9/ADR-020; a
+  migration comment that said the CHECK "folds" an empty string when it refuses it; the primary
+  button losing its hover state (the unlayered exception beats the `hover:` utility, the same
+  cascade fact this file already records); the now-dead `shellFromContext`; a duplicate theme
+  read in settings whose comment described a distinction the code did not make; and the
+  button count in ADR-020 (30, not 29).
+
+Recorded for the next session: the review could not confirm the rendered result, the focus
+ring or the native control popups (no browser in its sandbox), so the 375 px / 1440 px check in
+this entry is the one that stands as evidence for those — and there are no `focus:` utilities
+anywhere in this app, so the focus ring is the browser's own outline, which follows
+`color-scheme: dark`. That was visually confirmed in Chrome, not asserted by a test.
+
+**Next**
+
+- Nothing outstanding for this request. If the owner wants the dashboard to nag about a
+  failed send, that is a deliberate addition to F11a, not a bug — and it must not become
+  the unreconciled-counter nag ADR-010 forbids.
+
+## 2026-11-29 — dark mode (owner request)
+
+Milestone: 15b (dark mode)   Status: done
+Requirement: Q9 (new). ADR-020 (new). Owner ask: "add a dark mode, switchable in the
+settings."
+
+**What happened**
+
+- The templates carry ~1000 palette utilities. The obvious approach is a `dark:` variant on
+  each one; that is ~1000 edits that every future screen has to remember, and the failure is
+  silent (a card that forgets `dark:bg-slate-800` is white on a black page). Tailwind v4
+  emits `var(--color-slate-600)` for `text-slate-600`, so the whole thing is instead one
+  token override in `web/input.css` under `[data-theme="dark"]` — **zero template changes**,
+  and a new screen is dark because it uses the same tokens as every other.
+- Two idioms a flip gets wrong, handled by name: the primary button
+  (`bg-slate-900 text-white`, 29 identical occurrences) would be pale-on-dark and read as
+  disabled, so it is restored to a solid high-contrast control; and genuine document content
+  (`<pre>` for the email body, the TOTP secret/URI) keeps its own colours, because the owner
+  must see what a recipient or an authenticator sees.
+- The preference is a column on the account row (migration `0008`), not a browser setting:
+  a `localStorage` + inline-script approach flashes the wrong theme for a frame and is dead
+  with JavaScript off (Q1), and a `prefers-color-scheme` query would ignore an explicit
+  choice. The server writes `data-theme` into `<html>` on every render, so the correct
+  palette is in the first byte.
+- Print resets the palette to light unconditionally, and `css-check.py` now asserts that
+  rule exists — a print-only regression is invisible on screen.
+
+**Three real defects, all found by looking at the rendered page rather than at the code:**
+
+- **`<code>` was white-on-white.** My first "document content" rule covered `pre` *and*
+  `code`; an inline `code` span appears inside the amber SMTP warning ("Nothing can be sent
+  until these are set: CAFF_SMTP_HOST …"), so the variable names were set white on white and
+  invisible. Measured on the settings page. Only block-level `<pre>` gets the document
+  treatment now; inline code inherits the prose colours.
+- **The palette was muddy.** Cards sat at 1.07:1 against the page, and the amber banner was a
+  brown wash. At these dark levels a luminance step big enough to read as a card is a grey
+  slab, so the separation is carried by the **border** (1.88:1) and the recessed fills
+  instead, with a small card lift. Every text pair was then verified with the WCAG formula
+  rather than by eye:
+
+  ```
+  body text on a card                 8.96  (need 4.5)  pass
+  secondary text on a recessed fill   6.08  (need 4.5)  pass
+  primary text on a card             15.50  (need 4.5)  pass
+  secondary text on a card            6.71  (need 4.5)  pass
+  muted text on a card                4.54  (need 4.5)  pass   [was 3.85 at 56%; raised to 60%]
+  card border vs page                 1.88  (need 1.5)  pass
+  amber / emerald / red banner text  10.50 / 11.00 / 10.22  (need 4.5)  pass
+  primary button label               14.75  (need 4.5)  pass
+  ```
+- **Signing out turned the sign-in page white.** The theme travelled in a hint cookie that
+  `clearSessionCookies` also cleared, so the one screen the cookie exists for lost it at
+  exactly the moment it is used. That is a habit copied from multi-user apps; this is a
+  single-account app (F1.1), so there is no "next user" to protect. Found by signing out in a
+  browser — every test signed *in*.
+- **Then the review showed the cookie was unnecessary in the first place** (F4): `/login`
+  already reads the account row twice (`AccountExists`, then `CredentialsForUsernameFirst`,
+  which loads the hash and secret), so a cookie "to avoid an unauthenticated row read" bought
+  nothing while adding a second source of truth — which had already produced the bug above and
+  could show a stale palette when the choice was changed on another device. Deleted, with the
+  render path, the two hint tests and the cookie-name plumbing: ~90 lines net removed, and the
+  sign-in page now reads the row directly. Every one of those bugs is a consequence of my own
+  invented constraint, not of the requirement.
+
+Also worth recording because it cost time: the hint cookie was dead code for two rounds.
+First the anonymous page only consulted it when the *database read failed*, then `loginModel`
+passed a bare `context` with no request so the cookie was never even looked for. Both were
+caught by a test that presents the cookie and asserts the attribute — not by reading it.
+
+**Evidence**
+
+- `make check` clean: `gofmt -l .` empty, `go vet ./...`, `go build ./...`,
+  `go test ./...` (all 14 packages ok offline), `make css-check` (198 classes, 5 print rules
+  including the dark-print assertion, 11 contrast pairs, and the committed sheet regenerating
+  identically from `web/input.css`).
+- New tests: `internal/store/theme_test.go` (defaults to light with no account and with a
+  NULL column; round trip; refusal of every value outside the closed list; credentials and
+  TOTP untouched by a theme write; `ErrNoAccount` when there is no row; schema CHECK refuses
+  an unknown value; migration on an existing account row) and `internal/web/theme_test.go`
+  (`data-theme` in the served HTML on every page and nothing reading storage; dark applies to
+  every screen; a second browser sees the row rather than its own storage; the sign-in page
+  follows the hint; a crafted hint is ignored; sign-out keeps the hint; the switch is POST +
+  CSRF and refuses an unknown value with a message; the attribute is always allow-listed).
+- Live in Chrome against the dev database at 1440x1000 and 375x812: switched to dark through
+  the real Settings form, confirmed the select shows dark and "Appearance saved." appears;
+  every screen dark; the settings page readable (the `<code>` fix); reports readable; the
+  invoice editor's selects and date inputs dark; the sign-in page dark after signing out;
+  print media resolves the palette back to `#f8fafc`/`#0f172a`.
+
+**Deferred / open**
+
+- No "follow the system" option. It would need a `prefers-color-scheme` query for the default
+  and a third stored state, which is a feature nobody has asked for; the two explicit choices
+  are what the request named.
+- No per-page transition/animation on switching. It is a full page load, and animating a
+  background on a form submission is a distraction rather than a delight.

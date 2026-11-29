@@ -160,6 +160,10 @@ From `docs/requirements.md` §9. In short, for any milestone:
    `docs/reviews/`. Findings are either fixed or explicitly accepted in writing.
 6. No secret, real customer detail, or key in the repo or in the diff.
 7. For anything user-facing: checked at 375 px and 1440 px.
+8. **Committed.** Work is not done because the tests pass — it is done when it is in the
+   history. Commit every completed piece of work, including the `PLAN.md`, `PROGRESS.md`
+   and fixture changes it carries, before starting the next thing. An uncommitted tree is
+   one `git checkout` away from losing the fix and the note explaining why it was needed.
 
 ## Ponytail
 

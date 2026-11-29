@@ -99,6 +99,12 @@ type Invoice struct {
 func (i Invoice) IsDraft() bool { return i.IssuedAt.IsZero() }
 func (i Invoice) IsVoid() bool  { return !i.VoidedAt.IsZero() }
 
+// IsPartPaid reports the derived status without a template having to compare the typed
+// value against a string literal. html/template refuses `eq` between a named string type
+// and a bare literal, and the workaround (`printf "%s"`) is a comparison no compiler
+// checks — so a status renamed in internal/invoice would silently stop matching.
+func (i Invoice) IsPartPaid() bool { return i.Status == invoice.StatusPartPaid }
+
 // Outstanding is what is still owed, from the derived figures.
 func (i Invoice) Outstanding() money.Cents { return i.Totals.Total.Sub(i.AmountPaid) }
 

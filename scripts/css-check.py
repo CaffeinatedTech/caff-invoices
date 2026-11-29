@@ -36,10 +36,131 @@ PRINT_RULES = {
     "main{max-width:none": "the report must use the printed page width",
     "break-inside:avoid": "a table row must not split across pages",
     "break-after:avoid": "a heading must not be orphaned from its table",
+    # Dark mode must not reach paper (M15b). The print block resets the palette, and a
+    # dark invoice or P&L would be unreadable and waste a cartridge. Asserted here because
+    # a print-only regression cannot be seen on screen or in a screenshot.
+    # The minifier drops the quotes from the attribute selector, so the expected text is the
+    # minified form. Checked here because a print-only regression is invisible on screen.
+    ':root[data-theme=dark]{color-scheme:light': "a dark-mode page must print light",
 }
+
+# Contrast floors for the dark palette (M15b, Q9). The colours are read out of the built
+# sheet, so this checks what the browser will actually use rather than the source. Asserted
+# because a dark theme's failure mode is unreadable text that still LOOKS fine in a
+# screenshot at a glance, and because tweaking a token for prettiness is exactly the change
+# that pushes a pair under the floor.
+#   AA is 4.5:1 for body text, 3:1 for large text and UI components.
+CONTRAST_PAIRS = [
+    # (label, foreground token, background token, minimum ratio)
+    ("body text on a card", "slate-600", "white", 4.5),
+    ("body text on the page", "slate-600", "slate-50", 4.5),
+    ("secondary text on a card", "slate-500", "white", 4.5),
+    ("secondary text on a recessed fill", "slate-500", "slate-100", 4.5),
+    ("primary text on a card", "slate-900", "white", 4.5),
+    ("muted text on a card", "slate-400", "white", 4.5),
+    ("amber banner text", "amber-900", "amber-50", 4.5),
+    ("emerald banner text", "emerald-900", "emerald-50", 4.5),
+    ("red banner text", "red-900", "red-50", 4.5),
+    ("card border vs page", "slate-200", "slate-50", 1.5),
+    ("form-control border vs card", "slate-300", "white", 1.5),
+]
+# The attribute selector's quotes are dropped by the minifier, so the dark block is found
+# unquoted.
+# The block opens with `color-scheme:dark;` before the first token, so the match cannot
+# require `--color-` immediately after the brace.
+DARK_BLOCK = re.compile(r':root\[data-theme=dark\]\{([^}]*)\}')
 
 ACTION = re.compile(r"\{\{.*?\}\}", re.DOTALL)
 CLASS_NAME = re.compile(r"-?[A-Za-z][A-Za-z0-9_:/\[\].%#-]*")
+
+
+def dark_palette(css: str) -> dict | None:
+    """Return {token: css colour} for the SCREEN dark palette, keyed without --color-.
+
+    It must be the screen block, not the print one: both start `:root[data-theme=dark]`, the
+    print one comes later and holds the light hex values, and picking the last match would
+    check the palette that only ever reaches paper.
+
+    Parsed from the RAW sheet, not from a whitespace-collapsed copy: collapsing the
+    whitespace inside `oklch(20.5% .032 264)` glues the numbers into `0.032264`, which
+    silently changes every colour. The `print` and class checks can collapse whitespace
+    because they match on text shapes, but a colour cannot survive it.
+    """
+    blocks = [b for b in DARK_BLOCK.finditer(css) if "color-scheme:dark" in b.group(1)]
+    if not blocks:
+        return None
+    m = blocks[0]
+    out = {}
+    for decl in m.group(1).split(";"):
+        if ":" not in decl:
+            continue
+        name, _, value = decl.partition(":")
+        out[name.strip().removeprefix("--color-")] = value.strip()
+    return out
+
+
+def _oklch_to_srgb(L: float, C: float, h: float) -> tuple:
+    """Convert an oklch() triple to linear-light-free sRGB in 0..1."""
+    import math
+
+    h = math.radians(h)
+    a, b = C * math.cos(h), C * math.sin(h)
+    l_ = L + 0.3963377774 * a + 0.2158037573 * b
+    m_ = L - 0.1055613458 * a - 0.0638541728 * b
+    s_ = L - 0.0894841775 * a - 1.2914855480 * b
+    l, m, s = l_**3, m_**3, s_**3
+    r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    bb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+
+    def enc(v: float) -> float:
+        v = min(max(v, 0.0), 1.0)
+        return 12.92 * v if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055
+
+    return (enc(r), enc(g), enc(bb))
+
+
+def _parse_colour(value: str) -> tuple | None:
+    """Parse the colour forms the palette uses: oklch(L C h) and #rgb/#rrggbb."""
+    import re as _re
+
+    v = value.strip()
+    m = _re.fullmatch(r"oklch\(([\d.]+)%?\s+([\d.]+)\s+([\d.]+)\)", v)
+    if m:
+        L = float(m.group(1))
+        # Tailwind writes the lightness as a percentage in some places and a fraction in
+        # others; both mean the same thing, so normalise.
+        if "%" in v or L > 1:
+            L /= 100
+        return _oklch_to_srgb(L, float(m.group(2)), float(m.group(3)))
+    m = _re.fullmatch(r"#([0-9a-fA-F]{6})", v)
+    if m:
+        n = int(m.group(1), 16)
+        return ((n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255)
+    m = _re.fullmatch(r"#([0-9a-fA-F]{3})", v)
+    if m:
+        # #fff is the print block's white; expand each nibble the way CSS does.
+        r, g, b = (int(ch * 2, 16) / 255 for ch in m.group(1))
+        return (r, g, b)
+    return None
+
+
+def _luminance(rgb: tuple) -> float:
+    def f(v: float) -> float:
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (f(x) for x in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(fg: str, bg: str) -> float:
+    """WCAG 2.1 contrast ratio between two CSS colours."""
+    a, b = _parse_colour(fg), _parse_colour(bg)
+    if a is None or b is None:
+        raise ValueError(f"cannot parse {fg!r} or {bg!r}")
+    x, y = _luminance(a), _luminance(b)
+    hi, lo = max(x, y), min(x, y)
+    return (hi + 0.05) / (lo + 0.05)
 
 
 def escape(name: str) -> str:
@@ -121,8 +242,27 @@ def main() -> int:
         print("css-check: run 'make css' (tailwindcss v4.3.5)", file=sys.stderr)
         return 1
 
+    dark = dark_palette(css)
+    if dark is None:
+        print("css-check: no dark palette block found in the committed sheet", file=sys.stderr)
+        return 1
+    low = []
+    for label, fg, bg, floor in CONTRAST_PAIRS:
+        if fg not in dark or bg not in dark:
+            low.append(f"{label}: token missing from the dark palette")
+            continue
+        r = contrast(dark[fg], dark[bg])
+        if r < floor:
+            low.append(f"{label}: {r:.2f}:1, needs {floor}:1")
+    if low:
+        print("css-check: the dark palette fails its contrast floors:", file=sys.stderr)
+        for line in low:
+            print(f"  {line}", file=sys.stderr)
+        return 1
+
     print(f"css-check: all {len(used)} template classes have a rule in {CSS.relative_to(ROOT)}")
     print(f"css-check: {len(PRINT_RULES)} print rules present")
+    print(f"css-check: {len(CONTRAST_PAIRS)} dark-palette contrast pairs meet their floor")
     return 0
 
 

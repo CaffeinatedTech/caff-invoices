@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -529,6 +530,149 @@ func TestItemColumnAppearsOnlyWhenACodeIsUsed(t *testing.T) {
 	if strings.Contains(extract(t, withoutCodes), "ITEM") {
 		t.Error("a document with no item codes printed an ITEM column")
 	}
+}
+
+// TestFiguresSitInTheColumnsTheyBelongTo is the register the flat-text rendering of the
+// page cannot see. pdftotext -layout turns the page into a grid of characters, so a figure
+// drawn at the wrong x still lands next to the right words and reads as though it were in
+// the right place: this guards the defect where QTY and UNIT PRICE printed underneath the
+// description and AMOUNT was left empty, and every other test in this file passed.
+//
+// So it reads coordinates. Each column's figures are right-aligned, so the contract is
+// exact: on a line's row there is one word per figure column whose right edge is that
+// column's right edge.
+func TestFiguresSitInTheColumnsTheyBelongTo(t *testing.T) {
+	doc := sample(t)
+	doc.Lines[0].ItemCode = "GATE-01"
+	doc.Lines[1].ItemCode = "REPAIR-02"
+
+	out, err := Render(doc)
+	if err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	words := wordBoxes(t, out)
+	w := (&painter{doc: doc}).columns()
+
+	cols := map[string][2]float64{
+		"qty":    {marginLeft + w.item + w.desc, marginLeft + w.item + w.desc + w.qty},
+		"price":  {marginLeft + w.item + w.desc + w.qty, marginLeft + w.item + w.desc + w.qty + w.price},
+		"amount": {marginLeft + w.item + w.desc + w.qty + w.price, marginLeft + w.item + w.desc + w.qty + w.price + w.amount},
+	}
+	for name, c := range cols {
+		if c[1] > pageWidth-marginRight+0.5 {
+			t.Fatalf("column %s ends at %.2f, past the right margin %.2f", name, c[1], pageWidth-marginRight)
+		}
+	}
+
+	// Anchor on the item code: it is unique text, it is drawn on the row's first line, and
+	// the figures are drawn against that same line. The band is wide enough for the few
+	// points of vertical centring between a 13pt line and a 20pt row, and narrower than
+	// the gap to the caption row above.
+	code := findWord(t, words, "GATE-01")
+	row := withinY(words, code.yMin-8, code.yMin+8)
+
+	// Containment, not an arithmetic right edge: a column's right edge is its x plus its
+	// width, but a glyph's ink stops short of that by its own side bearing, so comparing
+	// the two would encode font metrics in the test. Inside the column is the property that
+	// matters, and it is the one the defect broke.
+	for name, c := range cols {
+		var inside []wordBox
+		for _, wb := range row {
+			if wb.xMin >= c[0] && wb.xMax <= c[1] {
+				inside = append(inside, wb)
+			}
+		}
+		if len(inside) != 1 {
+			t.Errorf("the %s column (%.1f..%.1f) holds %d words on the line's row, want 1: %v",
+				name, c[0], c[1], len(inside), inside)
+			continue
+		}
+		if want := figureFor(name, doc.Lines[0]); inside[0].text != want {
+			t.Errorf("the %s column holds %q, want %q", name, inside[0].text, want)
+		}
+	}
+}
+
+// figureFor names the figure a column prints for a line, so the test asserts a value in a
+// place rather than merely that something was drawn there.
+func figureFor(column string, l Line) string {
+	switch column {
+	case "qty":
+		return l.Quantity.Format()
+	case "price":
+		return l.UnitPrice.Format()
+	default:
+		return l.Total.Format()
+	}
+}
+
+// withinY returns the words whose top edge is inside the band.
+func withinY(words []wordBox, from, to float64) []wordBox {
+	var out []wordBox
+	for _, w := range words {
+		if w.yMin >= from && w.yMin <= to {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// findWord returns the single word with that text, failing if it is absent or repeated:
+// a test that silently picked one of several matches asserts nothing.
+func findWord(t *testing.T, words []wordBox, text string) wordBox {
+	t.Helper()
+	var hits []wordBox
+	for _, w := range words {
+		if w.text == text {
+			hits = append(hits, w)
+		}
+	}
+	if len(hits) != 1 {
+		t.Fatalf("want exactly one %q on the page, found %d", text, len(hits))
+	}
+	return hits[0]
+}
+
+// wordBox is one word on the page and where it was drawn.
+type wordBox struct {
+	text                   string
+	xMin, xMax, yMin, yMax float64
+}
+
+// wordBoxes extracts every word on page one with its position, which is the only way to
+// assert the layout rather than the text. It skips like the other extractor when the tool
+// or its bbox mode is unavailable.
+func wordBoxes(t *testing.T, pdfBytes []byte) []wordBox {
+	t.Helper()
+	bin, err := exec.LookPath("pdftotext")
+	if err != nil {
+		t.Skip("pdftotext not installed: layout assertions skipped")
+	}
+	path := t.TempDir() + "/doc.pdf"
+	if err := os.WriteFile(path, pdfBytes, 0o600); err != nil {
+		t.Fatalf("write temp pdf: %v", err)
+	}
+	out, err := exec.Command(bin, "-bbox-layout", "-f", "1", "-l", "1", path, "-").Output()
+	if err != nil {
+		t.Skipf("pdftotext -bbox-layout unavailable: %v", err)
+	}
+	re := regexp.MustCompile(`<word xMin="([0-9.]+)" yMin="([0-9.]+)" xMax="([0-9.]+)" yMax="([0-9.]+)">([^<]*)</word>`)
+	var boxes []wordBox
+	for _, m := range re.FindAllStringSubmatch(string(out), -1) {
+		nums := make([]float64, 4)
+		for i := range nums {
+			v, err := strconv.ParseFloat(m[i+1], 64)
+			if err != nil {
+				t.Fatalf("parse bbox %q: %v", m[i+1], err)
+			}
+			nums[i] = v
+		}
+		boxes = append(boxes, wordBox{text: m[5], xMin: nums[0], yMin: nums[1], xMax: nums[2], yMax: nums[3]})
+	}
+	if len(boxes) == 0 {
+		t.Fatal("pdftotext returned no words: the PDF may have no text layer")
+	}
+	return boxes
 }
 
 // TestItemCodeChangesTheBytes is the determinism test's other half: the code is part of

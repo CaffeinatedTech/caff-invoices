@@ -1171,6 +1171,78 @@ Decision: ADR-018.
   (F11.9, through the same arithmetic as the generated invoice), and the template page lists
   **the invoices it has issued** (F11.10), which it did not before.
 - [x] `make check` clean; `docs/requirements.md`, ADR-018, `PLAN.md`, `PROGRESS.md` updated.
+- [x] Defect from real use: **the PDF's line figures printed in the wrong columns** once an
+  invoice carried an item code — QTY and UNIT PRICE sat under the description and AMOUNT was
+  empty. The row's figures were positioned from the description column alone, forgetting the
+  optional ITEM column. `GeneratorVersion` 3 → 4, fixture regenerated, and a coordinate-based
+  test (`pdftotext -bbox-layout`) now asserts each figure is inside its column — flat text
+  could see the figure and not its place, which is how it got through.
+
+### Milestone 15a — dashboard (owner feedback)
+
+Owner request: "make the dashboard more useful — unpaid invoices, recent payments, income
+and expenses in the last 30 days, customer search bar, upcoming recurring invoices."
+Requirements: F11a.
+
+- [x] `internal/store/dashboard.go`: one read for the whole page — the unpaid list and its
+  totals (through `ListInvoices`, so the derivation is the invoice page's own), the 30-day
+  Sydney calendar window, recent payments (through `ListPayments`, so deleted rows stay
+  excluded), the active templates' next run (through the same `invoice.Schedule` the worker
+  uses), and the bounded customer search (through `ListCustomers`).
+- [x] `internal/web/dashboard.go` and `GET /search/customers`: thin handlers, the clock
+  injected into the store, and a per-section error so one failed read costs one panel.
+- [x] `web/templates/pages/home.html` replaces the placeholder; the search results come from
+  `web/templates/partials/customer_suggestions.html` so an HTMX swap and a full render cannot
+  drift.
+- [x] Tests: the window is an inclusive range of Sydney calendar days; drafts and voided
+  invoices never appear as unpaid; deleted payments leave both the list and the total; the
+  window splits income (ex GST), expenses (inc GST) and payments received; upcoming excludes
+  inactive and ended templates; the search reports what a customer owes and refuses an
+  oversized query with a message; the search route is behind the gate and is a GET; the page
+  parses and every submit button has a form.
+- [x] Browser pass at 375 px and 1440 px, with a fix for two measured defects: the unpaid
+  table needed 424 px of a 342 px card at 375 px (the customer and due date move under the
+  number below `sm` now), and a suggestion rendered inside an `<li>` was de-flexed by the
+  unlayered prose touch-target rule in `app.css`, truncating the name to "Test…".
+- [x] Adversarial review in `docs/reviews/M15a-dashboard.md` (no P1; two P2, five P3), all
+  findings fixed: the injected clock is now used for `overdue` (P2-1, a real bug — the
+  parameter was dead), the search's per-customer figure is tested against a draft, a void and
+  a paid invoice (P2-2), one failed read now costs one section rather than the page, the two
+  invoice scans became one, and the search takes the GST flag.
+- [x] `make check` clean; `docs/requirements.md` (F11a), `PLAN.md`, `PROGRESS.md` updated.
+
+### Milestone 15b — dark mode (owner request)
+
+Owner ask: "add a dark mode, switchable in the settings." Requirement: Q9, ADR-020.
+
+- [x] `web/input.css`: the dark palette as a token override under `[data-theme="dark"]`, so
+  every existing utility follows with **no template changes**; the two exceptions handled by
+  name (the primary button, and document content: `<pre>`, the TOTP secret); a print block
+  that resets to light.
+- [x] Migration `0008_account_theme_v8.sql`: one nullable `theme` column on the account row
+  with a CHECK allow-list. NULL reads as light, so an upgrade changes nobody's view.
+- [x] `internal/store/theme.go`: read (defaults to light, unknown stored value reads as
+  light), write (allow-listed, touches only the theme, refuses with no account).
+- [x] Server-rendered `data-theme` on `<html>` from the account row on every render, plus a
+  non-secret hint cookie so the session-less sign-in page honours it.
+- [x] Settings: an Appearance section, POST-only with CSRF, `?msg=theme` confirmation.
+- [x] Tests: store (default, round trip, refusal of an unknown value, credentials untouched,
+  no-account refusal, schema CHECK, migration on an existing row); web (the attribute is in
+  the served HTML for every page, a second browser sees it, the sign-in page follows it, the
+  hint survives sign-out, GET/POST/CSRF/allow-list all enforced).
+- [x] Contrast measured with the WCAG formula for every text pair and the card edge; the
+  numbers are in `PROGRESS.md`.
+- [x] `scripts/css-check.py` asserts the dark-print rule exists.
+- [x] Adversarial review in `docs/reviews/M15b-dark-mode.md` (no P1; six findings), all fixed:
+  the hint cookie deleted because `/login` already read the account row (F4 — this also
+  removed the sign-out bug and the stale-choice case), the `p.font-mono` slab on the invoice
+  page scoped to an explicit marker (F6), the missing sign-in-cookie test (F7), and
+  `make css-check` now regenerates and diffs the committed sheet so source/artefact drift
+  fails the build (F1).
+- [x] Browser pass: 1440 px and 375 px, light and dark, plus the settings page, reports, the
+  invoice editor, the match screen, the invoice detail page and a genuinely cookie-free
+  sign-in page.
+- [x] `make check` clean; `requirements.md` (Q9), ADR-020, `PLAN.md`, `PROGRESS.md` updated.
 
 ---
 

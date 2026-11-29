@@ -1,6 +1,10 @@
 {{define "layout" -}}
 <!DOCTYPE html>
-<html lang="en-AU">
+{{/* data-theme is what the palette in app.css keys on. It is rendered by the server from
+     the account's saved preference, so the right colours are in the first byte: no flash of
+     the wrong theme, and it works with JavaScript off. "light" is the default and needs no
+     override, so only a different value is written. */}}
+<html lang="en-AU"{{if .Theme}} data-theme="{{.Theme}}"{{end}}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">

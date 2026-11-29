@@ -3,7 +3,6 @@ package web
 // Login and logout (F1.1, F1.6, F1.8, F1.9).
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -54,7 +53,7 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	page, err := s.loginModel(r.Context(), loginPage{})
+	page, err := s.loginModel(r, loginPage{})
 	if err != nil {
 		s.logger.ErrorContext(r.Context(), "build login page", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -64,8 +63,18 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 }
 
 // loginModel fills in the account-dependent parts of the login page.
-func (s *Server) loginModel(ctx context.Context, model loginPage) (loginPage, error) {
-	model.page = s.shellFromContext(ctx, "Sign in")
+//
+// It takes the request rather than only a context because the shell needs it for the CSRF
+// token and, on a database that has been bootstrapped, the theme read.
+//
+// The palette comes from the account row even here. An earlier version carried it in a
+// hint cookie on the theory that reading the row on an anonymous route was a leak — but
+// this function already reads the row twice (AccountExists, then CredentialsForUsernameFirst,
+// which loads the hash and secret), so the cookie bought nothing and added a second source
+// of truth that could disagree with the row. Deleted at the M15b review's F4.
+func (s *Server) loginModel(r *http.Request, model loginPage) (loginPage, error) {
+	ctx := r.Context()
+	model.page = s.shell(r, "Sign in")
 	model.RenderedAt = time.Now().Format(time.RFC3339Nano)
 	if model.TurnstileSiteKey == "" {
 		model.TurnstileSiteKey = s.cfg.Turnstile.SiteKey
@@ -170,7 +179,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 // It never sets a cookie and never creates a session.
 func (s *Server) loginError(w http.ResponseWriter, r *http.Request, message, username string) {
 	w.Header().Set("Cache-Control", "no-store")
-	page, err := s.loginModel(r.Context(), loginPage{Error: message, Username: username})
+	page, err := s.loginModel(r, loginPage{Error: message, Username: username})
 	if err != nil {
 		s.logger.ErrorContext(r.Context(), "build login page", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
