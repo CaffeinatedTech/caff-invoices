@@ -1,0 +1,266 @@
+{{define "content" -}}
+{{/* The P&L (M11, F8). The basis is stated above the first figure because a report
+     that does not say accrual or cash is a trap (F8.2). Print styles live in app.css:
+     this page is the report, so the nav, the filters and the footer are hidden on
+     paper and the figures are not. */}}
+<div class="flex flex-wrap items-end justify-between gap-3 print:block">
+  <div>
+    <h1 class="text-2xl font-semibold tracking-tight">Profit and loss</h1>
+    <p class="mt-1 text-sm text-slate-600 print:text-slate-900">
+      {{.Report.Label}} · <span class="font-medium">Basis: accrual</span> — income is
+      issued invoices by issue date. Payments received is a separate figure, not added
+      to it.
+    </p>
+  </div>
+  <div class="flex flex-wrap items-end gap-3 print:hidden">
+    <form method="get" action="/reports" class="flex flex-wrap items-end gap-2">
+      <div>
+        <label for="fy" class="block text-sm font-medium">Financial year</label>
+        <select id="fy" name="fy" class="mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm">
+          {{range .FYOptions}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+        </select>
+      </div>
+      <button type="submit"
+              class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">
+        Show
+      </button>
+    </form>
+    <a href="/reports.csv?{{.FYParam}}"
+       class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700 hover:bg-slate-100">
+      Download CSV
+    </a>
+  </div>
+</div>
+
+{{template "flash" .}}
+
+{{/* Net profit first: it is the answer to the question the page exists for, and a
+     reader who scrolls no further has still seen the right number. */}}
+<section class="mt-6 rounded-lg border border-slate-200 bg-white p-5">
+  <h2 class="text-sm font-medium uppercase tracking-wide text-slate-500">Net profit</h2>
+  <p class="mt-1 text-3xl font-semibold tabular-nums {{if eq .NetProfitSign "loss"}}text-red-800{{else}}text-slate-900{{end}}">
+    {{.NetProfit}}
+  </p>
+  <p class="mt-1 text-sm text-slate-600">
+    Income {{.Report.Income.Subtotal.Format}} ex GST − expenses
+    {{.Report.Expenses.ExGST.Format}} ex GST. GST is not part of this figure.
+  </p>
+</section>
+
+<section class="mt-6">
+  <div class="flex flex-wrap items-baseline justify-between gap-2">
+    <h2 class="text-lg font-semibold tracking-tight">Income</h2>
+    <p class="text-xs text-slate-500">From issued invoices dated in {{.Report.Label}}.</p>
+  </div>
+  <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+    <table class="min-w-full text-sm">
+      <tbody class="divide-y divide-slate-100">
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-medium">Sales (ex GST)</th>
+          <td class="px-4 py-2 text-right tabular-nums">{{.Report.Income.Subtotal.Format}}</td>
+        </tr>
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-normal text-slate-600">Invoiced total, GST included</th>
+          <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Report.Income.Total.Format}}</td>
+        </tr>
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-normal text-slate-600">Paid</th>
+          <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Report.Income.Paid.Format}}</td>
+        </tr>
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-normal text-slate-600">Outstanding</th>
+          <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Report.Income.Outstanding.Format}}</td>
+        </tr>
+        {{if .Report.Income.OverdueCount}}
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-normal text-amber-900">
+            Overdue <span class="text-xs">({{.Report.Income.OverdueCount}} invoice{{if ne .Report.Income.OverdueCount 1}}s{{end}})</span>
+          </th>
+          <td class="px-4 py-2 text-right tabular-nums text-amber-900">{{.Report.Income.OverdueAmount.Format}}</td>
+        </tr>
+        {{end}}
+        {{if .Report.Income.Overpaid.IsPositive}}
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-normal text-slate-600">Overpaid</th>
+          <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Report.Income.Overpaid.Format}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  <p class="mt-2 text-xs text-slate-500">
+    {{.Report.Income.Count}} invoice{{if ne .Report.Income.Count 1}}s{{end}}.
+    <a class="underline underline-offset-2 print:hidden" href="/invoices?fy={{.Report.FY}}">See the invoices</a>
+  </p>
+</section>
+
+<section class="mt-6">
+  <div class="flex flex-wrap items-baseline justify-between gap-2">
+    <h2 class="text-lg font-semibold tracking-tight">Expenses</h2>
+    <p class="text-xs text-slate-500">By category, spend date in {{.Report.Label}}.</p>
+  </div>
+  <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+    <table class="min-w-full text-sm">
+      <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+        <tr>
+          <th class="px-4 py-2 font-medium">Category</th>
+          <th class="px-4 py-2 text-right font-medium">Count</th>
+          <th class="px-4 py-2 text-right font-medium">Amount</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-100">
+        {{range .Report.Expenses.ByCategory}}
+        <tr>
+          <td class="px-4 py-2">
+            <a class="underline-offset-4 hover:underline print:no-underline" href="/expenses?fy={{$.Report.FY}}&amp;category={{.Category}}">{{.Category}}</a>
+          </td>
+          <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Count}}</td>
+          <td class="px-4 py-2 text-right tabular-nums">{{.Amount.Format}}</td>
+        </tr>
+        {{else}}
+        <tr><td colspan="3" class="px-4 py-3 text-sm text-slate-600">No expenses recorded in {{$.Report.Label}}.</td></tr>
+        {{end}}
+      </tbody>
+      <tfoot class="bg-slate-50">
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-medium">Total (inc GST)</th>
+          <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Report.Expenses.Count}}</td>
+          <td class="px-4 py-2 text-right font-medium tabular-nums">{{.Report.Expenses.Total.Format}}</td>
+        </tr>
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-normal text-slate-600">Total (ex GST)</th>
+          <td class="px-4 py-2"></td>
+          <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Report.Expenses.ExGST.Format}}</td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+</section>
+
+<section class="mt-6">
+  <h2 class="text-lg font-semibold tracking-tight">Payments received</h2>
+  <p class="mt-1 text-xs text-slate-500">
+    Money that arrived in {{.Report.Label}}, by payment date. This is the cash figure;
+    it is not added to income above, because doing so would count the same work twice.
+  </p>
+  <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+    <table class="min-w-full text-sm">
+      <tbody>
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-medium">
+            Received <span class="text-xs font-normal text-slate-500">({{.Report.Payments.Count}} payment{{if ne .Report.Payments.Count 1}}s{{end}})</span>
+          </th>
+          <td class="px-4 py-2 text-right tabular-nums">{{.Report.Payments.Total.Format}}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{{/* GST last, and explained: it is money held for the ATO, and a reader who took it
+     for income would think the business made a third more than it did (F8.4). */}}
+<section class="mt-6">
+  <h2 class="text-lg font-semibold tracking-tight">GST</h2>
+  <p class="mt-1 text-xs text-slate-500">
+    Collected on invoices and credited on expenses. This is not income: it is held on
+    behalf of the ATO, which is why net profit above excludes it.
+  </p>
+  <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+    <table class="min-w-full text-sm">
+      <tbody class="divide-y divide-slate-100">
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-medium">GST collected</th>
+          <td class="px-4 py-2 text-right tabular-nums">{{.Report.GST.Collected.Format}}</td>
+        </tr>
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-medium">GST credited</th>
+          <td class="px-4 py-2 text-right tabular-nums">{{.Report.GST.Credited.Format}}</td>
+        </tr>
+        <tr>
+          <th scope="row" class="px-4 py-2 text-left font-medium">GST net</th>
+          <td class="px-4 py-2 text-right font-medium tabular-nums">{{.Report.GST.Net.Format}}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  {{if not .Report.Registered}}
+  {{/* Two different situations, and the page used to state only the first: a business
+       that was never registered has nothing recorded, and one that *stopped* being
+       registered (or recorded a GST-inclusive purchase) has stored GST on expenses.
+       Claiming "all the figures above are zero" while printing $23.00 of credited GST
+       is a page asserting something false — found by flipping the flag on a live drill
+       with expenses already recorded. */}}
+  {{if and (not .Report.GST.Collected.IsPositive) (not .Report.GST.Credited.IsPositive)}}
+  <p class="mt-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm text-slate-700">
+    GST not collected — the business is not registered for GST, so no GST was charged
+    on invoices and none can be credited on expenses. The figures above are zero for
+    that reason, not because they are missing.
+  </p>
+  {{else}}
+  <p class="mt-2 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm text-slate-700">
+    GST not collected on invoices — the business is not registered for GST, so no GST
+    is charged. The credited figure above is GST recorded on expenses; an unregistered
+    business cannot claim it, so it is shown for the record and is excluded from net
+    profit.
+  </p>
+  {{end}}
+  {{end}}
+</section>
+
+<section class="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
+  <div>
+    <h2 class="text-lg font-semibold tracking-tight">Income by customer</h2>
+    <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+      <table class="min-w-full text-sm">
+        <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+          <tr>
+            <th class="px-4 py-2 font-medium">Customer</th>
+            <th class="px-4 py-2 text-right font-medium">Invoices</th>
+            <th class="px-4 py-2 text-right font-medium">Ex GST</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {{range .Report.ByCustomer}}
+          <tr>
+            <td class="px-4 py-2">
+              <a class="underline-offset-4 hover:underline print:no-underline" href="/customers/{{.CustomerID}}">{{.Name}}</a>
+            </td>
+            <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Count}}</td>
+            <td class="px-4 py-2 text-right tabular-nums">{{.Subtotal.Format}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="3" class="px-4 py-3 text-sm text-slate-600">No income in {{.Report.Label}}.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div>
+    <h2 class="text-lg font-semibold tracking-tight">Expenses by vendor</h2>
+    <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+      <table class="min-w-full text-sm">
+        <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+          <tr>
+            <th class="px-4 py-2 font-medium">Vendor</th>
+            <th class="px-4 py-2 text-right font-medium">Count</th>
+            <th class="px-4 py-2 text-right font-medium">Amount</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {{range .Report.ByVendor}}
+          <tr>
+            <td class="px-4 py-2">
+              {{if .VendorID}}<a class="underline-offset-4 hover:underline print:no-underline" href="/vendors">{{.Name}}</a>{{else}}{{.Name}}{{end}}
+            </td>
+            <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Count}}</td>
+            <td class="px-4 py-2 text-right tabular-nums">{{.Total.Format}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="3" class="px-4 py-3 text-sm text-slate-600">No expenses in {{.Report.Label}}.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{{- end}}

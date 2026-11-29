@@ -72,8 +72,16 @@ button,
   }
 }
 
-/* Print styles are here rather than in per-page <style> tags, because the CSP
-   forbids inline style and a future print/PDF path shares this sheet (ADR-003). */
+/* Print styles live here rather than in per-page <style> tags, because the CSP
+   forbids inline style (ADR-003).
+
+   The P&L (M11, F8.5) is the page a person prints, so the chrome goes: the nav and
+   the footer, the list of a scrolling page, the background tint, and the shadowed
+   cards that read as grey smudges on paper. What is left must be the figures and
+   their labels, because a report printed from a browser is the report.
+
+   Deliberately unlayered, like the touch-target rules above: these must beat
+   Tailwind's own utilities on equal specificity, and a layered rule would not. */
 @media print {
   body {
     background: #fff;
@@ -81,5 +89,22 @@ button,
   header,
   footer {
     display: none;
+  }
+  main {
+    max-width: none;
+    padding: 0;
+  }
+  section,
+  form {
+    box-shadow: none;
+  }
+  /* A row or a section must not be split across a page boundary: a total stranded at
+     the top of page two is the classic printed-report defect. */
+  tr,
+  section {
+    break-inside: avoid;
+  }
+  h2 {
+    break-after: avoid;
   }
 }

@@ -249,6 +249,10 @@ type ExpenseTotals struct {
 
 // SumExpenses totals the same filter the list used, so the header cannot disagree
 // with the rows under it.
+//
+// It is the query form, for a caller that has not read the rows yet. A screen that
+// already holds them should call TotalsForRows instead (see the M10 review's N-11:
+// the expenses list ran this filter three times per request).
 func SumExpenses(ctx context.Context, db *sql.DB, f ExpenseFilters) (ExpenseTotals, error) {
 	// Reuse the list's clause builder by running it without a limit and summing in
 	// Go: the filters are few, the dataset is one business's spending, and a second
@@ -258,13 +262,43 @@ func SumExpenses(ctx context.Context, db *sql.DB, f ExpenseFilters) (ExpenseTota
 	if err != nil {
 		return ExpenseTotals{}, err
 	}
+	totals, _ := TotalsForRows(list)
+	return totals, nil
+}
+
+// TotalsForRows computes the list header and the category breakdown from rows a
+// caller already has, in one pass. It is the same arithmetic SumExpenses performs, so
+// a screen that uses it cannot disagree with one that queries — and it removes the
+// duplicate scans the M10 review flagged as debt (N-11: `/expenses` ran the filter
+// three times, once per figure).
+func TotalsForRows(expenses []Expense) (ExpenseTotals, []CategoryTotal) {
 	var t ExpenseTotals
-	for _, e := range list {
+	byCategory := make(map[string]*CategoryTotal, 8)
+	var order []string
+	for _, e := range expenses {
 		t.Count++
 		t.Amount = t.Amount.Add(e.Amount)
 		t.GST = t.GST.Add(e.GST)
+
+		name := strings.TrimSpace(e.Category)
+		if name == "" {
+			name = "Uncategorised"
+		}
+		ct, ok := byCategory[name]
+		if !ok {
+			ct = &CategoryTotal{Category: name}
+			byCategory[name] = ct
+			order = append(order, name)
+		}
+		ct.Amount = ct.Amount.Add(e.Amount)
+		ct.Count++
 	}
-	return t, nil
+	out := make([]CategoryTotal, 0, len(order))
+	for _, name := range order {
+		out = append(out, *byCategory[name])
+	}
+	sortCategoryTotals(out)
+	return t, out
 }
 
 // CategoryTotal is one line of an expense breakdown by category.
@@ -283,29 +317,8 @@ func ExpenseTotalsByCategory(ctx context.Context, db *sql.DB, f ExpenseFilters) 
 	if err != nil {
 		return nil, err
 	}
-	byName := map[string]*CategoryTotal{}
-	var order []string
-	for _, e := range list {
-		name := strings.TrimSpace(e.Category)
-		if name == "" {
-			name = "Uncategorised"
-		}
-		ct, ok := byName[name]
-		if !ok {
-			ct = &CategoryTotal{Category: name}
-			byName[name] = ct
-			order = append(order, name)
-		}
-		ct.Amount = ct.Amount.Add(e.Amount)
-		ct.Count++
-	}
-	out := make([]CategoryTotal, 0, len(order))
-	for _, name := range order {
-		out = append(out, *byName[name])
-	}
-	// Largest first; ties by name so the report is stable between runs.
-	sortCategoryTotals(out)
-	return out, nil
+	_, byCategory := TotalsForRows(list)
+	return byCategory, nil
 }
 
 // sortCategoryTotals orders by amount descending, then name ascending. It is a

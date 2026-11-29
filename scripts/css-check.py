@@ -25,6 +25,19 @@ TEMPLATES = ROOT / "web/templates"
 # rule here.
 THIRD_PARTY = {"cf-turnstile"}
 
+# The print rules the report page relies on (M11, F8.5). They are asserted by name because
+# a print stylesheet is the one part of this file that cannot be seen on screen: the
+# browser applies it only when printing, so a regression there is invisible to every
+# screenshot and every viewport check. The first version of this styling silently produced
+# nothing for a different reason and was found only by querying the served sheet — the same
+# class of bug as the missing `mt-5` this script was written for.
+PRINT_RULES = {
+    "header,footer{display:none}": "the nav and footer must not print",
+    "main{max-width:none": "the report must use the printed page width",
+    "break-inside:avoid": "a table row must not split across pages",
+    "break-after:avoid": "a heading must not be orphaned from its table",
+}
+
 ACTION = re.compile(r"\{\{.*?\}\}", re.DOTALL)
 CLASS_NAME = re.compile(r"-?[A-Za-z][A-Za-z0-9_:/\[\].%#-]*")
 
@@ -97,7 +110,19 @@ def main() -> int:
             print(f"  {c}", file=sys.stderr)
         print("css-check: run 'make css' (tailwindcss v4.3.5)", file=sys.stderr)
         return 1
+    # The committed sheet must carry the print rules, and the page must be able to use
+    # them: a report page with no print:hidden chrome prints the nav on every sheet.
+    compact = "".join(css.split())
+    absent = [reason for rule, reason in PRINT_RULES.items() if rule not in compact]
+    if absent:
+        print(f"css-check: {CSS.relative_to(ROOT)} is missing print rules:", file=sys.stderr)
+        for reason in absent:
+            print(f"  {reason}", file=sys.stderr)
+        print("css-check: run 'make css' (tailwindcss v4.3.5)", file=sys.stderr)
+        return 1
+
     print(f"css-check: all {len(used)} template classes have a rule in {CSS.relative_to(ROOT)}")
+    print(f"css-check: {len(PRINT_RULES)} print rules present")
     return 0
 
 

@@ -156,18 +156,11 @@ func (s *Server) handleExpenses(w http.ResponseWriter, r *http.Request) {
 // renderExpenses builds and renders the list page.
 func (s *Server) renderExpenses(w http.ResponseWriter, r *http.Request, filters store.ExpenseFilters, expenses []store.Expense, errMsg, msg string) {
 	ctx := r.Context()
-	totals, err := store.SumExpenses(ctx, s.st.DB(), filters)
-	if err != nil {
-		s.logger.ErrorContext(ctx, "sum expenses", "err", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	byCategory, err := store.ExpenseTotalsByCategory(ctx, s.st.DB(), filters)
-	if err != nil {
-		s.logger.ErrorContext(ctx, "expenses by category", "err", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
+	// One pass over the rows the list already fetched, rather than SumExpenses and
+	// ExpenseTotalsByCategory each re-running the same query (the M10 review's N-11).
+	// The header and the breakdown therefore cannot disagree with the table under them
+	// even in principle, because they are the same rows.
+	totals, byCategory := store.TotalsForRows(expenses)
 	vendors, err := store.ListVendors(ctx, s.st.DB(), store.ListVendorsOptions{IncludeArchived: true})
 	if err != nil {
 		s.logger.ErrorContext(ctx, "list vendors for the filter", "err", err)

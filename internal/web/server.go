@@ -279,6 +279,11 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /expenses/{id}", s.handleExpenseUpdate)
 	mux.HandleFunc("POST /expenses/{id}/delete", s.handleExpenseDelete)
 
+	// Reports (M11, F8). Both are GETs: the P&L reads, and the CSV is the same figures
+	// rendered a second way (F8.5), not a different calculation.
+	mux.HandleFunc("GET /reports", s.handleReports)
+	mux.HandleFunc("GET /reports.csv", s.handleReportsCSV)
+
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("GET /settings/sessions", s.handleSessions)
 	mux.HandleFunc("GET /settings/suppressions", s.handleSuppressions)
