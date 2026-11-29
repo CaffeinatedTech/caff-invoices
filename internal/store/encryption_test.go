@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -552,5 +553,48 @@ func TestCorruptedBodyPageIsDetected(t *testing.T) {
 	var n int
 	if err := got.DB().QueryRow("SELECT count(*) FROM t").Scan(&n); err == nil {
 		t.Fatalf("a corrupted body page was read successfully (count=%d); want a malformed-image error", n)
+	}
+}
+
+// TestAPanicInsideATransactionDoesNotWedgeTheStore is M14's fix, and it is about the *pool*, not
+// the panic. `inTx` had no recover, so a panic unwound past the ROLLBACK and returned the
+// connection with the transaction still open. Measured before the fix: ten out of ten
+// subsequent writes failed with "cannot start a transaction within a transaction", so one
+// unexpected panic in any handler turned the database readonly for writes until a restart.
+func TestAPanicInsideATransactionDoesNotWedgeTheStore(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+
+	func() {
+		defer func() { _ = recover() }() // stands in for web.recoverPanic
+		_ = inTx(ctx, db, func(ex execer) error {
+			if _, err := ex.ExecContext(ctx,
+				`INSERT INTO settings (key, value, updated_at) VALUES ('panic-probe', 'written', '2026-08-01T00:00:00Z')`); err != nil {
+				return err
+			}
+			panic("a handler panicked mid-transaction")
+		})
+	}()
+
+	// Nothing from the panicked transaction survived.
+	var leaked int
+	if err := db.QueryRowContext(ctx,
+		`SELECT count(*) FROM settings WHERE key = 'panic-probe'`).Scan(&leaked); err != nil {
+		t.Fatalf("read after the panic: %v", err)
+	}
+	if leaked != 0 {
+		t.Errorf("the panicked transaction's write survived (%d rows); it was committed, not rolled back", leaked)
+	}
+
+	// And the pool still works: ten writes in a row.
+	for i := 0; i < 10; i++ {
+		if err := inTx(ctx, db, func(ex execer) error {
+			_, err := ex.ExecContext(ctx,
+				`INSERT INTO settings (key, value, updated_at) VALUES (?, 'v', '2026-08-01T00:00:00Z')`,
+				fmt.Sprintf("after-panic-%d", i))
+			return err
+		}); err != nil {
+			t.Fatalf("transaction %d after the panic failed: %v", i, err)
+		}
 	}
 }

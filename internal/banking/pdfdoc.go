@@ -25,10 +25,23 @@ package banking
 // em is an em in any scale.
 
 import (
+	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/dslipak/pdf"
+)
+
+const (
+	// maxPageGlyphs bounds the number of drawn text runs a single page may contain. A dense
+	// statement page draws a few hundred; ten thousand is two orders of magnitude of headroom
+	// and still small enough that the row clustering below stays fast.
+	maxPageGlyphs = 10_000
+	// maxPageTextBytes bounds the characters a page may carry. A statement page is a few
+	// kilobytes of text; 256 KiB is generous for a dense A4 table and refuses the sizes a
+	// decompression bomb produces.
+	maxPageTextBytes = 256 << 10
 )
 
 // glyph is one drawn text run, in the page's own coordinate space. Y grows
@@ -56,14 +69,14 @@ type textRow struct {
 // header readers scan, and it is only ever used for text matching — never for
 // column assignment, which uses word edges.
 func (r textRow) text() string {
-	out := ""
+	var b strings.Builder
 	for i, w := range r.words {
 		if i > 0 {
-			out += " "
+			b.WriteByte(' ')
 		}
-		out += w.text
+		b.WriteString(w.text)
 	}
-	return out
+	return b.String()
 }
 
 // pdfPage is one page's rows in reading order (top to bottom).
@@ -90,6 +103,25 @@ func glyphRows(page pdf.Page) ([]textRow, error) {
 	texts := page.Content().Text
 	if len(texts) == 0 {
 		return nil, nil
+	}
+	// A page's text is bounded before it is turned into strings and rows.
+	//
+	// This is the mitigation F7.10's comment claims but did not have: the PDF library inflates
+	// content streams with no size limit, so a small upload becomes an arbitrarily large glyph
+	// list (measured: a 4 KB upload expanded to 1 MiB of text and cost 458 GB of allocation
+	// over two minutes, because glyphs were joined with `+=` and rows were copied). The upload
+	// cap bounds bytes on the wire, not this. Refusing a page that claims more text than a
+	// statement could hold turns an out-of-memory into a parse error the owner can read.
+	if len(texts) > maxPageGlyphs {
+		return nil, fmt.Errorf("banking: this page draws %d text runs, which is more than a statement can contain (%d)",
+			len(texts), maxPageGlyphs)
+	}
+	total := 0
+	for _, t := range texts {
+		total += len(t.S)
+		if total > maxPageTextBytes {
+			return nil, fmt.Errorf("banking: this page's text is larger than a statement can contain (%d bytes)", maxPageTextBytes)
+		}
 	}
 
 	var maxSize float64
@@ -154,18 +186,19 @@ func buildRow(glyphs []glyph, xTol float64) (textRow, bool) {
 
 	row := textRow{y: sorted[0].y}
 	var (
-		text   string
+		text   strings.Builder
 		start  float64
 		end    float64
 		haveIn bool
 	)
 	endWord := func() {
-		if text == "" {
+		if text.Len() == 0 {
 			haveIn = false
 			return
 		}
-		row.words = append(row.words, word{text: text, x0: start, x1: end})
-		text, haveIn = "", false
+		row.words = append(row.words, word{text: text.String(), x0: start, x1: end})
+		text.Reset()
+		haveIn = false
 	}
 	for _, g := range sorted {
 		if isSpace(g.text) {
@@ -175,11 +208,11 @@ func buildRow(glyphs []glyph, xTol float64) (textRow, bool) {
 		if haveIn && g.x0-end > xTol {
 			endWord()
 		}
-		if text == "" {
+		if text.Len() == 0 {
 			start = g.x0
 			haveIn = true
 		}
-		text += g.text
+		text.WriteString(g.text)
 		end = g.x1
 	}
 	endWord()

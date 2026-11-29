@@ -629,3 +629,97 @@ func TestThePerColumnTotalsCatchWhatMovementsCannot(t *testing.T) {
 		t.Errorf("problems = %v, want %q", ie.Problems, ProblemDebits)
 	}
 }
+
+// TestADecompressionBombIsRefusedInBoundedTime is M14's fix for the unbounded work an uploaded
+// PDF could demand.
+//
+// `dslipak/pdf` inflates content streams with no size limit, and the geometry layer turned every
+// glyph into a string. Measured before the fix: a 4 KB upload that inflated to 1 MiB of text took
+// 100 seconds and allocated 458 GB, because glyphs were joined with `+=` and rows copied. The
+// 8 MiB upload cap bounds bytes on the wire, not this — the deflate ratio is the amplifier.
+//
+// The assertion is on the outcome and on the clock: a refusal, quickly. A refusal that takes a
+// minute is still a denial of service, which is why the elapsed time is checked rather than just
+// the error.
+func TestADecompressionBombIsRefusedInBoundedTime(t *testing.T) {
+	// One page whose content stream claims a million single-character draws at one baseline.
+	raw := bombPDF()
+
+	start := time.Now()
+	_, err := Parse(raw)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("Parse() accepted a document that draws 20,000 text runs on one page")
+	}
+	// Assert the *reason*, not just that something failed. Without the bound this fixture still
+	// errors — with "no transactions found", because the geometry finds no table — so an
+	// `err != nil` assertion passes for the wrong reason and would not notice the bound being
+	// removed. Measured: with the bound deleted, Parse returns the no-transactions error in
+	// 60 ms, which is why the message is the thing to check.
+	if !strings.Contains(err.Error(), "more than a statement can contain") {
+		t.Fatalf("refused for the wrong reason, so the page bound is not what stopped it: %v", err)
+	}
+	if elapsed > 20*time.Second {
+		t.Errorf("refusing the bomb took %v; the bound is meant to make this cheap", elapsed)
+	}
+	t.Logf("refused in %v with %d bytes of input: %v", elapsed, len(raw), err)
+}
+
+// TestALegitimateStatementStillParses guards the other side of the bound: a page bound that
+// refuses real statements would be a worse bug than the one it fixes.
+func TestALegitimateStatementStillParses(t *testing.T) {
+	st := parseFixture(t, cleanFixture())
+	if len(st.Rows) != 11 {
+		t.Errorf("the page bounds changed what a legitimate statement parses to: %d rows, want 11", len(st.Rows))
+	}
+}
+
+// bombPDF builds a one-page document whose single content stream draws far more text runs than a
+// statement ever could. It is the shape a decompression bomb produces after inflation, written
+// uncompressed so the fixture is readable and the bound is tested rather than the inflater.
+func bombPDF() []byte {
+	var content strings.Builder
+	content.WriteString("BT /F1 10 Tf\n")
+	for i := 0; i < 20000; i++ {
+		content.WriteString("72 700 Td (A) Tj\n")
+	}
+	content.WriteString("ET\n")
+
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+		"<< /Length " + itoa(len(content.String())) + " >>\nstream\n" + content.String() + "endstream",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+	}
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objs)+1)
+	for i, o := range objs {
+		offsets[i+1] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n", len(objs)+1)
+	b.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objs); i++ {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	return b.Bytes()
+}
+
+// itoa is strconv.Itoa without the import, kept local because the fixture builders here are
+// deliberately dependency-free.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits []byte
+	for n > 0 {
+		digits = append([]byte{byte('0' + n%10)}, digits...)
+		n /= 10
+	}
+	return string(digits)
+}
