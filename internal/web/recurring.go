@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/invoice"
+	"github.com/CaffeinatedTech/caff-invoices/internal/money"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 )
 
@@ -106,11 +107,36 @@ type recurringFormPage struct {
 	// AnchorDays offers 1-31 with the reason for the clamp beside it.
 	AnchorDays []filterOption
 	// Items feeds the line rows' code picker (M15). Active items only.
-	Items   []store.Item
-	Form    recurringForm
-	Message string
-	Error   string
-	Valid   bool
+	Items []store.Item
+	// Totals is what the lines as typed come to — the same arithmetic the generated invoice
+	// will use (F11.2), so the figure on this form is a promise the worker keeps.
+	Totals editorTotals
+	// LinesError is a problem with the rows as a whole (a total that cannot be computed),
+	// as opposed to one field.
+	LinesError string
+	// FocusField and FocusIndex restore the caret after the rows block is swapped (the same
+	// mechanism the invoice editor uses): the swap destroys the focused element.
+	FocusField string
+	FocusIndex int
+	// Generated is what this template has actually raised, newest first. It answers "does
+	// this show the generated invoices?" — which it did not, so a template's history was
+	// discoverable only by searching the invoice list for the customer and guessing.
+	Generated []generatedRow
+	Form      recurringForm
+	Message   string
+	Error     string
+	Valid     bool
+}
+
+// generatedRow is one invoice a template produced, as the template page lists it.
+type generatedRow struct {
+	ID      int64
+	Number  string
+	Period  string
+	Issue   string
+	Total   string
+	Status  string
+	Overdue bool
 }
 
 // recurringForm is the typed values, restated on a validation failure.
@@ -291,7 +317,7 @@ func (s *Server) handleRecurringNew(w http.ResponseWriter, r *http.Request) {
 	if id, err := strconv.ParseInt(r.URL.Query().Get("customer"), 10, 64); err == nil && id > 0 {
 		model.Form.CustomerID = id
 	}
-	s.fillRecurringForm(&model)
+	s.finishRecurringForm(&model)
 	s.renderPage(w, r, "recurring_form.html", http.StatusOK, model)
 }
 
@@ -350,8 +376,33 @@ func (s *Server) handleRecurringEdit(w http.ResponseWriter, r *http.Request) {
 			Lines:      rows,
 		},
 	}
-	s.fillRecurringForm(&model)
+	s.finishRecurringForm(&model)
+	model.Generated = s.generatedInvoices(r, id)
 	s.renderPage(w, r, "recurring_form.html", http.StatusOK, model)
+}
+
+// generatedInvoices lists what a template has raised. A failure is logged and the table is
+// left empty rather than failing the form: the template itself is readable and editable, and
+// a read-only panel that cannot load is not a reason to refuse the page.
+func (s *Server) generatedInvoices(r *http.Request, templateID int64) []generatedRow {
+	rows, err := store.ListGeneratedInvoices(r.Context(), s.st.DB(), templateID, s.cfg.GSTRegistered)
+	if err != nil {
+		s.logger.WarnContext(r.Context(), "list the invoices a template generated", "template", templateID, "err", err)
+		return nil
+	}
+	out := make([]generatedRow, 0, len(rows))
+	for _, g := range rows {
+		out = append(out, generatedRow{
+			ID:      g.ID,
+			Number:  g.Number,
+			Period:  g.PeriodStart.Format("Jan 2006"),
+			Issue:   g.IssueDate.Format("2 Jan 2006"),
+			Total:   g.Total.Format(),
+			Status:  string(g.Status),
+			Overdue: g.Overdue,
+		})
+	}
+	return out
 }
 
 // dateOrEmpty renders a date for a form field.
@@ -397,6 +448,113 @@ func (s *Server) handleRecurringUpdate(w http.ResponseWriter, r *http.Request) {
 	s.saveRecurring(w, r, id)
 }
 
+// handleRecurringTotals is the form's live line editor: the same rows and totals, from the
+// posted form, without saving anything.
+//
+// This is what "Add another line" calls, and it exists because the button used to submit the
+// whole form: adding a row saved the template and redirected to the list, so adding a line
+// mid-edit threw the owner out of the page they were working on (owner report, 2026-11-29).
+//
+// It is a POST because it carries the lines, and it is CSRF-checked like every other
+// mutation by the middleware — even though it writes nothing, because the middleware's rule
+// is "every unsafe method", and an exception list is a list that grows.
+func (s *Server) handleRecurringTotals(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	model := s.recurringFormFromRequest(r)
+	s.renderPartial(w, r, "recurring_lines_editor", model)
+}
+
+// recurringFormFromRequest rebuilds the form model from the posted fields, without saving.
+// Both the refusal path and the live line editor use it, so the rows a user sees after an
+// error are the rows the parser actually read.
+func (s *Server) recurringFormFromRequest(r *http.Request) recurringFormPage {
+	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
+	errors := map[string]string{}
+	// The typed lines are not used here: the live editor writes nothing, and saveRecurring
+	// parses the form again for the store's input. Parsing is still done, because it is what
+	// reports a row that does not parse.
+	rows, _, invalid := parseLineRows(r, errors)
+
+	form := recurringForm{
+		Reference:  r.FormValue("reference"),
+		Frequency:  r.FormValue("frequency"),
+		AnchorDay:  r.FormValue("anchor_day"),
+		EndDate:    r.FormValue("end_date"),
+		Active:     r.Form.Has("active"),
+		AutoSend:   r.Form.Has("auto_send"),
+		SendAfterH: r.FormValue("send_after_minutes"),
+		Notes:      r.FormValue("notes"),
+		Lines:      rows,
+	}
+	if v, err := strconv.ParseInt(r.FormValue("customer_id"), 10, 64); err == nil {
+		form.CustomerID = v
+	}
+	if r.Form.Has("add_line") {
+		form.Lines = append(form.Lines, blankLine(len(form.Lines)))
+	}
+
+	model := recurringFormPage{
+		page:   s.shell(r, "Recurring invoice"),
+		IsEdit: id > 0,
+		ID:     id,
+		Errors: errors,
+		Form:   form,
+	}
+	if invalid {
+		// The per-row messages are collected below; the figures are provisional either way,
+		// which s.finishRecurringForm decides.
+		model.Valid = false
+	}
+	// The caret: back to the field that changed, or to the new row when Add another line was
+	// pressed — the same rule as the invoice editor, because the same swap destroys the same
+	// focused element.
+	model.FocusIndex = -1
+	model.FocusField = focusFieldName(r.FormValue("focus_field"))
+	if r.Form.Has("add_line") && len(model.Form.Lines) > 0 {
+		model.FocusField = "line_description"
+		model.FocusIndex = len(model.Form.Lines) - 1
+	}
+	s.finishRecurringForm(&model)
+	return model
+}
+
+// finishRecurringForm computes the totals from the rows as typed and fills the selects.
+func (s *Server) finishRecurringForm(model *recurringFormPage) {
+	totals, err := s.rowTotals(model.Form.Lines)
+	if err != nil {
+		// A row over the per-line cap, or an overflow. The store's message on save is the
+		// human one; here the figures are simply not showable.
+		model.LinesError = "One of these lines is too large to total. Check the quantities and prices."
+		model.Totals = editorTotals{GSTLabel: invoice.GSTLabel(s.cfg.GSTRegistered)}
+	} else {
+		model.Totals = editorTotals{
+			Subtotal: totals.Subtotal.Format(),
+			GST:      totals.GST.Format(),
+			Total:    totals.Total.Format(),
+			GSTLabel: invoice.GSTLabel(s.cfg.GSTRegistered),
+			Valid:    rowsTotalUp(model.Form.Lines),
+		}
+	}
+	resolveRowErrorsForRows(model.Form.Lines, model.Errors)
+	// Per-row totals, so the page shows the same arithmetic the generated invoice will. This
+	// was missing when the total was first added: the block computed the three summary
+	// figures and left every row showing "—", which reads as a line that did not parse.
+	for i := range model.Form.Lines {
+		q, qerr := money.ParseQuantity(model.Form.Lines[i].Quantity)
+		p, perr := money.Parse(model.Form.Lines[i].UnitPrice)
+		if qerr != nil || perr != nil {
+			continue
+		}
+		if total, err := p.MulQty(q); err == nil {
+			model.Form.Lines[i].Total = total.Format()
+		}
+	}
+	s.fillRecurringForm(model)
+}
+
 // saveRecurring is the shared create/edit path: parse, validate, store, redirect. id == 0
 // creates.
 //
@@ -412,6 +570,11 @@ func (s *Server) saveRecurring(w http.ResponseWriter, r *http.Request, id int64)
 	}
 
 	rows, lines, invalid := parseLineRows(r, map[string]string{})
+	// "Add another line" on this form submits the whole form, so it must not save: the live
+	// line editor handles it (handleRecurringTotals). This path is the Save button, which is
+	// the only thing allowed to write. A submission that still carries add_line is treated as
+	// a save of what was typed, with the extra row dropped, rather than as a new row — an
+	// extra blank row is not a line, and refusing the save would lose the edits.
 	in := store.RecurringInput{
 		Reference: strings.TrimSpace(r.FormValue("reference")),
 		Frequency: invoice.Frequency(r.FormValue("frequency")),
@@ -433,7 +596,8 @@ func (s *Server) saveRecurring(w http.ResponseWriter, r *http.Request, id int64)
 		in.SendAfter = time.Duration(v) * time.Minute
 	}
 
-	// The form model, built from what was typed, so a refusal loses nothing.
+	// The form model, built from what was typed, so a refusal loses nothing. It carries the
+	// totals as well, so a refused line shows the same arithmetic the live editor would.
 	model := recurringFormPage{
 		page:   s.shell(r, "Recurring invoice"),
 		IsEdit: id > 0,
@@ -459,8 +623,7 @@ func (s *Server) saveRecurring(w http.ResponseWriter, r *http.Request, id int64)
 		// (parseLineRows fills the map it is given.)
 		model.Errors = map[string]string{}
 		model.Form.Lines, _, _ = parseLineRows(r, model.Errors)
-		resolveRowErrorsForRows(model.Form.Lines, model.Errors)
-		s.fillRecurringForm(&model)
+		s.finishRecurringForm(&model)
 		s.renderPage(w, r, "recurring_form.html", http.StatusUnprocessableEntity, model)
 		return
 	}
@@ -475,7 +638,7 @@ func (s *Server) saveRecurring(w http.ResponseWriter, r *http.Request, id int64)
 		var ve *store.ValidationError
 		if errors.As(err, &ve) {
 			model.Errors[ve.Field] = ve.Message
-			s.fillRecurringForm(&model)
+			s.finishRecurringForm(&model)
 			s.renderPage(w, r, "recurring_form.html", http.StatusUnprocessableEntity, model)
 			return
 		}

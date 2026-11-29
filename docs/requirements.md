@@ -600,6 +600,20 @@ Explicitly out of scope, and the UI must not ask for them:
     not delivered must never look delivered.
   - A template can be set to draft-only (auto_send off) for cases where review is
     wanted; this is the exception, not the default.
+- **F11.8** The template form **edits without writing**. Adding or removing a line item is a
+  live update of the rows and the total, not a save: the Save button is the only control on
+  the form that writes, and the button that adds a row must never navigate away. (Owner
+  report, 2026-11-29: "Add another line" saved the template and dropped the owner on the
+  list.)
+- **F11.9** The template form shows **what each invoice will come to** — subtotal, GST and
+  the per-invoice total, computed from the lines as typed through the same arithmetic a
+  generated invoice uses (F11.2), plus a total per row. A template whose figures cannot be
+  computed says so rather than showing a number that omits a row.
+- **F11.10** The template page lists **the invoices the template has issued**: number (linking
+  to the invoice), the period covered, the issue date, the total and the derived status with
+  an overdue flag where it applies, newest first. A template that has not run yet says so.
+  This is a read-only panel and deliberately outside the form: removing a row there is not a
+  way to withdraw an invoice a customer already has.
 
 ### F12 — Operations
 

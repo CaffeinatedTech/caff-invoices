@@ -1012,3 +1012,88 @@ type CatchUpBatch struct {
 	From, To    time.Time
 	GeneratedAt time.Time
 }
+
+// GeneratedInvoice is one invoice a template produced, as the template page lists it.
+//
+// It is a narrow shape rather than a whole Invoice: the list needs the number, the period it
+// was raised for, the dates and the money, and loading every line of every generated invoice
+// to render a list would be work nobody reads. The template page links to the invoice for the
+// rest.
+type GeneratedInvoice struct {
+	ID        int64
+	Number    string
+	IssueDate time.Time
+	DueDate   time.Time
+	// PeriodStart is the period this invoice covers, which is what makes a generated invoice
+	// distinguishable from a manual one for the same customer.
+	PeriodStart time.Time
+	Total       money.Cents
+	// Status and Overdue are the derived facts (F4.5) as of the read, from the same path the
+	// invoice screens use. Overdue is deliberately not a status value.
+	Status  invoice.Status
+	Overdue bool
+	Voided  bool
+}
+
+// ListGeneratedInvoices returns the invoices a template has produced, newest first, so the
+// template page can answer "what has this actually raised?" — a question the list screen
+// could not answer, because generated invoices were only discoverable by searching invoices
+// for the customer and guessing which ones came from the template.
+//
+// Totals are computed from the lines, the same way every other read computes them (F4.4), so
+// a figure here cannot drift from the invoice it points at.
+func ListGeneratedInvoices(ctx context.Context, db *sql.DB, templateID int64, gstRegistered bool) ([]GeneratedInvoice, error) {
+	rows, err := db.QueryContext(ctx,
+		`SELECT i.id, coalesce(i.number, ''), i.issue_date, i.due_date, coalesce(i.period_start, ''),
+		        i.voided_at, i.issued_at
+		   FROM invoices i
+		  WHERE i.recurring_template_id = ?
+		  ORDER BY i.issue_date DESC, i.id DESC`, templateID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list the invoices a template generated: %w", err)
+	}
+	defer rows.Close()
+
+	var loaded []GeneratedInvoice
+	for rows.Next() {
+		var (
+			g                  GeneratedInvoice
+			issue, due         string
+			periodStart        string
+			voidedAt, issuedAt sql.NullString
+		)
+		if err := rows.Scan(&g.ID, &g.Number, &issue, &due, &periodStart, &voidedAt, &issuedAt); err != nil {
+			return nil, fmt.Errorf("store: scan a generated invoice: %w", err)
+		}
+		var err error
+		if g.IssueDate, err = parseDate(issue); err != nil {
+			return nil, err
+		}
+		if g.DueDate, err = parseDate(due); err != nil {
+			return nil, err
+		}
+		if periodStart != "" {
+			if g.PeriodStart, err = parseDate(periodStart); err != nil {
+				return nil, err
+			}
+		}
+		g.Voided = voidedAt.Valid
+		loaded = append(loaded, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// The figures and the status come from the same read path every other screen uses, so a
+	// total here cannot drift from the invoice it points at.
+	out := make([]GeneratedInvoice, 0, len(loaded))
+	for _, g := range loaded {
+		inv, err := GetInvoice(ctx, db, g.ID, gstRegistered)
+		if err != nil {
+			return nil, err
+		}
+		g.Total, g.Status, g.Overdue = inv.Totals.Total, inv.Status, inv.Overdue
+		out = append(out, g)
+	}
+	return out, nil
+}

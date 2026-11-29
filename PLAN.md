@@ -1165,6 +1165,11 @@ Decision: ADR-018.
   disclosure (F9.7), the **record-a-payment form** is offered only while something is owing
   (F9.7), and a **payment re-renders the PDF** so it shows Paid/Outstanding and a PAID mark
   when settled (F9.6, ADR-019). `GeneratorVersion` 3; fixture regenerated.
+- [x] Owner feedback round five, on recurring templates: **Add another line no longer saves
+  and navigates away** (F11.8 — it was a plain submit, so the one control that was not the
+  Save button wrote and redirected), the form now shows **what each invoice comes to**
+  (F11.9, through the same arithmetic as the generated invoice), and the template page lists
+  **the invoices it has issued** (F11.10), which it did not before.
 - [x] `make check` clean; `docs/requirements.md`, ADR-018, `PLAN.md`, `PROGRESS.md` updated.
 
 ---

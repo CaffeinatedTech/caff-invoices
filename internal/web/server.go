@@ -302,6 +302,9 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("GET /recurring/{id}/edit", s.handleRecurringEdit)
 	mux.HandleFunc("POST /recurring/{id}", s.handleRecurringUpdate)
 	mux.HandleFunc("POST /recurring/{id}/toggle", s.handleRecurringToggle)
+	// The template form's line editor (M15): adding or removing a row without saving. A POST
+	// because it carries the lines, and CSRF-checked like every other unsafe method.
+	mux.HandleFunc("POST /recurring/lines", s.handleRecurringTotals)
 
 	// Reports (M11, F8). Both are GETs: the P&L reads, and the CSV is the same figures
 	// rendered a second way (F8.5), not a different calculation.

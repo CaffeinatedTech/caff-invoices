@@ -3420,3 +3420,76 @@ One test bug worth recording: `TestVoidingIsBehindADisclosure` first failed beca
 a redirect with the test helper, which does not carry the `Location` query — so it looked at a
 clean page instead of the refusal. The behaviour was correct all along; the test now GETs the
 redirect target explicitly.
+
+### M15 follow-up 4 — recurring templates (2026-11-29)
+
+> When editing, if I click "Add another line" the whole page is saved and I get dropped back
+> to the list of recurring invoices.
+
+> Be handy if it showed a total.
+
+> Does it show generated invoices?
+
+**(1) Add another line saved the template.** Reproduced: it was a plain submit button inside
+the form, so the browser posted the whole thing to `/recurring/{id}` — a real save — and then
+redirected to the list. It was the one control on the form that was not the Save button, and
+it wrote.
+
+The form now has the invoice editor's live contract: `hx-post="/recurring/lines"` on the form
+with `hx-trigger="change"`, and `hx-target`/`hx-select` naming `#recurring-lines`. The lines
+table and the totals were extracted into a `recurring_lines_editor` partial (the same shape as
+`invoice_lines_editor`), so the whole block — rows, per-row totals, summary — is swapped as one
+unit. That is deliberate: the earlier invoice-editor bug came from selecting a fragment out of
+a response that returns the whole block, and selecting the block it replaces is the contract
+that cannot go wrong.
+
+Add and Remove both carry `formaction="/recurring/lines"`, so with JavaScript off they land on
+that endpoint instead of saving. The Save button is the only thing that writes. Caret
+restoration on swap uses the same `data-focus` mechanism the invoice editor uses.
+
+**A real bug found while testing this**: the recurring form had `hx-post` but no
+`hx-trigger`, so nothing fired on a field change at all — the live total I had just added
+would never have updated while typing. Caught by typing in a browser rather than by a test,
+because a handler test posts directly.
+
+**(2) The total.** Subtotal, GST and **"Each invoice"**, computed by a new `rowTotals` helper
+that both forms now share — so the figure on the template form is produced by the same
+`internal/invoice` arithmetic the generated invoice uses, not a second sum that could
+disagree. Per-row totals too. A row still being typed is excluded and the summary reads "—"
+rather than showing a total that silently omits it.
+
+The first version of this computed the three summary figures and left every row showing "—",
+which reads as a line that failed to parse; the per-row loop was simply missing. Found by the
+test asserting on row totals as well as the summary.
+
+**(3) Generated invoices: it did not show them.** A template's history was discoverable only
+by searching the invoice list for the customer and guessing which rows came from the template.
+`store.ListGeneratedInvoices` now returns them and the template page renders a read-only panel
+— number (linked), period, issue date, total, derived status, overdue flag — newest first. It
+sits *outside* the form on purpose: removing a row there is not a way to withdraw an invoice a
+customer already has. A template that has not run yet says "None yet" rather than showing an
+empty table.
+
+**Evidence.** `make check` clean. Live in Chrome, against the dev database, with a real
+generated invoice (`RINV-2026-0006`, produced by actually running the worker):
+
+- "Add another line" — URL stayed `/recurring/1/edit`, rows went 1 → 2, the unsaved template
+  name I had typed was still in the field, and the stored template was unchanged;
+- typing a price moved the summary live (`Each invoice $10.00` → `$500.00`) and the row total
+  with it;
+- the panel listed `RINV-2026-0006 · Nov 2026 · 1 Nov 2026 · $10.00 · issued · overdue`,
+  linking to `/invoices/7`;
+- at 375 px: no sideways scroll, the lines table scrolls in its own wrapper, totals visible.
+
+Seven new tests in `internal/web/m15_recurring_form_test.go`, including
+`TestAddingALineOnATemplateDoesNotSave` (asserts the response is not a redirect *and* that the
+stored template is untouched — the two halves of the report),
+`TestRemovingALineOnATemplateDoesNotSave`, `TestTheTemplateFormTotalFollowsTheRows`,
+`TestTheTemplatePageShowsGeneratedInvoices` and the auth/CSRF gate on the new endpoint.
+
+Two process notes, both costing time:
+- `//go:embed` means a template edit needs a rebuild before a browser check; a check against
+  the previous binary wasted a round of debugging here (the partial was rendering correctly
+  all along).
+- `go test` with a debug `t.Logf` slice that is too short silently shows nothing; the panel
+  was fine.

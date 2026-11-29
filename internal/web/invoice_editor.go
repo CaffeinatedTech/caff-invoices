@@ -303,6 +303,67 @@ func resolveRowErrorsForRows(rows []lineRow, errors map[string]string) {
 	}
 }
 
+// rowTotals totals a set of editor rows through internal/invoice, skipping the rows that do
+// not parse and the blank row a user added and left alone.
+//
+// It is the one place the editor's rows become arithmetic, shared by the invoice editor and
+// the recurring-template form so a template's "Total" is computed by the same code that
+// computes an invoice's. Two implementations would mean a template could show a figure the
+// generated invoice disagrees with — the defect the M5 review found for a mis-typed price,
+// once a month and unattended.
+func (s *Server) rowTotals(rows []lineRow) (invoice.Totals, error) {
+	lines := make([]invoice.Line, 0, len(rows))
+	for _, row := range rows {
+		if !rowContributes(row) {
+			continue
+		}
+		q, qerr := money.ParseQuantity(row.Quantity)
+		p, perr := money.Parse(row.UnitPrice)
+		treatment := invoice.Treatment(row.Treatment)
+		if qerr != nil || perr != nil || treatment.Valid() != nil {
+			continue
+		}
+		// invoice.Line carries no item code: the code is a label on the document, not an
+		// input to the arithmetic (F4.2b).
+		lines = append(lines, invoice.Line{
+			Description: row.Description, Quantity: q, UnitPrice: p, Treatment: treatment,
+		})
+	}
+	return invoice.ComputeTotals(lines, s.cfg.GSTRegistered)
+}
+
+// rowContributes reports whether a row is part of the arithmetic. A row added and left
+// entirely blank is not; a row the owner has started filling in is, even if it does not parse
+// yet (in which case rowTotals skips it and rowsTotalUp says the figures are provisional).
+func rowContributes(row lineRow) bool {
+	return strings.TrimSpace(row.Description) != "" ||
+		strings.TrimSpace(row.UnitPrice) != "" ||
+		strings.TrimSpace(row.ItemCode) != ""
+}
+
+// rowsTotalUp reports whether every contributing row parsed, so a caller can present the
+// figures as final or as provisional. A half-typed price is the normal state of a form being
+// filled in, and "—" is the honest thing to show rather than a total that omits it silently.
+func rowsTotalUp(rows []lineRow) bool {
+	n := 0
+	for _, row := range rows {
+		if !rowContributes(row) {
+			continue
+		}
+		if _, err := money.ParseQuantity(row.Quantity); err != nil {
+			return false
+		}
+		if _, err := money.Parse(row.UnitPrice); err != nil {
+			return false
+		}
+		if invoice.Treatment(row.Treatment).Valid() != nil {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
 // unsaveable reports whether the editor may be saved. It is the single place the
 // rule lives, so create, update and the live recalculation cannot disagree.
 func (m invoiceEditor) unsaveable() bool {
@@ -315,22 +376,7 @@ func (m invoiceEditor) unsaveable() bool {
 // invalid if any row did not parse. The parse errors are already in Errors; this
 // only decides whether the totals may be shown.
 func (s *Server) finishEditor(model *invoiceEditor) {
-	lines := make([]invoice.Line, 0, len(model.Lines))
-	for _, row := range model.Lines {
-		// A row the user added and never filled in is not part of the invoice, so
-		// it contributes nothing rather than making the totals unshowable.
-		if strings.TrimSpace(row.Description) == "" && strings.TrimSpace(row.UnitPrice) == "" {
-			continue
-		}
-		q, qerr := money.ParseQuantity(row.Quantity)
-		p, perr := money.Parse(row.UnitPrice)
-		treatment := invoice.Treatment(row.Treatment)
-		if qerr != nil || perr != nil || treatment.Valid() != nil {
-			continue
-		}
-		lines = append(lines, invoice.Line{Description: row.Description, Quantity: q, UnitPrice: p, Treatment: treatment})
-	}
-	totals, err := invoice.ComputeTotals(lines, s.cfg.GSTRegistered)
+	totals, err := s.rowTotals(model.Lines)
 	if err != nil {
 		// An overflow or an over-cap line: the figures are not showable. This is the
 		// *live* recalculation's guard, so it must be quiet about the raw error —
@@ -349,7 +395,7 @@ func (s *Server) finishEditor(model *invoiceEditor) {
 		GST:      totals.GST.Format(),
 		Total:    totals.Total.Format(),
 		GSTLabel: invoice.GSTLabel(s.cfg.GSTRegistered),
-		Valid:    len(lines) > 0,
+		Valid:    rowsTotalUp(model.Lines),
 	}
 	resolveRowErrors(model)
 	// Per-row totals, so the page shows the same arithmetic the document will.
