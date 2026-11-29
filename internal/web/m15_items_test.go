@@ -354,3 +354,154 @@ func TestRecurringFormOffersTheItemPicker(t *testing.T) {
 		t.Error("the recurring form's rows have no item code input")
 	}
 }
+
+// TestRemoveLineDropsOnlyThatRow is the owner's report that a line could not be removed at
+// all. The interesting cases are the ones a naive implementation gets wrong: the row that
+// stays must keep its own values (not shift), the indexes must be renumbered so the next
+// render's field names match, and the last row must be unremovable — an invoice with no
+// lines cannot be issued, so a Remove that only produces a refusal is worse than no button.
+func TestRemoveLineDropsOnlyThatRow(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+
+	form := url.Values{
+		"customer_id":      {"1"},
+		"issue_date":       {"2026-11-29"},
+		"due_date":         {"2026-12-13"},
+		"line_description": {"Keep me", "Delete me", "Also keep"},
+		"line_quantity":    {"1", "2", "3"},
+		"line_unit_price":  {"95.00", "10.00", "5.00"},
+		"line_treatment":   {"gst", "gst", "gst"},
+		"line_item_code":   {"", "", ""},
+		"remove_line":      {"1"},
+	}
+	rec := env.postC("/invoices/totals", form, cookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	doc := parseHTML(t, rec.Body.String())
+	block := findByID(doc, "invoice-lines")
+	if block == nil {
+		t.Fatal("no #invoice-lines in the response")
+	}
+	if got := len(findAllTag(block, "tr")) - 1; got != 2 { // minus the header row
+		t.Errorf("rows = %d, want 2 after removing one of three", got)
+	}
+	// The surviving rows keep their own descriptions and prices: removal is positional, and
+	// an implementation that removed by value (or re-parsed after deleting) would shift them.
+	var descs, prices []string
+	for _, ta := range findAllTag(block, "textarea") {
+		descs = append(descs, strings.TrimSpace(textOf(ta)))
+	}
+	for _, in := range findAllTag(block, "input") {
+		if attr(in, "name") == "line_unit_price" {
+			prices = append(prices, attr(in, "value"))
+		}
+	}
+	if strings.Join(descs, "|") != "Keep me|Also keep" {
+		t.Errorf("descriptions = %v, want [Keep me, Also keep]", descs)
+	}
+	if strings.Join(prices, "|") != "95.00|5.00" {
+		t.Errorf("prices = %v, want [95.00, 5.00]", prices)
+	}
+	// And the totals are the two survivors': $95.00 + (3 × $5.00) = $110.00. The removed row
+	// was the 2 × $10.00 one, so a total that still included it would read $130.00.
+	if got := textOf(block); !strings.Contains(got, "$110.00") {
+		t.Errorf("total is not $110.00 ($95 + 3x$5) after removal; block:\n%s", got)
+	}
+	// Field names are renumbered, so the next render's per-row errors point at the right row.
+	var ids []string
+	for _, ta := range findAllTag(block, "textarea") {
+		ids = append(ids, attr(ta, "id"))
+	}
+	if strings.Join(ids, "|") != "f_line_0_description|f_line_1_description" {
+		t.Errorf("row ids = %v, want f_line_0… then f_line_1…", ids)
+	}
+}
+
+// TestTheLastLineCannotBeRemoved: a lone row carries no Remove button, because "no lines" is
+// not a valid invoice and the only possible outcome would be a refusal.
+func TestTheLastLineCannotBeRemoved(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+
+	body := env.do(http.MethodGet, "/invoices/new", nil, cookies).Body.String()
+	doc := parseHTML(t, body)
+	for _, b := range findAllTag(doc, "button") {
+		if attr(b, "name") == "remove_line" {
+			t.Errorf("the single starting row offers Remove (%q); it should not exist", attr(b, "value"))
+		}
+	}
+
+	// With two rows it appears, once per row, carrying each row's index.
+	rec := env.postC("/invoices/totals", url.Values{
+		"customer_id":      {"1"},
+		"issue_date":       {"2026-11-29"},
+		"due_date":         {"2026-12-13"},
+		"line_description": {"One", "Two"},
+		"line_quantity":    {"1", "1"},
+		"line_unit_price":  {"1.00", "2.00"},
+		"line_treatment":   {"gst", "gst"},
+		"add_line":         {"1"},
+	}, cookies)
+	var values []string
+	for _, b := range findAllTag(parseHTML(t, rec.Body.String()), "button") {
+		if attr(b, "name") == "remove_line" {
+			values = append(values, attr(b, "value"))
+		}
+	}
+	if strings.Join(values, ",") != "0,1,2" {
+		t.Errorf("remove buttons carry values %v, want 0,1,2 (one per row, by index)", values)
+	}
+}
+
+// TestRemovingALineFromASavedDraftPersists: the removal has to survive the save, not just the
+// recalculation. UpdateDraft replaces the lines wholesale, which is the behaviour that makes
+// this work — the test exists so a future "diff the lines" optimisation cannot quietly
+// resurrect a removed row.
+func TestRemovingALineFromASavedDraftPersists(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+
+	form := url.Values{
+		"customer_id":      {id64(cust)},
+		"issue_date":       {"2026-11-29"},
+		"due_date":         {"2026-12-13"},
+		"line_description": {"Keep me", "Remove me"},
+		"line_quantity":    {"1", "1"},
+		"line_unit_price":  {"95.00", "10.00"},
+		"line_treatment":   {"gst", "gst"},
+		"line_item_code":   {"", ""},
+	}
+	rec := env.postC("/invoices", form, cookies)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("create: status = %d (%s)", rec.Code, rec.Body.String())
+	}
+	id := lastPathID(t, rec.Header().Get("Location"))
+
+	// Edit it, remove the second row, save.
+	edit := cloneValues(form)
+	edit.Set("remove_line", "1")
+	edit.Set("csrf_token", env.csrfToken(cookies))
+	if rec := env.do(http.MethodPost, "/invoices/"+id64(id), edit, cookies); rec.Code != http.StatusSeeOther {
+		t.Fatalf("update: status = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	inv, err := store.GetInvoice(context.Background(), env.db(), id, true)
+	if err != nil {
+		t.Fatalf("GetInvoice() error = %v", err)
+	}
+	if len(inv.Lines) != 1 {
+		t.Fatalf("lines = %d after removal, want 1", len(inv.Lines))
+	}
+	if got := inv.Lines[0].Description; got != "Keep me" {
+		t.Errorf("surviving description = %q, want %q", got, "Keep me")
+	}
+	if got := inv.Totals.Total; got != money.FromDollars(95) {
+		t.Errorf("total = %s after removal, want $95.00", got.Format())
+	}
+}

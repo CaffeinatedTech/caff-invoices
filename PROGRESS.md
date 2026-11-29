@@ -3274,3 +3274,66 @@ Evidence: `gofmt -l .`, `go vet ./...`, `go build ./...`, `go test ./...` clean 
 1440 px on a live server against the dev database: no sideways scroll, 44px targets, the
 table scrolling inside its own wrapper, the two-row textarea at 52px, and a multi-line
 description printing on an issued PDF.
+
+### M15 follow-up 2 — remove a line, and a wider page (2026-11-29)
+
+> There's no way to remove a line item. Also, please make the max width of the whole site
+> wider. The item description box is way too small when the max width of the page is too
+> small.
+
+**(1) Removing a line.** There was no control at all. It is now a `Remove` button in its own
+column at the end of each row, in both the invoice editor and the recurring form.
+
+It is a submit button carrying the row's **index** as its value, which is why no hidden
+per-row field is needed and a row that has no button cannot leave a stale flag behind. The
+handler skips that index while parsing and renumbers the survivors, so the field names and
+`id`s the page re-renders (`line_1_quantity`, `f_line_1_description`) still match the row's
+position — a stale index would point a per-row error at the row above. `formnovalidate`, so
+removing a row with a half-typed price works rather than being blocked by the browser's own
+required-field check.
+
+The last remaining row has no Remove button: an invoice with no lines cannot be issued, so
+the only possible result would be a refusal, and a button whose only effect is an error is
+worse than no button. The recurring form keeps the same rule even though it has no live
+recalculation (its Remove submits the form normally), because the rule is about invoices.
+
+Saved drafts are fine: `UpdateDraft` replaces the lines wholesale, so a removed row does not
+come back on save. There is a test for exactly that, in case a future "diff the lines"
+optimisation tries to be clever.
+
+**(2) The page measure.** `max-w-3xl` (48rem) → **`max-w-6xl` (72rem)**, set once in
+`layout.html` for the header, main and footer. The invoice editor also had its own
+`max-w-5xl` container, which was the actual binding constraint — removed, so the editor uses
+the page measure.
+
+The description box was the field that suffered, and it suffered twice: the page was narrow,
+and within the table the fixed-width neighbours (item 112px, qty 80px, price 112px, GST
+107px) starved the flexible column until it was 85px wide at 375px. Both fixed: the
+description column carries `w-full min-w-[16rem]` so it takes the slack on a wide screen and
+keeps a floor on a narrow one (where the table scrolls inside its wrapper, as before), and the
+item-code and unit-price inputs came down from `w-28` to `w-24` to give the text room.
+
+Measured in a real browser, before → after:
+
+| viewport | main | description box |
+|---|---|---|
+| 1920 px | 768 → 1152 | 404 → **532** |
+| 1440 px | 768 → 1152 | 404 → **532** |
+| 1024 px | 768 → 1009 | 357 → 532 |
+| 375 px | 360 → 360 | **85 → 232** |
+
+Verified by hand in the browser: add a line, remove the *first* of two, and the second keeps
+its description, its multi-line break and its price, with the total recomputed; save, and the
+detail page shows one line. A sweep of fifteen pages at 375 px shows no sideways scroll on
+any of them.
+
+Tests: `TestRemoveLineDropsOnlyThatRow` (positional removal, survivors' values, renumbering,
+totals), `TestTheLastLineCannotBeRemoved` (no button on a lone row; one per row by index once
+there are more), `TestRemovingALineFromASavedDraftPersists` (the save, not just the
+recalculation), and `TestThePageMeasureIsWideEnoughForTheLinesTable` — which fails on any
+`max-w-*` narrower than the page measure, and on a Description column with no minimum width.
+That last one caught the editor's own `max-w-5xl` when it was first run, which is the sort of
+thing a screenshot review would have missed.
+
+Files a future reader should look at first: `internal/web/invoice_editor.go` (`parseLineRows`,
+the `remove_line` branch) and `web/templates/layout.html` (the measure, with the reason).

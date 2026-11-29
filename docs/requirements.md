@@ -192,6 +192,10 @@ product code, the way InvoiceNinja calls a line's "item" as well as its descript
 - **F4.2b** A line may also carry an **item code** (F3a.2), an optional catalogue
   label. It is a snapshot of what was written, not a foreign key, and the line's own
   unit price remains the authority for the money (F3a.3, ADR-018).
+- **F4.2d** A line can be **removed** from the editor while the invoice is a draft. The
+  remaining rows keep their own values and are renumbered; the last remaining line cannot
+  be removed, because an invoice with no lines cannot be issued. Added 2026-11-29 from the
+  same owner session (there was no way to remove a line at all).
 - **F4.2c** A line's **description is a multi-line field** in the invoice editor and the
   recurring-template form, and the line breaks the owner types are stored and shown back
   in the editor and on the invoice detail page. The PDF re-wraps the description within
@@ -696,7 +700,10 @@ Explicitly out of scope, and the UI must not ask for them:
 - **Q6** `go build ./...`, `go vet ./...`, `gofmt -l .`, `go test ./...` clean, offline,
   before anything is called done.
 - **Q7** Idle RSS comfortably under 100 MB.
-- **Q8** Usable at 375 px wide, since invoices get chased from a phone.
+- **Q8** Usable at 375 px wide, since invoices get chased from a phone. The page measure is
+  `max-w-6xl` (72rem) on a wide screen: the invoice editor's line table is eight columns, and
+  a narrower page squeezed the description — the only field with real text — to a few words.
+  A page that wants a narrower column (a login form) still says so on its own container.
 
 ## 8. Explicitly deferred, with the upgrade path recorded
 

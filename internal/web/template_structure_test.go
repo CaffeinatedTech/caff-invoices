@@ -596,3 +596,64 @@ func cloneValues(v url.Values) url.Values {
 	}
 	return out
 }
+
+// TestThePageMeasureIsWideEnoughForTheLinesTable is the owner's other report: the site's
+// maximum width was too narrow, and the description box inherited the problem.
+//
+// The assertion is on the mechanism rather than on a pixel count: every element that sets the
+// page measure must use a class at least as wide as the lines table needs. `max-w-3xl` is
+// 48rem, which is narrower than the eight-column editor, so the description — the one field
+// with real text — collapsed to a couple of words. A future tidy-up that narrows the layout
+// back fails here instead of being noticed by the person typing an invoice.
+func TestThePageMeasureIsWideEnoughForTheLinesTable(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+
+	doc := parseHTML(t, env.do(http.MethodGet, "/invoices/new", nil, cookies).Body.String())
+	// Tailwind's scale, narrowest to widest, for the sizes this app uses.
+	width := map[string]int{
+		"max-w-sm": 24, "max-w-md": 28, "max-w-xl": 36, "max-w-2xl": 42,
+		"max-w-3xl": 48, "max-w-4xl": 56, "max-w-5xl": 64, "max-w-6xl": 72, "max-w-7xl": 80,
+	}
+	const minimum = 72 // max-w-6xl
+
+	var walk func(*html.Node)
+	checked := 0
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			for _, cls := range strings.Fields(attr(n, "class")) {
+				if w, ok := width[cls]; ok {
+					checked++
+					if w < minimum {
+						t.Errorf("%s uses %s (%drem), narrower than the page measure (max-w-6xl, %drem): "+
+							"the lines table needs the room", n.Data, cls, w, minimum)
+					}
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	if checked == 0 {
+		t.Fatal("no max-w-* class found on the page; the layout assertions would pass vacuously")
+	}
+
+	// The line table's description column must also survive at 375px rather than being
+	// squeezed to a few characters by the fixed-width neighbours.
+	cols := findAllTag(doc, "th")
+	var desc *html.Node
+	for _, th := range cols {
+		if strings.TrimSpace(textOf(th)) == "Description" {
+			desc = th
+		}
+	}
+	if desc == nil {
+		t.Fatal("no Description column")
+	}
+	if !strings.Contains(attr(desc, "class"), "min-w-") {
+		t.Errorf("the Description column has no minimum width (%q); at 375px it collapses against the fixed columns", attr(desc, "class"))
+	}
+}

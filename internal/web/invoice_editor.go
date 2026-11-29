@@ -413,6 +413,17 @@ func parseLineRowsWith(r *http.Request, errors map[string]string, find findItemF
 	quantities := r.Form["line_quantity"]
 	prices := r.Form["line_unit_price"]
 	treatments := r.Form["line_treatment"]
+	// remove_line carries the *index* of the row the owner pressed Remove on: a submit button
+	// contributes only its own name and value, so no per-row hidden field is needed, and a row
+	// with no Remove button (the last one) cannot leave a stale flag behind. Removal is
+	// positional, so it is applied before the blank-row rule below can drop anything, or the
+	// indexes would shift under it.
+	removedIdx := -1
+	if v := strings.TrimSpace(r.FormValue("remove_line")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			removedIdx = n
+		}
+	}
 	// A browser omits trailing empty inputs, and the code column is first — so a form with
 	// no items at all posts no line_item_code key and the loop must key off the count that
 	// is always present. Descriptions and quantities are required fields; codes are not.
@@ -420,7 +431,19 @@ func parseLineRowsWith(r *http.Request, errors map[string]string, find findItemF
 	if len(codes) > n {
 		n = len(codes)
 	}
+	// reindex renumbers the rendered rows after a removal, so the field names the page
+	// re-renders (line_2_quantity, and the ids) match the row's new position. A stale index
+	// would point an error message at the row above.
+	reindex := func(list []lineRow) {
+		for i := range list {
+			list[i].Index = i
+		}
+	}
+
 	for i := 0; i < n; i++ {
+		if i == removedIdx {
+			continue
+		}
 		row := lineRow{Index: i}
 		row.ItemCode = strings.TrimSpace(at(codes, i))
 		row.Description = at(descriptions, i)
@@ -477,6 +500,9 @@ func parseLineRowsWith(r *http.Request, errors map[string]string, find findItemF
 			continue
 		}
 		lines = append(lines, line)
+	}
+	if removedIdx >= 0 {
+		reindex(rows)
 	}
 	return rows, lines, invalid
 }

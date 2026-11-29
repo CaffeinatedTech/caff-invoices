@@ -1157,6 +1157,10 @@ Decision: ADR-018.
   element's `hx-target` overrode the form's. Both are pinned by structural tests in
   `template_structure_test.go` (the swap contract, the response shape, the field type and
   the stored-newline round trip), and the caret is restored after each swap.
+- [x] Owner feedback round three: a line can be **removed** (F4.2d), and the page measure is
+  **wider** — `max-w-6xl` instead of `max-w-3xl` (Q8) — because the eight-column lines table
+  squeezed the description to a few words. The description column also carries a `min-w`
+  floor so it stays usable at 375 px, where the table scrolls in its own wrapper as before.
 - [x] `make check` clean; `docs/requirements.md`, ADR-018, `PLAN.md`, `PROGRESS.md` updated.
 
 ---

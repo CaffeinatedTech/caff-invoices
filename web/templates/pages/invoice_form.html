@@ -1,5 +1,8 @@
 {{define "content" -}}
-<div class="mx-auto w-full max-w-3xl">
+{{/* No max-w-* here: the page measure (layout.html) is the editor's measure. A narrower
+     container of its own is what made the description column shrink — the table was already
+     wider than the box it sat in. */}}
+<div class="mx-auto w-full">
   <div class="flex items-center justify-between gap-3">
     <h1 class="text-2xl font-semibold tracking-tight">{{if .IsEdit}}Edit draft{{else}}New invoice{{end}}</h1>
     <a class="text-sm text-slate-600 underline underline-offset-4" href="/invoices">Back to invoices</a>
@@ -173,11 +176,12 @@
       <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
         <tr>
           <th class="px-3 py-2 font-medium">Item</th>
-          <th class="px-3 py-2 font-medium">Description</th>
+          <th class="px-3 py-2 font-medium w-full min-w-[16rem]">Description</th>
           <th class="px-3 py-2 font-medium">Qty</th>
           <th class="px-3 py-2 font-medium">Unit price</th>
           <th class="px-3 py-2 font-medium">GST</th>
           <th class="px-3 py-2 text-right font-medium">Line total</th>
+          <th class="px-3 py-2"><span class="sr-only">Remove</span></th>
         </tr>
       </thead>
       <tbody class="divide-y divide-slate-100">
@@ -193,7 +197,7 @@
                    list="item-codes" autocomplete="off" placeholder="Code"
                    data-item-code="1"
                    {{if index $row.RowFields "item_code"}}aria-invalid="true" aria-describedby="f_line_{{.Index}}_item_code_err"{{end}}
-                   class="block w-28 rounded-md border border-slate-300 px-2 py-1 font-mono text-sm">
+                   class="block w-24 rounded-md border border-slate-300 px-2 py-1 font-mono text-sm">
             {{with index $row.RowFields "item_code"}}<p id="f_line_{{$row.Index}}_item_code_err" class="mt-1 text-xs text-red-700" role="alert">{{.}}</p>{{end}}
           </td>
           <td class="px-3 py-2">
@@ -220,7 +224,7 @@
             <label class="sr-only" for="f_line_{{.Index}}_unit_price">Unit price</label>
             <input id="f_line_{{.Index}}_unit_price" name="line_unit_price" value="{{.UnitPrice}}" inputmode="decimal"
                    {{if .RowError}}aria-invalid="true"{{end}}
-                   class="block w-28 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
+                   class="block w-24 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
           </td>
           <td class="px-3 py-2 align-top">
             <label class="sr-only" for="f_line_{{.Index}}_treatment">GST treatment</label>
@@ -230,6 +234,26 @@
             </select>
           </td>
           <td class="px-3 py-2 text-right align-top tabular-nums text-slate-700">{{if .Total}}{{.Total}}{{else}}—{{end}}</td>
+          <td class="px-3 py-2 align-top">
+            {{/* Remove is a POST button, not a link: it changes what will be saved. It carries
+                 the row's index as its value, so the server knows which row was pressed
+                 without a hidden field per row. It is not offered on a lone row — "no lines"
+                 is not a valid invoice, so removing the last one would only produce a
+                 refusal; the button that would do nothing is worse than no button.
+
+                 formnovalidate: pressing Remove on a row with a half-typed price must remove
+                 that row, not be blocked by the browser's own required-field check. */}}
+            {{if gt (len $.Lines) 1}}
+            <button type="submit" name="remove_line" value="{{.Index}}"
+                    formaction="/invoices/totals" formmethod="post" formnovalidate
+                    hx-post="/invoices/totals" hx-target="#invoice-lines" hx-select="#invoice-lines"
+                    hx-swap="outerHTML" hx-include="closest form"
+                    class="rounded-md border border-slate-300 px-2 py-1 text-xs text-slate-600 hover:bg-red-100 hover:text-red-800"
+                    aria-label="Remove line {{add1 .Index}}">
+              Remove
+            </button>
+            {{end}}
+          </td>
         </tr>
         {{end}}
       </tbody>
