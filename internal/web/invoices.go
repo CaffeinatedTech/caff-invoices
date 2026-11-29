@@ -68,6 +68,16 @@ func (s *Server) handleInvoicesList(w http.ResponseWriter, r *http.Request) {
 		Status: strings.TrimSpace(q.Get("status")),
 		FY:     strings.TrimSpace(q.Get("fy")),
 	}
+	// A drill-through from a report total passes ?exclude_void=1, because the report's
+	// income excludes voided invoices (F8.2/F8.8). Without this the list behind the total
+	// contains rows the total does not, which reads as an arithmetic error in the report.
+	if q.Get("exclude_void") == "1" {
+		opts.ExcludeVoid = true
+	}
+	// By customer, for the report's income-by-customer drill-through (F8.6/F8.8).
+	if id, err := strconv.ParseInt(strings.TrimSpace(q.Get("customer")), 10, 64); err == nil && id > 0 {
+		opts.CustomerID = id
+	}
 	// The FY filter implies "issued": a draft has no ledger date, so an FY view
 	// that included drafts would show documents that do not belong to that year.
 	if opts.FY != "" {

@@ -244,7 +244,11 @@ Recorded so they are not invented later:
   1/11, and enables the $1,000 buyer-detail rule (F4.10). Both modes are tested.
 - **F5a.5** The P&L (F8) prints the same note: a zero GST collected line is shown with
   "GST not collected", never omitted — an absent line reads as an omission, a zero line
-  reads as a statement.
+  reads as a statement. The note distinguishes **"charged none"** from **"recorded
+  none"**: a business that has flipped the flag off on a database whose expenses already
+  carry GST has non-zero credited figures, and a page claiming "the figures above are
+  zero" beneath a real figure contradicts itself in one paragraph (found by a live
+  drill, `internal/web/m11_acceptance_test.go`).
 
 ### F6 — Expenses
 
@@ -357,6 +361,20 @@ Explicitly out of scope, and the UI must not ask for them:
   exportable as CSV.
 - **F8.6** A simple income-by-customer and expenses-by-vendor breakdown for the same
   period.
+- **F8.7** **The export is the same figures, not a second calculation.** The CSV and the
+  page are rendered from one aggregate, so "matches the on-screen figures" holds by
+  construction. Every money cell carries **raw cents** beside the formatted figure: a
+  spreadsheet that imports `$1,234.56` as text cannot be summed, and summing it is the
+  first thing anyone does with an exported P&L. The export has one column shape (no
+  ragged records) and is served as an attachment with `nosniff`.
+- **F8.8** **A figure that is not stated cannot be checked.** Each total links to the
+  screen listing the rows behind it, filtered by the same financial year, so the link and
+  the total come from one definition of "that year". Rows with no category or no vendor
+  are reported as `Uncategorised` / `No vendor` rather than dropped, because a breakdown
+  that omits them does not add up to the total beside it.
+- **F8.9** **An unknown financial year is refused, not rendered empty.** "No income that
+  year" and "that is not a year" are different facts; a hand-typed `?fy=` redirects to the
+  current year with a sentence saying why.
 
 ### F9 — PDF invoices
 

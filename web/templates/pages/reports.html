@@ -90,7 +90,7 @@
   </div>
   <p class="mt-2 text-xs text-slate-500">
     {{.Report.Income.Count}} invoice{{if ne .Report.Income.Count 1}}s{{end}}.
-    <a class="underline underline-offset-2 print:hidden" href="/invoices?fy={{.Report.FY}}">See the invoices</a>
+    <a class="underline underline-offset-2 print:hidden" href="/invoices?fy={{.Report.FY}}&amp;exclude_void=1">See the invoices</a>
   </p>
 </section>
 
@@ -223,7 +223,7 @@
           {{range .Report.ByCustomer}}
           <tr>
             <td class="px-4 py-2">
-              <a class="underline-offset-4 hover:underline print:no-underline" href="/customers/{{.CustomerID}}">{{.Name}}</a>
+              <a class="underline-offset-4 hover:underline print:no-underline" href="/invoices?fy={{$.Report.FY}}&amp;exclude_void=1&amp;customer={{.CustomerID}}">{{.Name}}</a>
             </td>
             <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Count}}</td>
             <td class="px-4 py-2 text-right tabular-nums">{{.Subtotal.Format}}</td>
@@ -250,7 +250,7 @@
           {{range .Report.ByVendor}}
           <tr>
             <td class="px-4 py-2">
-              {{if .VendorID}}<a class="underline-offset-4 hover:underline print:no-underline" href="/vendors">{{.Name}}</a>{{else}}{{.Name}}{{end}}
+              {{if .VendorID}}<a class="underline-offset-4 hover:underline print:no-underline" href="/expenses?fy={{$.Report.FY}}&amp;vendor={{.VendorID}}">{{.Name}}</a>{{else}}{{.Name}}{{end}}
             </td>
             <td class="px-4 py-2 text-right tabular-nums text-slate-600">{{.Count}}</td>
             <td class="px-4 py-2 text-right tabular-nums">{{.Total.Format}}</td>

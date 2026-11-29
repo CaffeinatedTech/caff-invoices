@@ -10,6 +10,7 @@ import (
 	"encoding/csv"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +210,22 @@ func TestReportRefusesAnUnknownYear(t *testing.T) {
 		}
 	}
 
+	// A sloppy but unambiguous year is tolerated rather than bounced: a browser that
+	// appends a trailing space must not tell the owner "that is not a financial year"
+	// about a year that plainly is one. This is the assertion the M11 review's M8 mutant
+	// (dropping the TrimSpace) survived without.
+	for _, sloppy := range []string{" 2026-27", "2026-27 ", "\t2026-27\n"} {
+		rec := env.do(http.MethodGet, "/reports?fy="+url.QueryEscape(sloppy), nil, cookies)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET /reports?fy=%q: status = %d, want 200 (the year is unambiguous)",
+				sloppy, rec.Code)
+			continue
+		}
+		if !strings.Contains(rec.Body.String(), "FY2026-27") {
+			t.Errorf("GET /reports?fy=%q did not show FY2026-27", sloppy)
+		}
+	}
+
 	// The redirect target explains itself rather than silently showing another year.
 	rec := env.do(http.MethodGet, "/reports?err=fy", nil, cookies)
 	if rec.Code != http.StatusOK {
@@ -399,7 +416,7 @@ func TestReportDrillThroughKeepsTheYear(t *testing.T) {
 	env.seedExpense("2026-09-02", money.FromDollars(220), "Materials", "Steel", 0)
 
 	body := env.reportPageBody(cookies, "2026-27")
-	if !strings.Contains(body, `href="/invoices?fy=2026-27"`) {
+	if !strings.Contains(body, `href="/invoices?fy=2026-27&amp;exclude_void=1"`) {
 		t.Error("the income drill-through does not filter by the year the total covers")
 	}
 	if !strings.Contains(body, "fy=2026-27&amp;category=Materials") {
@@ -448,4 +465,218 @@ func TestReportEmptyYearIsHonest(t *testing.T) {
 func sydDay(t *testing.T, y int, m time.Month, d int) time.Time {
 	t.Helper()
 	return time.Date(y, m, d, 0, 0, 0, 0, invoice.Location())
+}
+
+// TestReportCSVNeutralisesFormulaInjection is a real defect found by reading the export
+// rather than the page. A spreadsheet evaluates a CSV rather than displaying it: a vendor
+// named `=HYPERLINK("http://evil.example","Click to verify")` is data this app must
+// accept (a business can be named with a leading symbol), and it ran in the owner's
+// spreadsheet on open. Measured against a live server before the fix: the payload reached
+// the file verbatim.
+func TestReportCSVNeutralisesFormulaInjection(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+	env.issueDated(cust, sydDay(t, 2026, time.September, 1))
+
+	payloads := map[string]string{
+		"=HYPERLINK(\"http://evil.example\",\"Click\")": "a formula",
+		"+1+1":      "an arithmetic formula",
+		"-1+1":      "a leading minus",
+		"@SUM(1,1)": "a function reference",
+	}
+	for name, what := range payloads {
+		vendorID, err := store.CreateVendor(context.Background(), env.store.DB(), store.VendorInput{Name: name})
+		if err != nil {
+			t.Fatalf("CreateVendor(%q) error = %v", name, err)
+		}
+		env.seedExpense("2026-09-05", money.FromDollars(10), "Materials", "Steel", vendorID)
+		_ = what
+	}
+
+	rec := env.do(http.MethodGet, "/reports.csv?fy=2026-27", nil, cookies)
+	records, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("the export is not valid CSV: %v", err)
+	}
+	sawVendor := 0
+	for _, row := range records {
+		if len(row) < 2 || row[0] != "by_vendor" || row[1] == "No vendor" {
+			continue
+		}
+		sawVendor++
+		switch row[1][0] {
+		case '=', '+', '-', '@':
+			t.Errorf("vendor name %q reaches the spreadsheet as a formula", row[1])
+		case '\'':
+			// Correct: quoted so the spreadsheet treats it as text.
+		default:
+			t.Errorf("vendor name %q was neither neutralised nor recognised", row[1])
+		}
+	}
+	if sawVendor != len(payloads) {
+		t.Errorf("by_vendor rows = %d, want %d — the fixture did not reach the export", sawVendor, len(payloads))
+	}
+
+	// A negative amount must NOT be quoted: it is arithmetic the spreadsheet should
+	// evaluate, and turning it into a string would break summing the one column the
+	// export exists to make summable (F8.7).
+	env.seedExpense("2026-09-06", money.FromDollars(999), "Materials", "Big", 0)
+	rec = env.do(http.MethodGet, "/reports.csv?fy=2026-27", nil, cookies)
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		if strings.Contains(line, "Net profit") && strings.Contains(line, "-") {
+			if strings.Contains(line, "'-") {
+				t.Error("a negative amount was quoted as text, so the export cannot be summed")
+			}
+			return
+		}
+	}
+}
+
+// TestReportDrillThroughExcludesVoidedInvoices is the M11 review's F3. The report's income
+// excludes voided invoices (a withdrawal earns nothing); the ledger view it links to did
+// not, so the list behind the total contained a $999 row the total had left out — a
+// correct total that looks wrong, which is the worst of both.
+func TestReportDrillThroughExcludesVoidedInvoices(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+	day := sydDay(t, 2026, time.September, 1)
+	env.issueDated(cust, day)
+	voided := env.issueDated(cust, day, store.InvoiceLineInput{
+		Description: "Withdrawn", Quantity: money.Qty(1),
+		UnitPrice: money.FromDollars(999), Treatment: invoice.TreatmentGST,
+	})
+	if err := store.Void(context.Background(), env.store.DB(), voided, "Raised in error"); err != nil {
+		t.Fatalf("Void() error = %v", err)
+	}
+
+	// The report total excludes it: $110, one invoice.
+	report := env.reportPageBody(cookies, "2026-27")
+	if !strings.Contains(report, "$110.00") {
+		t.Error("the report does not show the surviving invoice's total")
+	}
+
+	// And the page the report links to shows exactly the rows behind that figure.
+	rec := env.do(http.MethodGet, "/invoices?fy=2026-27&exclude_void=1", nil, cookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /invoices?fy=…&exclude_void=1: status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "Withdrawn") || strings.Contains(body, "$999.00") {
+		t.Error("the drill-through lists a voided invoice the report total excludes")
+	}
+	if !strings.Contains(body, "Acme Welding") {
+		t.Error("the drill-through lists no invoices at all, so the exclusion proves nothing")
+	}
+
+	// Without the flag the same ledger view still shows it — the exclusion is the report's
+	// view of the year, not a new hiding rule for the invoice list.
+	rec = env.do(http.MethodGet, "/invoices?fy=2026-27", nil, cookies)
+	if !strings.Contains(rec.Body.String(), "$999.00") {
+		t.Error("the ordinary FY ledger view no longer shows a voided invoice")
+	}
+}
+
+// TestReportCSVCarriesCentsForEveryMoneyRow is the M11 review's F1. F8.7 says every money
+// cell carries raw cents beside the formatted figure, and the four cash figures — Paid,
+// Outstanding, Overdue, Overpaid — were the ones with an empty cents column, i.e. exactly
+// the figures a cash-basis reader sums. The assertion is generic so a future row cannot
+// forget: any row with a formatted amount must have its cents.
+func TestReportCSVCarriesCentsForEveryMoneyRow(t *testing.T) {
+	env := newEnv(t, withGSTRegistered)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+	id := env.issueDated(cust, sydDay(t, 2026, time.July, 1)) // due long ago, part paid
+	rec := env.do(http.MethodPost, "/invoices/"+id64(id)+"/payments", url.Values{
+		"csrf_token": {env.csrfToken(cookies)},
+		"amount":     {"10.00"},
+		"paid_on":    {"2026-08-01"},
+		"method":     {"bank-transfer"},
+	}, cookies)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("recording a payment: status = %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	rec = env.do(http.MethodGet, "/reports.csv?fy=2026-27", nil, cookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /reports.csv: status = %d", rec.Code)
+	}
+	records, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("the export is not valid CSV: %v", err)
+	}
+	checked := 0
+	for _, row := range records {
+		if len(row) < 5 || row[0] == "section" {
+			continue
+		}
+		// A formatted amount with empty cents is the defect: a spreadsheet cannot sum it.
+		if row[4] != "" && row[3] == "" {
+			t.Errorf("row %q/%q shows %q with no amount_cents, so it cannot be summed",
+				row[0], row[1], row[4])
+		}
+		if row[4] != "" {
+			checked++
+			// The cents must also agree with the formatted figure, which is what makes the
+			// column trustworthy rather than merely present.
+			n, err := strconv.ParseInt(row[3], 10, 64)
+			if err != nil {
+				t.Errorf("row %q/%q has cents %q that is not an integer: %v", row[0], row[1], row[3], err)
+				continue
+			}
+			if want := money.Cents(n); want.Format() != row[4] {
+				t.Errorf("row %q/%q: cents %s formats as %s but the amount column says %s",
+					row[0], row[1], row[3], want.Format(), row[4])
+			}
+		}
+	}
+	if checked < 8 {
+		t.Errorf("only %d money rows checked; the fixture is not exercising the export", checked)
+	}
+}
+
+// TestReportDrillThroughsCarryTheYearAndTheFilter is the M11 review's F4: the by-customer
+// and by-vendor totals linked to unfiltered screens, so the two breakdowns F8.6 adds were
+// the two figures a reader could not check. Each link must now carry the report's year and
+// the row's own filter.
+func TestReportDrillThroughsCarryTheYearAndTheFilter(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+	env.issueDated(cust, sydDay(t, 2026, time.September, 1))
+
+	// A vendor with spending, so the by-vendor breakdown has a linkable row.
+	vendorID, err := store.CreateVendor(context.Background(), env.store.DB(), store.VendorInput{Name: "Steel Supplies"})
+	if err != nil {
+		t.Fatalf("CreateVendor() error = %v", err)
+	}
+	env.seedExpense("2026-09-02", money.FromDollars(220), "Materials", "Steel", vendorID)
+
+	body := env.reportPageBody(cookies, "2026-27")
+	if !strings.Contains(body, `customer=`+id64(cust)) {
+		t.Error("the income-by-customer row does not link to that customer's invoices for the year")
+	}
+	if !strings.Contains(body, `vendor=`+id64(vendorID)) {
+		t.Error("the expenses-by-vendor row does not link to that vendor's expenses for the year")
+	}
+
+	// And each link really filters: the invoice page shows this customer's invoice, and
+	// an intentional other-customer filter shows nothing.
+	rec := env.do(http.MethodGet, "/invoices?fy=2026-27&exclude_void=1&customer="+id64(cust), nil, cookies)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Acme Welding") {
+		t.Errorf("the by-customer link does not show the invoice: status = %d", rec.Code)
+	}
+	rec = env.do(http.MethodGet, "/invoices?fy=2026-27&exclude_void=1&customer=9999", nil, cookies)
+	if strings.Contains(rec.Body.String(), "Acme Welding") {
+		t.Error("the customer filter is ignored: another customer's invoices appear")
+	}
+	rec = env.do(http.MethodGet, "/expenses?fy=2026-27&vendor="+id64(vendorID), nil, cookies)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Steel") {
+		t.Errorf("the by-vendor link does not show the expense: status = %d", rec.Code)
+	}
 }

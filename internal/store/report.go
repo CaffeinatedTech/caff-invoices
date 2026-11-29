@@ -386,7 +386,19 @@ func addExpenseSpend(ctx context.Context, db *sql.DB, p *ProfitAndLoss, start, e
 		ct.Amount = ct.Amount.Add(e.Amount)
 		ct.Count++
 	}
-	p.Expenses.ExGST = p.Expenses.Total.Sub(p.Expenses.GST)
+	// Expenses ex GST, which is what net profit subtracts (F8.4).
+	//
+	// Only a GST-registered business can claim the GST back, so for an unregistered one
+	// the GST in a purchase is part of its cost and must stay in the expense side. This
+	// matters because the flag can be flipped on a database that recorded GST while it
+	// was on: taking that GST out of the expense would *raise* profit by money the
+	// business cannot recover — the opposite of the conservative answer, and a figure an
+	// accountant would query. Found by the M11 review (F5).
+	if p.Registered {
+		p.Expenses.ExGST = p.Expenses.Total.Sub(p.Expenses.GST)
+	} else {
+		p.Expenses.ExGST = p.Expenses.Total
+	}
 
 	p.Expenses.ByCategory = make([]CategoryTotal, 0, len(order))
 	for _, name := range order {

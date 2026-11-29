@@ -686,8 +686,12 @@ type ListInvoicesOptions struct {
 	// IncludeDrafts is off by default for the FY-filtered view, where a draft has
 	// no issue date in the ledger's sense.
 	IncludeDrafts bool
-	Limit         int
-	Offset        int
+	// ExcludeVoid drops voided invoices. It exists for a drill-through from a report
+	// total, which never includes them (F8.8): a list that shows rows the total does not
+	// is a list that makes a correct total look wrong.
+	ExcludeVoid bool
+	Limit       int
+	Offset      int
 }
 
 // invoiceStatuses is the allow-list for the status filter (S9: a column or
@@ -727,6 +731,18 @@ func ListInvoices(ctx context.Context, db *sql.DB, opts ListInvoicesOptions, gst
 	}
 	if !opts.IncludeDrafts && opts.FY != "" {
 		clauses = append(clauses, "i.issued_at IS NOT NULL")
+	}
+	// F8.8: a drill-through from a report figure lists the rows that figure sums. The
+	// P&L excludes voided invoices from income (a withdrawal earns nothing), so the
+	// ledger view it links to must exclude them too — otherwise the list behind a total
+	// contains rows the total does not, and the reader concludes the arithmetic is wrong
+	// when it is the list that is. A voided invoice is still visible on its own page and
+	// under the Void filter, which is where someone looking for it will go.
+	//
+	// Found by the M11 review (F3): the report excluded voided invoices and this query
+	// did not, so the two disagreed about the same year.
+	if opts.ExcludeVoid {
+		clauses = append(clauses, "i.voided_at IS NULL")
 	}
 	if s := strings.TrimSpace(opts.Search); s != "" {
 		if len(s) > MaxSearchLen {

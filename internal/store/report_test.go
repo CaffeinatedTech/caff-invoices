@@ -207,6 +207,19 @@ func TestReportArithmeticHolds(t *testing.T) {
 	}
 
 	// GST section: collected − credited, and it is NOT part of net profit.
+	//
+	// The two are asserted by direction as well as by value, because swapping them leaves
+	// GST.Net unchanged when they happen to be equal — which is exactly the case for a
+	// small fixture. Collected comes from invoices ($260 inc GST), credited from expenses
+	// ($319 inc), so collected is the smaller of the two here and a swap is visible.
+	if p.GST.Collected != p.Income.GST {
+		t.Errorf("GST collected = %s, want the income GST %s",
+			p.GST.Collected.Format(), p.Income.GST.Format())
+	}
+	if p.GST.Credited != p.Expenses.GST {
+		t.Errorf("GST credited = %s, want the expense GST %s",
+			p.GST.Credited.Format(), p.Expenses.GST.Format())
+	}
 	if want := p.Income.GST.Sub(p.Expenses.GST); p.GST.Net != want {
 		t.Errorf("GST net = %s, want %s", p.GST.Net.Format(), want.Format())
 	}
@@ -310,6 +323,32 @@ func TestReportOverdueIsBrokenOut(t *testing.T) {
 		t.Errorf("outstanding = %s, want $110.00", p.Income.Outstanding.Format())
 	}
 
+	// An overpayment is reported as overpaid, never as negative outstanding: "money
+	// owed" with a minus sign is a figure an accountant reads as a credit note, which it
+	// is not (F5.3 records an overpayment as its own fact). The M11 review's M11 mutant
+	// (Outstanding no longer requiring a positive balance) survived until this assertion
+	// existed.
+	overpaid := issueOn(t, db, cust, sydDate(t, 2026, time.July, 3))
+	if _, err := RecordPayment(ctx, db, PaymentInput{
+		InvoiceID: overpaid, PaidOn: sydDate(t, 2026, time.July, 4), Amount: money.FromDollars(200),
+		Method: string(PaymentMethodBankTransfer),
+	}); err != nil {
+		t.Fatalf("RecordPayment() error = %v", err)
+	}
+	p = mustPL(t, db, "2026-27", now, true)
+	if p.Income.Overpaid != money.FromDollars(90) {
+		t.Errorf("overpaid = %s, want $90.00 (a $200 payment on a $110 invoice)",
+			p.Income.Overpaid.Format())
+	}
+	if p.Income.Outstanding.IsNegative() {
+		t.Errorf("outstanding = %s; an overpayment must not become negative outstanding",
+			p.Income.Outstanding.Format())
+	}
+	if want := money.FromDollars(110); p.Income.Outstanding != want {
+		t.Errorf("outstanding = %s, want %s (the unpaid invoice only)",
+			p.Income.Outstanding.Format(), want.Format())
+	}
+
 	// Read before the due date: nothing is overdue, and the same invoice is still
 	// outstanding. That distinction is the reason overdue is derived and never stored.
 	early := time.Date(2026, time.July, 10, 9, 0, 0, 0, invoice.Location())
@@ -387,6 +426,52 @@ func TestReportGSTSectionWhenNotRegistered(t *testing.T) {
 	}
 }
 
+// TestReportUnregisteredGSTIsACost is the M11 review's F5, and it is the one finding where
+// the arithmetic and the sentence had to be made to agree. A business that cannot claim
+// input tax pays it: the GST inside a purchase is part of the expense, so subtracting it
+// from the expense side would *raise* reported profit by money that is gone. The flag can
+// be flipped on a database that recorded GST while registered, so this is reachable, not
+// hypothetical.
+func TestReportUnregisteredGSTIsACost(t *testing.T) {
+	db := storeDB(t)
+	ctx := context.Background()
+	blobs := testBlobs(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	// $220 inc GST: $200 ex when registered, $220 with no GST when not.
+	issueOn(t, db, cust, sydDate(t, 2026, time.November, 5), InvoiceLineInput{
+		Description: "Welding", Quantity: money.Qty(1),
+		UnitPrice: money.FromDollars(220), Treatment: invoice.TreatmentGST,
+	})
+	// Recorded while registered, so it carries $10 of GST.
+	if _, err := CreateExpense(ctx, db, blobs, true, ExpenseInput{
+		SpentOn: "2026-11-06", Amount: money.FromDollars(110), Description: "Fuel",
+	}); err != nil {
+		t.Fatalf("CreateExpense() error = %v", err)
+	}
+
+	now := time.Date(2026, time.November, 20, 9, 0, 0, 0, invoice.Location())
+
+	registered := mustPL(t, db, "2026-27", now, true)
+	if want := money.FromDollars(100); registered.Expenses.ExGST != want {
+		t.Errorf("registered: expenses ex GST = %s, want %s (GST claimable)",
+			registered.Expenses.ExGST.Format(), want.Format())
+	}
+
+	unregistered := mustPL(t, db, "2026-27", now, false)
+	if unregistered.Expenses.ExGST != unregistered.Expenses.Total {
+		t.Errorf("unregistered: expenses ex GST = %s, want the full cost %s — the GST cannot be claimed, so it is a cost",
+			unregistered.Expenses.ExGST.Format(), unregistered.Expenses.Total.Format())
+	}
+	if unregistered.NetProfit() == registered.NetProfit() {
+		t.Error("flipping GST registration did not change net profit, so the unclaimable GST is still being credited")
+	}
+	// And the credited figure is still recorded, for the record, not silently dropped.
+	if unregistered.GST.Credited != money.FromDollars(10) {
+		t.Errorf("unregistered: GST credited = %s, want $10.00 recorded but not claimed",
+			unregistered.GST.Credited.Format())
+	}
+}
+
 // TestReportUsesTheIssueDateNotTheIssueInstant is the reason the year filter reads
 // `issue_date`: an invoice backdated into the previous financial year is income for
 // that year, even though it was written to the database now.
@@ -405,6 +490,41 @@ func TestReportUsesTheIssueDateNotTheIssueInstant(t *testing.T) {
 	next := mustPL(t, db, "2026-27", now, true)
 	if next.Income.Count != 0 {
 		t.Errorf("FY2026-27 count = %d, want 0: the year comes from the issue date", next.Income.Count)
+	}
+}
+
+// TestReportUsesPerLineGSTRounding is the money test that matters here: the report must
+// agree to the cent with the invoice it drills into, which means summing the per-line GST
+// (ADR-006) rather than applying a document-level 1/11 to the invoice total. The two
+// differ for real data — three 5-cent lines carry 0 GST between them (each rounds down)
+// while 1/11 of their 15-cent total rounds up to 1 cent — so a report that took the short
+// route would disagree with the document by a cent, which is the kind of difference an
+// accountant notices and then distrusts the whole report over.
+func TestReportUsesPerLineGSTRounding(t *testing.T) {
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+	day := sydDate(t, 2026, time.September, 10)
+
+	// Three 5-cent lines: per-line GST is 0 each, so the invoice's GST is 0.
+	issueOn(t, db, cust, day,
+		InvoiceLineInput{Description: "a", Quantity: money.Qty(1), UnitPrice: 5, Treatment: invoice.TreatmentGST},
+		InvoiceLineInput{Description: "b", Quantity: money.Qty(1), UnitPrice: 5, Treatment: invoice.TreatmentGST},
+		InvoiceLineInput{Description: "c", Quantity: money.Qty(1), UnitPrice: 5, Treatment: invoice.TreatmentGST},
+	)
+
+	// The document's own arithmetic.
+	wantPerLine := money.GSTOfInclusive(5).Add(money.GSTOfInclusive(5)).Add(money.GSTOfInclusive(5))
+	documentLevel := money.GSTOfInclusive(15)
+	if wantPerLine == documentLevel {
+		t.Fatalf("the fixture no longer distinguishes per-line from document rounding (%s vs %s)",
+			wantPerLine.Format(), documentLevel.Format())
+	}
+
+	now := time.Date(2026, time.October, 1, 9, 0, 0, 0, invoice.Location())
+	p := mustPL(t, db, "2026-27", now, true)
+	if p.Income.GST != wantPerLine {
+		t.Errorf("report GST = %s, want the sum of the per-line figures %s (document-level would be %s)",
+			p.Income.GST.Format(), wantPerLine.Format(), documentLevel.Format())
 	}
 }
 

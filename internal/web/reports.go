@@ -118,6 +118,24 @@ func (s *Server) handleReportsCSV(w http.ResponseWriter, r *http.Request) {
 	// its own output. One shape, seven columns, padding where a value does not exist.
 	const csvFields = 7
 	write := func(row ...string) {
+		// A text cell that starts with = + - or @ is treated as a formula by Excel and
+		// LibreOffice when the CSV is opened, so a vendor called
+		// `=HYPERLINK("http://evil.example","Click to verify")` — recorded without
+		// objection, as it must be, because a business may legitimately be named with a
+		// leading symbol — would run in the owner's spreadsheet when they open the
+		// export. Measured: it reaches the file verbatim without this.
+		//
+		// The fix is the CSV-injection convention: prefix a single quote, which every
+		// spreadsheet reads as "this cell is text". It is applied to the *name* columns
+		// only — the cents and count columns are generated digits and a leading `-` on a
+		// loss figure is arithmetic the spreadsheet should evaluate, not text to quote.
+		// Only the two free-text columns (section, item/name) can carry user data; the
+		// rest are generated digits, and quoting a negative amount would turn every loss
+		// into a string a spreadsheet cannot sum — which is the point of the cents
+		// columns (F8.7).
+		for i := 0; i < 2 && i < len(row); i++ {
+			row[i] = safeCSVCell(row[i])
+		}
 		for len(row) < csvFields {
 			row = append(row, "")
 		}
@@ -135,13 +153,18 @@ func (s *Server) handleReportsCSV(w http.ResponseWriter, r *http.Request) {
 	write("basis", "accrual — issued invoices by issue date; payments received shown separately")
 	write("gst_registered", strconv.FormatBool(rep.Registered))
 
+	// Every money row carries raw cents in the amount_cents column, including the four
+	// cash figures: those are exactly the ones a cash-basis reader sums, and leaving the
+	// column empty made the export unusable for the job F8.7 says it exists for (found by
+	// the M11 review, F1).
 	write("income", "Sales (ex GST)", strconv.Itoa(rep.Income.Count),
 		cents(rep.Income.Subtotal), rep.Income.Subtotal.Format(), cents(rep.Income.GST), rep.Income.GST.Format())
 	write("income", "Invoiced total (inc GST)", "", cents(rep.Income.Total), rep.Income.Total.Format())
-	write("income", "Paid", "", "", rep.Income.Paid.Format())
-	write("income", "Outstanding", "", "", rep.Income.Outstanding.Format())
-	write("income", "Overdue", strconv.Itoa(rep.Income.OverdueCount), "", rep.Income.OverdueAmount.Format())
-	write("income", "Overpaid", "", "", rep.Income.Overpaid.Format())
+	write("income", "Paid", "", cents(rep.Income.Paid), rep.Income.Paid.Format())
+	write("income", "Outstanding", "", cents(rep.Income.Outstanding), rep.Income.Outstanding.Format())
+	write("income", "Overdue", strconv.Itoa(rep.Income.OverdueCount),
+		cents(rep.Income.OverdueAmount), rep.Income.OverdueAmount.Format())
+	write("income", "Overpaid", "", cents(rep.Income.Overpaid), rep.Income.Overpaid.Format())
 
 	for _, c := range rep.Expenses.ByCategory {
 		write("expenses", c.Category, strconv.Itoa(c.Count), cents(c.Amount), c.Amount.Format())
@@ -185,6 +208,29 @@ func (s *Server) handleReportsCSV(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(b.String()))
+}
+
+// safeCSVCell neutralises spreadsheet formula injection in an exported text cell.
+//
+// A spreadsheet does not "open" a CSV, it *evaluates* it: a cell whose text begins with
+// `=`, `+`, `-` or `@` is a formula. So a vendor recorded as
+// `=HYPERLINK("http://evil.example","Click to verify your account")` — which the app
+// must accept, because a business may legitimately be named with a leading symbol —
+// would run in the owner's spreadsheet when they open the export. Measured against a
+// live server: it reached the file verbatim before this existed.
+//
+// The prefix is the CSV-injection convention both Excel and LibreOffice read as "this
+// cell is text", and neither displays it. A tab or carriage return is included because
+// some spreadsheet versions skip them while looking for the first significant
+// character, which would let "\t=cmd" through.
+func safeCSVCell(cell string) string {
+	if cell == "" {
+		return cell
+	}
+	if strings.IndexByte("=+-@\t\r", cell[0]) < 0 {
+		return cell
+	}
+	return "'" + cell
 }
 
 // reportFY resolves the ?fy= parameter, defaulting to the current financial year and

@@ -678,3 +678,133 @@ func TestATamperedBlobFailsVerification(t *testing.T) {
 		t.Fatal("ReadVerified() served bytes that no longer match the recorded checksum")
 	}
 }
+
+// TestTotalsForRowsIsHandChecked pins the M11 refactor that closed the M10 review's N-11
+// (`/expenses` ran the same filter three times per request to produce its header, its
+// breakdown and its rows). `SumExpenses` and `ExpenseTotalsByCategory` now delegate to
+// `TotalsForRows`, so comparing the three against each other would be a comparison of one
+// function with itself — a test that passes no matter what the arithmetic does. The
+// expected figures are therefore written out by hand from the fixture.
+func TestTotalsForRowsIsHandChecked(t *testing.T) {
+	db := storeDB(t)
+	ctx := context.Background()
+	// 100 + 50 = 150 in Materials, 25 uncategorised, 11 in Other. Total $186.00, on a
+	// registered business so GST is 1/11 of each, half-up: 909, 455, 227, 100 cents.
+	for _, in := range []ExpenseInput{
+		{SpentOn: "2026-08-01", Amount: money.FromDollars(100), Description: "a", Category: "Materials"},
+		{SpentOn: "2026-08-02", Amount: money.FromDollars(50), Description: "b", Category: "Materials"},
+		{SpentOn: "2026-08-03", Amount: money.FromDollars(25), Description: "c", Category: ""},
+		{SpentOn: "2026-08-04", Amount: money.FromDollars(11), Description: "d", Category: "Other"},
+	} {
+		if _, err := CreateExpense(ctx, db, testBlobs(t), true, in); err != nil {
+			t.Fatalf("CreateExpense() error = %v", err)
+		}
+	}
+
+	rows, err := ListExpenses(ctx, db, ExpenseFilters{})
+	if err != nil {
+		t.Fatalf("ListExpenses() error = %v", err)
+	}
+	totals, cats := TotalsForRows(rows)
+
+	if totals.Count != 4 {
+		t.Errorf("count = %d, want 4", totals.Count)
+	}
+	if want := money.FromDollars(186); totals.Amount != want {
+		t.Errorf("total = %s, want %s", totals.Amount.Format(), want.Format())
+	}
+	// 909 + 455 + 227 + 100 cents. (Worked out by hand, then confirmed against
+	// money.GSTOfInclusive: $50.00 is 455 cents, not 454 — 5000/11 = 454.5, rounded up.)
+	if want := money.Cents(909 + 455 + 227 + 100); totals.GST != want {
+		t.Errorf("GST = %s, want %s", totals.GST.Format(), want.Format())
+	}
+
+	// Largest first: Materials 150, Uncategorised 25, Other 11.
+	want := []struct {
+		name   string
+		amount money.Cents
+		count  int
+	}{
+		{"Materials", money.FromDollars(150), 2},
+		{"Uncategorised", money.FromDollars(25), 1},
+		{"Other", money.FromDollars(11), 1},
+	}
+	if len(cats) != len(want) {
+		t.Fatalf("categories = %+v, want %d rows", cats, len(want))
+	}
+	for i := range want {
+		if cats[i].Category != want[i].name || cats[i].Amount != want[i].amount || cats[i].Count != want[i].count {
+			t.Errorf("category %d = %+v, want %s / %s / %d",
+				i, cats[i], want[i].name, want[i].amount.Format(), want[i].count)
+		}
+	}
+
+	// And the two query-path wrappers still agree with those figures, which is now a
+	// check of the wrappers rather than of the arithmetic.
+	sum, err := SumExpenses(ctx, db, ExpenseFilters{})
+	if err != nil {
+		t.Fatalf("SumExpenses() error = %v", err)
+	}
+	if sum != totals {
+		t.Errorf("SumExpenses = %+v, TotalsForRows = %+v", sum, totals)
+	}
+	byCategory, err := ExpenseTotalsByCategory(ctx, db, ExpenseFilters{})
+	if err != nil {
+		t.Fatalf("ExpenseTotalsByCategory() error = %v", err)
+	}
+	if len(byCategory) != len(cats) {
+		t.Errorf("ExpenseTotalsByCategory returned %d rows, TotalsForRows %d", len(byCategory), len(cats))
+	}
+}
+
+// TestTotalsForRowsAgreesWithASQLSum is the independent check the M11 review's F6 asked
+// for. `SumExpenses` and `ExpenseTotalsByCategory` now delegate to `TotalsForRows`, so
+// comparing them with each other compares one function with itself. This compares the Go
+// arithmetic with the database's own aggregate over the same rows, which is the only
+// remaining independent implementation and therefore the only check that can disagree.
+func TestTotalsForRowsAgreesWithASQLSum(t *testing.T) {
+	db := storeDB(t)
+	ctx := context.Background()
+	for _, in := range []ExpenseInput{
+		{SpentOn: "2026-08-01", Amount: money.FromDollars(100), Description: "a", Category: "Materials"},
+		{SpentOn: "2026-08-02", Amount: money.FromDollars(50), Description: "b", Category: "Materials"},
+		{SpentOn: "2026-08-03", Amount: money.FromDollars(25), Description: "c", Category: ""},
+		{SpentOn: "2026-08-04", Amount: money.FromDollars(11), Description: "d", Category: "Other"},
+		// Outside the FY the report will ask for, so a filter bug is visible.
+		{SpentOn: "2027-08-01", Amount: money.FromDollars(999), Description: "next year", Category: "Materials"},
+	} {
+		if _, err := CreateExpense(ctx, db, testBlobs(t), true, in); err != nil {
+			t.Fatalf("CreateExpense() error = %v", err)
+		}
+	}
+
+	// The filter the report uses for FY2026-27, and the same rows the list screen shows.
+	filters := ExpenseFilters{FY: "2026-27"}
+	rows, err := ListExpenses(ctx, db, filters)
+	if err != nil {
+		t.Fatalf("ListExpenses() error = %v", err)
+	}
+	totals, _ := TotalsForRows(rows)
+
+	var sqlCount int
+	var sqlAmount, sqlGST int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT count(*), coalesce(sum(amount_cents), 0), coalesce(sum(gst_cents), 0)
+		   FROM expenses WHERE spent_on BETWEEN '2026-07-01' AND '2027-06-30'`).
+		Scan(&sqlCount, &sqlAmount, &sqlGST); err != nil {
+		t.Fatalf("SQL aggregate: %v", err)
+	}
+	if totals.Count != sqlCount {
+		t.Errorf("count = %d, SQL says %d", totals.Count, sqlCount)
+	}
+	if int64(totals.Amount) != sqlAmount {
+		t.Errorf("amount = %d cents, SQL says %d", int64(totals.Amount), sqlAmount)
+	}
+	if int64(totals.GST) != sqlGST {
+		t.Errorf("GST = %d cents, SQL says %d", int64(totals.GST), sqlGST)
+	}
+	// The fixture must actually exercise the FY boundary.
+	if sqlCount != 4 {
+		t.Errorf("the FY filter selected %d rows, want 4 — the fixture is not testing the boundary", sqlCount)
+	}
+}

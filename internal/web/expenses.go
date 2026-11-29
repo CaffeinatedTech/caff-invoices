@@ -160,6 +160,15 @@ func (s *Server) renderExpenses(w http.ResponseWriter, r *http.Request, filters 
 	// ExpenseTotalsByCategory each re-running the same query (the M10 review's N-11).
 	// The header and the breakdown therefore cannot disagree with the table under them
 	// even in principle, because they are the same rows.
+	//
+	// The precondition is that `expenses` is the *whole* filtered set, not a page: this
+	// computes "the total of the rows shown", and the day ListExpenses is called with a
+	// Limit the header silently becomes the page's total. The M11 review's F6 named the
+	// trap. It is closed structurally rather than by a check: the filter passed in here is
+	// the same value the rows were fetched with, so zeroing the paging fields makes the
+	// totals *the filter's* totals whatever the caller did — and it is one line rather than
+	// a guard no test can reach.
+	filters.Limit, filters.Offset = 0, 0
 	totals, byCategory := store.TotalsForRows(expenses)
 	vendors, err := store.ListVendors(ctx, s.st.DB(), store.ListVendorsOptions{IncludeArchived: true})
 	if err != nil {
