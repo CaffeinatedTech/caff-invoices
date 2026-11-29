@@ -93,12 +93,21 @@ at-rest: build
 restore-drill: build
 	@scripts/restore-drill.sh
 
-## vuln: govulncheck over the module (S12). Needs the tool installed:
-##   go install golang.org/x/vuln/cmd/govulncheck@latest
-## There is no CI yet; M13 owns that decision. The command lives here so it has
-## one home rather than being retyped.
+## vuln: govulncheck over the module (S12).
+##
+## It runs the tool through `go run` rather than expecting a `govulncheck` on PATH. A
+## version manager that provisions the Go toolchain does not necessarily provision this
+## separate tool, and the failure mode is a confusing "not provided by the active go"
+## rather than "no vulnerabilities found" — measured on the machine this was written on.
+## `go run` fetches and caches the pinned version, so the result is reproducible and the
+## command needs nothing pre-installed but the Go toolchain S12 already requires.
+##
+## It needs network on a cold cache (to fetch the tool and the vulnerability database);
+## everything else in `make check` is offline.
+GOVULNCHECK ?= golang.org/x/vuln/cmd/govulncheck@v1.10.0
+
 vuln:
-	govulncheck ./...
+	go run $(GOVULNCHECK) ./...
 
 ## clean: remove build output
 clean:
