@@ -378,6 +378,10 @@ type invoiceDetailPage struct {
 	VoidReasonDraft string
 	// VoidReasonMissing marks the void field invalid after a blank submission.
 	VoidReasonMissing bool
+	// UnsentReason is F11.7's hold: set when this invoice was generated automatically and
+	// never emailed, so the page can say why. It is derived (store.UnsentReason), so sending
+	// the invoice by hand clears it without a second write.
+	UnsentReason string
 	// Document is the stored PDF for an issued invoice, nil when none exists
 	// (a draft, or an issue whose render failed). The detail page uses it to offer
 	// the download or the re-render.
@@ -543,6 +547,12 @@ func (s *Server) invoiceDetailModel(r *http.Request, inv store.Invoice) invoiceD
 				model.NextNumber = rendered
 			}
 		}
+	}
+
+	// F11.7's badge: a generated invoice nobody was told about says so, in the same place the
+	// page would otherwise let it look sent.
+	if reason, err := store.UnsentReason(r.Context(), s.st.DB(), inv.ID); err == nil {
+		model.UnsentReason = reason
 	}
 
 	s.loadDocumentHistory(r, inv, &model)

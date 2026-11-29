@@ -216,51 +216,11 @@ func (s *Server) editorInput(r *http.Request) (store.InvoiceDraftInput, invoiceE
 		extraRows = 1
 	}
 
-	descriptions := r.Form["line_description"]
-	quantities := r.Form["line_quantity"]
-	prices := r.Form["line_unit_price"]
-	treatments := r.Form["line_treatment"]
-	for i := range descriptions {
-		row := lineRow{Index: len(model.Lines)}
-		row.Description = at(descriptions, i)
-		row.Quantity = at(quantities, i)
-		row.UnitPrice = at(prices, i)
-		row.Treatment = at(treatments, i)
-		if row.Treatment == "" {
-			row.Treatment = string(invoice.TreatmentGST)
-		}
-		row.Treatments = treatmentOptions(row.Treatment)
-		model.Lines = append(model.Lines, row)
-
-		if strings.TrimSpace(row.Description) == "" && strings.TrimSpace(row.UnitPrice) == "" {
-			continue // a blank row the user added and left alone
-		}
-		line := store.InvoiceLineInput{Description: row.Description, Treatment: invoice.Treatment(row.Treatment)}
-		// A row that does not parse is NOT added to the input and NOT silently
-		// dropped either: the error is recorded, the row is marked invalid, and
-		// the handler refuses to save. Appending the zero value here was a real
-		// defect (found by the M5 review): a mis-typed price like "1,50" became a
-		// legal $0.00 line, the draft saved, and it could be issued as a $0.00
-		// invoice with no error anywhere. money.Parse refuses the value; the only
-		// correct response to a refusal is to stop, not to substitute zero.
-		parsed := true
-		if q, err := money.ParseQuantity(row.Quantity); err == nil {
-			line.Quantity = q
-		} else {
-			model.Errors[fmt.Sprintf("line_%d_quantity", i+1)] = "That is not a quantity."
-			parsed = false
-		}
-		if p, err := money.Parse(row.UnitPrice); err == nil {
-			line.UnitPrice = p
-		} else {
-			model.Errors[fmt.Sprintf("line_%d_unit_price", i+1)] = "That is not an amount. Write it like 110.00 or 1,234.56."
-			parsed = false
-		}
-		if !parsed {
-			model.Invalid = true
-			continue
-		}
-		in.Lines = append(in.Lines, line)
+	rows, lines, invalid := parseLineRows(r, model.Errors)
+	model.Lines = append(model.Lines, rows...)
+	in.Lines = append(in.Lines, lines...)
+	if invalid {
+		model.Invalid = true
 	}
 	for i := 0; i < extraRows; i++ {
 		model.Lines = append(model.Lines, blankLine(len(model.Lines)))
@@ -278,11 +238,18 @@ func (s *Server) editorInput(r *http.Request) (store.InvoiceDraftInput, invoiceE
 // themselves. The template cannot index a map with a computed key without a
 // helper function, and threading one helper per field name is worse than this.
 func resolveRowErrors(model *invoiceEditor) {
-	for i := range model.Lines {
-		n := model.Lines[i].Index + 1
+	resolveRowErrorsForRows(model.Lines, model.Errors)
+}
+
+// resolveRowErrorsForRows is the same resolution over a plain slice, so the recurring-template
+// form (M12) can use it: its rows are lineRows, not an invoiceEditor. One implementation means
+// a row error cannot render on one form and vanish on the other.
+func resolveRowErrorsForRows(rows []lineRow, errors map[string]string) {
+	for i := range rows {
+		n := rows[i].Index + 1
 		for _, suffix := range []string{"description", "quantity", "unit_price", "treatment"} {
-			if msg, ok := model.Errors[fmt.Sprintf("line_%d_%s", n, suffix)]; ok {
-				model.Lines[i].RowError = msg
+			if msg, ok := errors[fmt.Sprintf("line_%d_%s", n, suffix)]; ok {
+				rows[i].RowError = msg
 				break
 			}
 		}
@@ -365,4 +332,60 @@ func at(s []string, i int) string {
 // the store's validation (a zero date is refused).
 func parseFormDate(s string) (time.Time, error) {
 	return time.ParseInLocation("2006-01-02", strings.TrimSpace(s), invoice.Location())
+}
+
+// parseLineRows reads the repeated line fields into both the rows the template renders and
+// the typed line inputs the store takes, reporting whether any row failed to parse.
+//
+// It is shared by the invoice editor and the recurring-template form (M12) so a template's
+// lines go through exactly the same parse as an invoice's. The alternative — a second reader
+// in the template handler — is how a template ends up accepting "1,50" as a $0.00 line while
+// an invoice refuses it.
+//
+// A row that does not parse is neither added nor silently dropped: the error is recorded
+// against the row, the caller is told the submission is invalid, and it must refuse to
+// save. Appending the zero value was a real defect (found by the M5 review): a mis-typed
+// price became a legal $0.00 line and could be issued. money.Parse refuses the value; the
+// only correct response to a refusal is to stop.
+func parseLineRows(r *http.Request, errors map[string]string) (rows []lineRow, lines []store.InvoiceLineInput, invalid bool) {
+	descriptions := r.Form["line_description"]
+	quantities := r.Form["line_quantity"]
+	prices := r.Form["line_unit_price"]
+	treatments := r.Form["line_treatment"]
+	for i := range descriptions {
+		row := lineRow{Index: i}
+		row.Description = at(descriptions, i)
+		row.Quantity = at(quantities, i)
+		row.UnitPrice = at(prices, i)
+		row.Treatment = at(treatments, i)
+		if row.Treatment == "" {
+			row.Treatment = string(invoice.TreatmentGST)
+		}
+		row.Treatments = treatmentOptions(row.Treatment)
+		rows = append(rows, row)
+
+		if strings.TrimSpace(row.Description) == "" && strings.TrimSpace(row.UnitPrice) == "" {
+			continue // a blank row the user added and left alone
+		}
+		line := store.InvoiceLineInput{Description: row.Description, Treatment: invoice.Treatment(row.Treatment)}
+		parsed := true
+		if q, err := money.ParseQuantity(row.Quantity); err == nil {
+			line.Quantity = q
+		} else {
+			errors[fmt.Sprintf("line_%d_quantity", i+1)] = "That is not a quantity."
+			parsed = false
+		}
+		if p, err := money.Parse(row.UnitPrice); err == nil {
+			line.UnitPrice = p
+		} else {
+			errors[fmt.Sprintf("line_%d_unit_price", i+1)] = "That is not an amount. Write it like 110.00 or 1,234.56."
+			parsed = false
+		}
+		if !parsed {
+			invalid = true
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return rows, lines, invalid
 }

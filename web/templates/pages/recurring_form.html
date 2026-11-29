@@ -1,0 +1,161 @@
+{{define "content" -}}
+{{/* The recurring-template form (M12, F11). Auto-issue and auto-email are ON by default
+     (F11.7, an owner decision), so the checkbox is a deliberate un-tick rather than an
+     opt-in. The line rows are the invoice editor's markup and parser, so a template cannot
+     accept a price an invoice refuses. */}}
+<h1 class="text-2xl font-semibold tracking-tight">{{if .IsEdit}}Edit recurring invoice{{else}}New recurring invoice{{end}}</h1>
+<p class="mt-1 max-w-prose text-sm text-slate-600">
+  On each date this issues a real invoice — allocated a number in the normal sequence with
+  an <span class="font-mono">R</span> in front — and, unless you turn it off below, emails it
+  to the customer. Every generated invoice copies the lines below as they are at that
+  moment.
+</p>
+
+{{template "flash" .}}
+
+<form method="post" action="{{if .IsEdit}}/recurring/{{.ID}}{{else}}/recurring{{end}}" class="mt-6">
+  <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+
+  <div class="rounded-lg border border-slate-200 bg-white p-4">
+    {{if .Errors}}
+    <p class="mb-2 rounded-md border border-red-300 bg-red-50 p-2 text-sm text-red-900" role="alert">
+      Some details need fixing before this can be saved.
+    </p>
+    {{end}}
+
+    <div class="mt-1">
+      <label for="f_customer_id" class="block text-sm font-medium">Customer <span class="text-red-700" aria-hidden="true">*</span></label>
+      <select id="f_customer_id" name="customer_id"
+              {{if index .Errors "customer_id"}}aria-invalid="true" aria-describedby="f_customer_id_err"{{end}}
+              class="mt-1 block w-full rounded-md border px-3 py-2 text-sm {{if index .Errors "customer_id"}}border-red-500{{else}}border-slate-300{{end}}">
+        <option value="">Choose a customer</option>
+        {{range .Customers}}
+        <option value="{{.ID}}"{{if eq .ID $.Form.CustomerID}} selected{{end}}>{{.Name}}{{if .Archived}} (archived){{end}}</option>
+        {{end}}
+      </select>
+      {{with index .Errors "customer_id"}}<p id="f_customer_id_err" class="mt-1 text-sm text-red-700" role="alert">{{.}}</p>{{end}}
+    </div>
+
+    {{template "field" (dict "name" "reference" "label" "Template name" "value" .Form.Reference "required" true "error" (index .Errors "reference") "hint" "For your own list — it is not the invoice number.")}}
+
+    <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div>
+        <label for="f_frequency" class="block text-sm font-medium">Repeats</label>
+        <select id="f_frequency" name="frequency"
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+          {{range .Frequencies}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+        </select>
+      </div>
+      <div>
+        <label for="f_anchor_day" class="block text-sm font-medium">Day of the month</label>
+        <select id="f_anchor_day" name="anchor_day"
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+          {{range .AnchorDays}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+        </select>
+        <p class="mt-1 text-xs text-slate-500">A month with no such day uses its last — the 31st becomes 30 April, the 29th becomes 28 February.</p>
+      </div>
+      <div>
+        {{template "field" (dict "name" "end_date" "label" "Ends on" "type" "date" "value" .Form.EndDate "error" (index .Errors "end_date") "hint" "Leave blank to run until you pause it.")}}
+      </div>
+    </div>
+
+    {{template "field" (dict "name" "notes" "label" "Notes on the invoice" "type" "textarea" "value" .Form.Notes "error" (index .Errors "notes") "hint" "These are printed on every invoice it generates.")}}
+  </div>
+
+  <div class="mt-4 rounded-lg border border-slate-200 bg-white p-4">
+    <h2 class="text-sm font-medium uppercase tracking-wide text-slate-500">Line items</h2>
+    <p class="mt-1 text-xs text-slate-500">
+      The invoice total is computed from these, never typed — the same rule as a manual
+      invoice.
+    </p>
+
+    <div class="mt-2 overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="text-left text-xs uppercase tracking-wide text-slate-500">
+          <tr>
+            <th class="px-3 py-2 font-medium">Description</th>
+            <th class="px-3 py-2 font-medium">Qty</th>
+            <th class="px-3 py-2 font-medium">Unit price</th>
+            <th class="px-3 py-2 font-medium">GST</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {{range .Form.Lines}}
+          {{$row := .}}
+          <tr>
+            <td class="px-3 py-2">
+              <label class="sr-only" for="f_line_{{.Index}}_description">Description</label>
+              <input id="f_line_{{.Index}}_description" name="line_description" value="{{.Description}}"
+                     {{if .RowError}}aria-invalid="true" aria-describedby="f_line_{{.Index}}_err"{{end}}
+                     class="block w-full rounded-md border border-slate-300 px-2 py-1 text-sm">
+              {{with .RowError}}<p id="f_line_{{$row.Index}}_err" class="mt-1 text-xs text-red-700" role="alert">{{.}}</p>{{end}}
+            </td>
+            <td class="px-3 py-2">
+              <label class="sr-only" for="f_line_{{.Index}}_quantity">Quantity</label>
+              <input id="f_line_{{.Index}}_quantity" name="line_quantity" value="{{.Quantity}}" inputmode="decimal"
+                     {{if .RowError}}aria-invalid="true"{{end}}
+                     class="block w-20 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
+            </td>
+            <td class="px-3 py-2">
+              <label class="sr-only" for="f_line_{{.Index}}_unit_price">Unit price</label>
+              <input id="f_line_{{.Index}}_unit_price" name="line_unit_price" value="{{.UnitPrice}}" inputmode="decimal"
+                     {{if .RowError}}aria-invalid="true"{{end}}
+                     class="block w-28 rounded-md border border-slate-300 px-2 py-1 text-sm tabular-nums">
+            </td>
+            <td class="px-3 py-2">
+              <label class="sr-only" for="f_line_{{.Index}}_treatment">GST treatment</label>
+              <select id="f_line_{{.Index}}_treatment" name="line_treatment"
+                      class="rounded-md border border-slate-300 px-2 py-1 text-sm">
+                {{range .Treatments}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+              </select>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    <button type="submit" name="add_line" value="1" formnovalidate
+            class="mt-2 rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100">
+      Add another line
+    </button>
+  </div>
+
+  <div class="mt-4 rounded-lg border border-slate-200 bg-white p-4">
+    <h2 class="text-sm font-medium uppercase tracking-wide text-slate-500">When it issues</h2>
+
+    <div class="mt-2 flex items-start gap-2">
+      <input id="f_active" name="active" type="checkbox" value="1" {{if .Form.Active}}checked{{end}}
+             class="mt-1 h-4 w-4 rounded border-slate-300">
+      <label for="f_active" class="text-sm">
+        Active
+        <span class="block text-xs text-slate-500">Untick to pause without deleting the template.</span>
+      </label>
+    </div>
+
+    <div class="mt-3 flex items-start gap-2">
+      <input id="f_auto_send" name="auto_send" type="checkbox" value="1" {{if .Form.AutoSend}}checked{{end}}
+             class="mt-1 h-4 w-4 rounded border-slate-300">
+      <label for="f_auto_send" class="text-sm">
+        Issue and email automatically
+        <span class="block text-xs text-slate-500">
+          On unless you turn it off. Unticking makes each invoice a draft for you to review
+          and send. If it cannot be emailed — no address, suppressed, a previous bounce — the
+          invoice is still issued and held, flagged as unsent.
+        </span>
+      </label>
+    </div>
+
+    <div class="mt-3">
+      {{template "field" (dict "name" "send_after_minutes" "label" "Wait before sending (minutes)" "type" "number" "value" .Form.SendAfterH "error" (index .Errors "send_after_minutes") "hint" "Leave 0 to send as soon as it is issued.")}}
+    </div>
+  </div>
+
+  <div class="mt-4 flex flex-wrap items-center gap-3">
+    <button type="submit"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+      {{if .IsEdit}}Save template{{else}}Create template{{end}}
+    </button>
+    <a href="/recurring" class="text-sm text-slate-700 underline underline-offset-2">Cancel</a>
+  </div>
+</form>
+{{- end}}

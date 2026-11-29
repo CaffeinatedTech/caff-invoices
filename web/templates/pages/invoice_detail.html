@@ -1,4 +1,14 @@
 {{define "content" -}}
+{{/* F11.7's compensating control for auto-send: an invoice that was generated and not
+     delivered says so, in a box that cannot be mistaken for a status line. The refusal text
+     is the reason the generation recorded, so it names what to fix. */}}
+{{with .UnsentReason}}
+<div class="mb-4 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900" role="alert">
+  <p class="font-medium">This invoice was issued but not emailed.</p>
+  <p class="mt-1">{{.}}</p>
+  <p class="mt-1">Send it from the Email panel below once that is dealt with — issuing it again is neither possible nor necessary.</p>
+</div>
+{{end}}
 <div class="flex flex-wrap items-start justify-between gap-3">
   <div>
     <h1 class="text-2xl font-semibold tracking-tight">
@@ -16,6 +26,7 @@
       {{if .Invoice.Overdue}}<span class="rounded bg-amber-100 px-1.5 py-0.5 text-amber-900">overdue</span>{{end}}
       {{if .Invoice.Overpaid}}<span class="rounded bg-sky-100 px-1.5 py-0.5 text-sky-900">overpaid</span>{{end}}
       {{if .Invoice.IsVoid}}<span class="rounded bg-red-100 px-1.5 py-0.5 text-red-900">void</span>{{end}}
+      {{if .UnsentReason}}<span class="rounded bg-red-100 px-1.5 py-0.5 font-medium text-red-900">not sent</span>{{end}}
     </p>
   </div>
   <div class="flex flex-wrap items-center gap-2">

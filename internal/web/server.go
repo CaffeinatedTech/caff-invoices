@@ -279,6 +279,15 @@ func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /expenses/{id}", s.handleExpenseUpdate)
 	mux.HandleFunc("POST /expenses/{id}/delete", s.handleExpenseDelete)
 
+	// Recurring invoices (M12, F11). Managing a template changes whether money will be asked
+	// for, so every write is a POST behind CSRF; only the list and form are GETs.
+	mux.HandleFunc("GET /recurring", s.handleRecurringList)
+	mux.HandleFunc("GET /recurring/new", s.handleRecurringNew)
+	mux.HandleFunc("POST /recurring", s.handleRecurringCreate)
+	mux.HandleFunc("GET /recurring/{id}/edit", s.handleRecurringEdit)
+	mux.HandleFunc("POST /recurring/{id}", s.handleRecurringUpdate)
+	mux.HandleFunc("POST /recurring/{id}/toggle", s.handleRecurringToggle)
+
 	// Reports (M11, F8). Both are GETs: the P&L reads, and the CSV is the same figures
 	// rendered a second way (F8.5), not a different calculation.
 	mux.HandleFunc("GET /reports", s.handleReports)

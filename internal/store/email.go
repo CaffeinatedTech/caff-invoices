@@ -521,3 +521,97 @@ func boolInt(b bool) int {
 	}
 	return 0
 }
+
+// UnsentReason reports why an issued invoice was generated but not emailed (F11.7), by
+// reading the hold reason its generation recorded.
+//
+// It is derived rather than stored on the invoice, for the same reason outstanding and
+// status are: a flag column would go stale the moment the owner sent the invoice by hand,
+// and F11.7's rule is about the invoice's *current* delivery state, not about a moment in
+// the past. A returned empty string means no hold was recorded — either nothing was
+// generated automatically, or the email was queued.
+//
+// "There is no queued or sent email" is part of the answer: an invoice that was held and
+// later sent must stop looking held, which is exactly what makes this a derivation rather
+// than a state machine.
+func UnsentReason(ctx context.Context, db *sql.DB, invoiceID int64) (string, error) {
+	var queued int
+	if err := db.QueryRowContext(ctx,
+		`SELECT count(*) FROM email_log WHERE invoice_id = ?`, invoiceID).Scan(&queued); err != nil {
+		return "", fmt.Errorf("store: count queued email for invoice %d: %w", invoiceID, err)
+	}
+	if queued > 0 {
+		return "", nil
+	}
+	var reason string
+	err := db.QueryRowContext(ctx,
+		`SELECT coalesce(detail, '') FROM audit_log
+		  WHERE entity = 'invoice' AND entity_id = ? AND action = 'recurring-unsent'
+		  ORDER BY id DESC LIMIT 1`, invoiceID).Scan(&reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: read the unsent hold for invoice %d: %w", invoiceID, err)
+	}
+	return reason, nil
+}
+
+// UnsentInvoices lists issued, non-void invoices that were generated but never emailed, newest
+// first. It is F11.7's dashboard list: "an invoice that exists but was not delivered must never
+// look delivered", which needs somewhere to look.
+//
+// The predicate is a NOT EXISTS on email_log rather than a stored flag, so sending one by hand
+// removes it from the list without a second write.
+//
+// gstRegistered is needed because the invoice's totals are computed, not stored (F4.4): the
+// caller gets figures it can print, derived by the same function the invoice page uses. That
+// is not a convenience — the first version of this returned rows straight from scanInvoice and
+// the screen printed $0.00 for a $1,100 invoice. A list of amounts that are all zero is worse
+// than no list.
+func UnsentInvoices(ctx context.Context, db *sql.DB, limit int, gstRegistered bool) ([]Invoice, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := db.QueryContext(ctx,
+		invoiceColumns+`
+	  WHERE i.issued_at IS NOT NULL
+	    AND i.voided_at IS NULL
+	    AND i.recurring_template_id IS NOT NULL
+	    AND NOT EXISTS (SELECT 1 FROM email_log e WHERE e.invoice_id = i.id)
+	    AND EXISTS (SELECT 1 FROM audit_log a
+	                 WHERE a.entity = 'invoice' AND a.entity_id = i.id
+	                   AND a.action = 'recurring-unsent')
+	  ORDER BY i.issue_date DESC, i.id DESC
+	  LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list unsent invoices: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Invoice
+	for rows.Next() {
+		inv, err := scanInvoice(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan an unsent invoice: %w", err)
+		}
+		out = append(out, inv)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Close before deriving: each derive reads the invoice's lines, and a SQLite connection
+	// cannot serve a second query while this result set is open on it.
+	rows.Close()
+
+	now := time.Now()
+	for i := range out {
+		if err := derive(ctx, db, &out[i], now, gstRegistered); err != nil {
+			return nil, err
+		}
+		if err := attachCustomers(ctx, db, out[i:i+1]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}

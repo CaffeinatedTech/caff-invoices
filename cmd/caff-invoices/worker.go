@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/config"
+	"github.com/CaffeinatedTech/caff-invoices/internal/invoice"
 	"github.com/CaffeinatedTech/caff-invoices/internal/mail"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
 	"github.com/CaffeinatedTech/caff-invoices/internal/worker"
@@ -76,8 +77,19 @@ func cmdWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			"missing", poller.Missing())
 	}
 
+	// The recurring scheduler (M12). Both halves are needed for generation to happen: the
+	// allocator numbers the invoice and the delivery decision queues or holds its email. If
+	// either is absent nothing is generated, which is the correct failure — an invoice
+	// issued with no delivery decision is exactly what F11.7 forbids.
+	alloc, err := invoice.NewAllocator(store.NewSequencer(st.DB()), cfg.InvoiceTemplate)
+	if err != nil {
+		return err
+	}
+	recurringSender := mail.NewRecurringSender(smtpConfigFrom(cfg))
+
 	deps := worker.Deps{Store: st, Sender: sender, Poller: poller, Logger: logger,
-		Intervals: worker.DefaultIntervals()}
+		Intervals: worker.DefaultIntervals(),
+		Allocator: alloc, Recurring: recurringSender}
 	if *interval > 0 {
 		deps.Intervals.EmailQueue = *interval
 	}
@@ -110,10 +122,11 @@ func cmdWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	return err
 }
 
-// buildSender is shared by the worker and the serve path, so the two cannot disagree about
-// which transport or identity an invoice email uses.
-func buildSender(cfg config.Config, st *store.Store, logger *slog.Logger) (*mail.Sender, error) {
-	smtpCfg := mail.SMTPConfig{
+// smtpConfigFrom is the one place the SMTP block is built, so the queue, the recurring
+// scheduler and the manual send cannot disagree about the From address or the envelope
+// sender.
+func smtpConfigFrom(cfg config.Config) mail.SMTPConfig {
+	return mail.SMTPConfig{
 		Host:         cfg.SMTP.Host,
 		Port:         cfg.SMTP.Port,
 		User:         cfg.SMTP.User,
@@ -124,6 +137,12 @@ func buildSender(cfg config.Config, st *store.Store, logger *slog.Logger) (*mail
 		Timeout:      30 * time.Second,
 		HELO:         heloName(cfg.BaseURL),
 	}
+}
+
+// buildSender is shared by the worker and the serve path, so the two cannot disagree about
+// which transport or identity an invoice email uses.
+func buildSender(cfg config.Config, st *store.Store, logger *slog.Logger) (*mail.Sender, error) {
+	smtpCfg := smtpConfigFrom(cfg)
 	transport := mail.NewSMTPTransport(smtpCfg, logger)
 	return mail.NewSender(mail.SenderConfig{
 		Store:     st,

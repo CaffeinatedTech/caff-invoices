@@ -57,7 +57,14 @@ button,
   }
 }
 
-/* A link inside running prose must stay inline, or the paragraph breaks apart. */
+/* A link inside running prose must stay inline, or the paragraph breaks apart — but it still
+   has to be tappable. Measured at 375px: `display: inline` with vertical padding produced a
+   32px box, because padding on an inline box does not contribute to its measured height the
+   way a box-level element's does. inline-block with an explicit floor gives both: the paragraph
+   still flows around it and the hit area is 44px.
+
+   `vertical-align: middle` keeps an inline-block link from sitting on the baseline and pushing
+   its line's leading apart, which is what made the first attempt look wrong. */
 @media (max-width: 640px) {
   p a,
   li a,
@@ -65,8 +72,9 @@ button,
   footer a,
   #customer-results td a,
   #vendor-results td a {
-    display: inline;
-    min-height: 0;
+    display: inline-block;
+    min-height: 44px;
+    vertical-align: middle;
     padding-top: 0.5rem;
     padding-bottom: 0.5rem;
   }

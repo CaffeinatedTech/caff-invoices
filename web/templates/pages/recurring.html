@@ -1,0 +1,124 @@
+{{define "content" -}}
+{{/* The recurring-invoice list (M12, F11). The next run dates are computed from each
+     template's cursor and anchor day by the same schedule code the scheduler uses, so the
+     page cannot promise a date the worker disagrees with. */}}
+<div class="flex flex-wrap items-end justify-between gap-3">
+  <div>
+    <h1 class="text-2xl font-semibold tracking-tight">Recurring invoices</h1>
+    <p class="mt-1 max-w-prose text-sm text-slate-600">
+      A template issues a real invoice on its own schedule. Each generated invoice copies
+      the template's lines and prices as they are at that moment, so editing a template
+      never changes an invoice a customer already has.
+    </p>
+  </div>
+  <a href="/recurring/new"
+     class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+    New recurring invoice
+  </a>
+</div>
+
+{{template "flash" .}}
+
+{{if not .SenderConfigured}}
+<p class="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="status">
+  Email is not configured on this server, so a template set to send automatically will
+  issue each invoice and hold it as unsent until you send it yourself.
+</p>
+{{end}}
+
+{{/* F11.7's held list, before the templates: an invoice that was generated and not
+     delivered outranks a schedule that is working. */}}
+{{if .Unsent}}
+<div class="mt-4 rounded-lg border border-red-300 bg-red-50 p-4">
+  <h2 class="text-sm font-semibold text-red-900">Issued but not emailed</h2>
+  <p class="mt-1 text-sm text-red-900">
+    These invoices were generated automatically and could not be sent. They are real
+    invoices with real numbers — the customer simply has not been told about them.
+  </p>
+  <ul class="mt-3 space-y-2">
+    {{range .Unsent}}
+    <li class="rounded-md border border-red-200 bg-white p-3 text-sm">
+      {{/* The number and the customer name are in a <p>, not loose in a flex row: the tap
+           target floor in app.css exempts links inside prose, and at 375px these measured 32
+           and 36px — under the 44px a thumb needs — while every other link on the page was
+           fine. Found by the 375px check, not by reading the markup. */}}
+      <p class="flex flex-wrap items-baseline justify-between gap-2">
+        <a class="font-medium underline-offset-4 hover:underline" href="/invoices/{{.ID}}">{{.Number}}</a>
+        <span class="tabular-nums text-slate-700">{{.Total}}</span>
+      </p>
+      <p class="mt-0.5 text-sm text-slate-600">{{.CustomerName}} · issued {{.IssueDate}}</p>
+      {{with .Reason}}<p class="mt-1 text-red-900">{{.}}</p>{{end}}
+    </li>
+    {{end}}
+  </ul>
+</div>
+{{end}}
+
+{{if .NextRun}}
+<p class="mt-4 text-sm text-slate-600">
+  Next invoice due <span class="font-medium text-slate-900">{{.NextRun}}</span>.
+</p>
+{{end}}
+
+{{if .Templates}}
+<div class="mt-4 space-y-3">
+  {{range .Templates}}
+  <section class="rounded-lg border border-slate-200 bg-white p-4">
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div class="min-w-0">
+        <h2 class="text-base font-semibold tracking-tight">
+          <a class="underline-offset-4 hover:underline" href="/recurring/{{.ID}}/edit">{{.Reference}}</a>
+        </h2>
+        <p class="mt-0.5 text-sm text-slate-600">
+          <a class="underline-offset-4 hover:underline" href="/customers/{{.CustomerID}}">{{.CustomerName}}</a>
+          · {{.Frequency}} · {{.LineCount}} line{{if ne .LineCount 1}}s{{end}} · {{.Total}}
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        {{if .Active}}
+        <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-900">Active</span>
+        {{else}}
+        <span class="rounded bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-700">Paused</span>
+        {{end}}
+        <span class="text-xs text-slate-600">{{.SendPolicy}}</span>
+      </div>
+    </div>
+
+    <dl class="mt-3 grid grid-cols-1 gap-2 text-sm sm:grid-cols-3">
+      <div>
+        <dt class="text-xs uppercase tracking-wide text-slate-500">Next invoice</dt>
+        <dd class="tabular-nums">{{.NextIssue}}</dd>
+      </div>
+      <div>
+        <dt class="text-xs uppercase tracking-wide text-slate-500">Ends</dt>
+        <dd class="tabular-nums">{{.Ends}}</dd>
+      </div>
+      <div class="flex items-end justify-start gap-2 sm:justify-end">
+        <a href="/recurring/{{.ID}}/edit"
+           class="rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100">Edit</a>
+        <form method="post" action="/recurring/{{.ID}}/toggle" class="inline">
+          <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+          {{if .Active}}
+          <input type="hidden" name="action" value="pause">
+          <button type="submit"
+                  class="rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100"
+                  data-confirm="Pause this template? No further invoices will be issued from it until you resume it.">
+            Pause
+          </button>
+          {{else}}
+          <input type="hidden" name="action" value="resume">
+          <button type="submit"
+                  class="rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100">
+            Resume
+          </button>
+          {{end}}
+        </form>
+      </div>
+    </dl>
+  </section>
+  {{end}}
+</div>
+{{else}}
+{{template "empty" (dict "title" "No recurring invoices yet" "body" "A template is for work you bill on a fixed schedule — a retainer, a monthly service. It issues and emails the invoice itself, so this is the one place in the app that sends without you clicking." "actionHref" "/recurring/new" "actionLabel" "Create a recurring invoice")}}
+{{end}}
+{{- end}}
