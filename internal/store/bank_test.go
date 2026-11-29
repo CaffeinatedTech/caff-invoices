@@ -774,3 +774,42 @@ func TestDescriptionsDifferingOnlyInCaseMerge(t *testing.T) {
 		t.Errorf("a re-issued statement with the same line in different case inserted %d rows, want 0", res.Inserted)
 	}
 }
+
+// TestACreditLineCannotBecomeAnExpense is the M10 review's F4.
+//
+// The screen only *offers* the expense action for a debit, so `requireDebitLine` is the
+// entire defence against a forged `match_transaction` — and deleting it left the whole
+// suite green, because the only credit-side test exercised the pre-fill redirect in
+// handleExpenseNew rather than MatchToExpense itself. This asserts the store directly, so
+// the guard cannot be removed silently.
+func TestACreditLineCannotBecomeAnExpense(t *testing.T) {
+	db := storeDB(t)
+	acct := newBankAccount(t, db, "Everyday account")
+	expenseID := mustExpense(t, db, money.FromDollars(500), "Should not link to a deposit")
+
+	rows := []BankTransactionInput{{
+		Seq: 1, Date: sydDate(t, 2026, time.August, 3), Description: "Deposit from a customer",
+		Amount: dollarsCents(500, 0), Balance: dollarsCents(1500, 0), HasBalance: true,
+	}}
+	importFixture(t, db, acct, rows, "aug.pdf")
+	lines, _ := ListBankTransactions(context.Background(), db, ListTransactionsOptions{AccountID: acct})
+	if len(lines) != 1 || !lines[0].Amount.IsPositive() {
+		t.Fatalf("the fixture did not produce one credit line")
+	}
+
+	err := MatchToExpense(context.Background(), db, lines[0].ID, expenseID, money.FromDollars(100))
+	if err == nil {
+		t.Fatal("a credit line was matched to an expense: money in is not spending (F7.6.1 vs F7.6.2)")
+	}
+	var ve *ValidationError
+	if !errors.As(err, &ve) || ve.Field != "line" {
+		t.Errorf("refusal = %v, want a ValidationError on the line", err)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM bank_matches`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Errorf("a refused match left %d rows", count)
+	}
+}

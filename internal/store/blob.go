@@ -182,10 +182,14 @@ func (b *BlobStore) Put(data []byte, contentType, originalName string) (StoredBl
 	}, nil
 }
 
-// Read returns a stored receipt's bytes, verifying the checksum recorded when it was
-// written. A mismatch is a hard error rather than a warning: a receipt that changed on
-// disk is either corruption or tampering, and both mean the file is not the record any
-// more.
+// Read returns a stored receipt's bytes.
+//
+// It does **not** verify the recorded checksum, and the comment here used to say it did
+// (docs/reviews/M10-expenses.md F2 verified a tampered file downloading byte-for-byte
+// while two comments and a migration claimed a check existed). The verification lives in
+// ReadVerified, which is what the download path and the store's own metadata writer use;
+// keeping the plain read is deliberate, because Discard and the orphan-cleanup path need
+// to touch a file's existence without paying for a hash they will ignore.
 func (b *BlobStore) Read(key string) ([]byte, error) {
 	if !ValidBlobKey(key) {
 		return nil, &ValidationError{Field: "receipt", Message: "That is not a receipt."}
@@ -198,6 +202,38 @@ func (b *BlobStore) Read(key string) ([]byte, error) {
 		return nil, fmt.Errorf("store: read the receipt: %w", err)
 	}
 	return data, nil
+}
+
+// ReadVerified returns a stored receipt's bytes only if they still match the checksum
+// recorded when it was written.
+//
+// This is the read the ATO record deserves: the column exists so the file can be shown
+// to be the file, and a mismatch means the bytes changed on disk — corruption or
+// tampering, either of which makes them no longer the record. It is a hard error, never a
+// warning, and it names both hashes so the failure is diagnosable.
+//
+// The recorded hash is what was *uploaded*: recordBlobMeta is given the hash computed by
+// Put rather than re-reading the file, so the row attests to the upload, not to whatever
+// happened to be on disk a moment later.
+func (b *BlobStore) ReadVerified(ctx context.Context, db *sql.DB, key string) ([]byte, string, error) {
+	var want string
+	err := db.QueryRowContext(ctx, `SELECT content_hash FROM receipt_blobs WHERE key = ?`, key).Scan(&want)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", ErrNotFound
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("store: read the receipt's checksum: %w", err)
+	}
+	data, err := b.Read(key)
+	if err != nil {
+		return nil, "", err
+	}
+	sum := sha256.Sum256(data)
+	got := hex.EncodeToString(sum[:])
+	if got != want {
+		return nil, "", fmt.Errorf("store: the receipt %s no longer matches its recorded checksum (recorded %s, on disk %s)", key, want, got)
+	}
+	return data, got, nil
 }
 
 // Discard removes a receipt's file. It is used for two things only: undoing a write
@@ -221,17 +257,17 @@ func newBlobKey() (string, error) {
 
 // recordBlobMeta writes the receipt's facts into the encrypted database, inside the same
 // transaction as the expense row, so a row can never point at an unrecorded file.
-func recordBlobMeta(ctx context.Context, ex execer, b *BlobStore, key, originalName, contentType string) error {
-	data, err := b.Read(key)
-	if err != nil {
-		return err
-	}
-	sum := sha256.Sum256(data)
-	_, err = ex.ExecContext(ctx,
+//
+// The hash and size come from the StoredBlob that Put returned — the bytes that were
+// uploaded — not from re-reading the file. Re-reading made the recorded value "whatever
+// was on disk a moment after the write", which is precisely the claim an integrity check
+// must not make (docs/reviews/M10-expenses.md F2).
+func recordBlobMeta(ctx context.Context, ex execer, stored StoredBlob) error {
+	_, err := ex.ExecContext(ctx,
 		`INSERT INTO receipt_blobs (key, original_name, content_type, byte_size, content_hash, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
-		key, originalName, contentType, int64(len(data)), hex.EncodeToString(sum[:]),
-		formatTime(b.now()))
+		stored.Key, stored.OriginalName, stored.ContentType, stored.ByteSize, stored.SHA256,
+		formatTime(stored.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("store: record the receipt: %w", err)
 	}

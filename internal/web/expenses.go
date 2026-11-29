@@ -36,6 +36,11 @@ import (
 // maxReceiptUpload bounds the multipart read; the store applies the same cap again.
 const maxReceiptUpload = 10 << 20
 
+// maxExpenseBody is the total request body a receipt upload may send: the receipt cap
+// plus room for the multipart framing and the other fields. It is enforced with
+// http.MaxBytesReader, which stops the read rather than trusting Content-Length.
+const maxExpenseBody = maxReceiptUpload + (1 << 20)
+
 // expensesPage is the list.
 type expensesPage struct {
 	page
@@ -102,6 +107,12 @@ type expenseForm struct {
 	Reference   string
 	Notes       string
 	ReceiptKey  string
+	// MatchTransactionID and the three display fields carry the "created from this bank
+	// line" context through a refused submit, so the retry still links (F7.6.2).
+	MatchTransactionID int64
+	MatchAmount        string
+	MatchDate          string
+	MatchDescription   string
 }
 
 // ------------------------------------------------------------------ list
@@ -320,6 +331,12 @@ func parseExpenseForm(r *http.Request) error {
 }
 
 func (s *Server) handleExpenseCreate(w http.ResponseWriter, r *http.Request) {
+	// Cap the body before anything reads it. ParseMultipartForm's argument is *memory*,
+	// not total bytes: without this, a 40 MB body is fully read and spooled to $TMPDIR
+	// before the store's 10 MiB check can refuse it, which on a read-only-root container
+	// with only /data mounted is a way to fill the filesystem
+	// (docs/reviews/M10-expenses.md F1).
+	r.Body = http.MaxBytesReader(w, r.Body, maxExpenseBody)
 	if err := parseExpenseForm(r); err != nil {
 		s.renderExpenseFormError(w, r, 0, expenseForm{}, "That upload could not be read. A receipt must be 10 MB or smaller.")
 		return
@@ -368,6 +385,7 @@ func (s *Server) handleExpenseUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxExpenseBody)
 	if err := parseExpenseForm(r); err != nil {
 		s.renderExpenseFormError(w, r, id, expenseForm{}, "That upload could not be read. A receipt must be 10 MB or smaller.")
 		return
@@ -451,6 +469,11 @@ func (s *Server) expenseInputFrom(r *http.Request) (expenseForm, store.ExpenseIn
 	}
 	if tx, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("match_transaction")), 10, 64); err == nil && tx > 0 {
 		in.MatchTransactionID = tx
+		// Carried on the form so a refused submit re-renders with the link intact.
+		form.MatchTransactionID = tx
+		form.MatchAmount = strings.TrimSpace(r.FormValue("match_amount"))
+		form.MatchDate = strings.TrimSpace(r.FormValue("match_date"))
+		form.MatchDescription = strings.TrimSpace(r.FormValue("match_description"))
 	}
 
 	amount, err := money.Parse(form.Amount)
@@ -566,13 +589,17 @@ func (s *Server) handleExpenseReceipt(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	data, err := blobs.Read(key)
+	// ReadVerified, not Read: the recorded checksum is the whole reason a receipt is a
+	// five-year record rather than a file. A mismatch is reported as a 500 with the
+	// hashes logged, never served as if it were the attachment the owner kept
+	// (docs/reviews/M10-expenses.md F2).
+	data, _, err := blobs.ReadVerified(r.Context(), s.st.DB(), key)
 	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return
 	}
 	if err != nil {
-		s.logger.ErrorContext(r.Context(), "read the receipt", "err", err)
+		s.logger.ErrorContext(r.Context(), "read the receipt", "receipt", key, "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -611,6 +638,12 @@ func receiptDownloadName(key, contentType string) string {
 // ------------------------------------------------------------------ helpers
 
 // renderExpenseFormError re-shows the form with a message that is not tied to a field.
+//
+// The bank-line context is re-established from the request, because losing it here was a
+// real defect: after a refusal the re-shown form had no `match_transaction` field and a
+// "Record the expense" label, so a retry recorded an UNMATCHED expense with no warning —
+// the one-action promise of F7.6.2 silently degraded to a two-step that looked like one
+// (docs/reviews/M10-expenses.md F3).
 func (s *Server) renderExpenseFormError(w http.ResponseWriter, r *http.Request, id int64, form expenseForm, msg string) {
 	model := expenseFormPage{
 		page:          s.shell(r, "Record an expense"),
@@ -622,8 +655,21 @@ func (s *Server) renderExpenseFormError(w http.ResponseWriter, r *http.Request, 
 		Categories:    store.ExpenseCategories(),
 		Error:         msg,
 	}
+	s.restoreMatchContext(&model, form)
 	s.fillExpenseForm(&model)
 	s.renderPage(w, r, "expense_form.html", http.StatusUnprocessableEntity, model)
+}
+
+// restoreMatchContext re-attaches the "created from this bank line" facts to a re-shown
+// form, so a refusal cannot quietly turn a one-action flow into a two-step one.
+func (s *Server) restoreMatchContext(model *expenseFormPage, form expenseForm) {
+	if form.MatchTransactionID <= 0 {
+		return
+	}
+	model.MatchTransactionID = form.MatchTransactionID
+	model.MatchAmount = form.MatchAmount
+	model.MatchDate = form.MatchDate
+	model.MatchDescription = form.MatchDescription
 }
 
 // renderExpenseStoreError maps a store refusal onto the right field, so a rejected form
@@ -641,6 +687,7 @@ func (s *Server) renderExpenseStoreError(w http.ResponseWriter, r *http.Request,
 			Categories:    store.ExpenseCategories(),
 			Error:         ve.Message,
 		}
+		s.restoreMatchContext(&model, form)
 		s.fillExpenseForm(&model)
 		s.renderPage(w, r, "expense_form.html", http.StatusUnprocessableEntity, model)
 		return

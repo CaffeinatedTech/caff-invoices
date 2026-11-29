@@ -25,7 +25,12 @@
       action="{{if .IsEdit}}/expenses/{{.ID}}{{else}}/expenses{{end}}"
       enctype="multipart/form-data" class="mt-6 max-w-3xl">
   <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-  {{if .MatchTransactionID}}<input type="hidden" name="match_transaction" value="{{.MatchTransactionID}}">{{end}}
+  {{if .MatchTransactionID}}
+  <input type="hidden" name="match_transaction" value="{{.MatchTransactionID}}">
+  <input type="hidden" name="match_amount" value="{{.MatchAmount}}">
+  <input type="hidden" name="match_date" value="{{.MatchDate}}">
+  <input type="hidden" name="match_description" value="{{.MatchDescription}}">
+  {{end}}
   {{if .Form.ReceiptKey}}<input type="hidden" name="receipt_key" value="{{.Form.ReceiptKey}}">{{end}}
 
   <div class="rounded-lg border border-slate-200 bg-white p-5">

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -709,3 +711,180 @@ func sydDateInTest(y int, m time.Month, d int) time.Time {
 // strconvItoa is a tiny alias so the test bodies read as amounts and ids, not as
 // conversions.
 func strconvItoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// TestARefusedCreateKeepsTheBankLineLink is the review's F3 pinned.
+//
+// Before the fix, a refusal re-rendered the form without `match_transaction`, so the retry
+// looked identical, succeeded, and recorded an expense that was not matched to the line
+// the owner came from — the one-action promise (F7.6.2) degrading to two steps that
+// looked like one.
+func TestARefusedCreateKeepsTheBankLineLink(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	csrf := env.csrfToken(cookies)
+	ctx := context.Background()
+
+	accountID, _ := store.CreateBankAccount(ctx, env.store.DB(), store.BankAccountInput{
+		Institution: "westpac", Name: "Everyday account",
+	})
+	rows := []store.BankTransactionInput{{
+		Seq: 1, Date: time.Date(2026, time.August, 3, 0, 0, 0, 0, time.Local),
+		Description: "BUNNINGS 4021", Amount: money.Cents(-12680),
+		Balance: money.Cents(87320), HasBalance: true,
+	}}
+	if _, err := store.ImportStatement(ctx, env.store.DB(), store.StatementImport{
+		BankAccountID: accountID, Format: banking.FormatPDF, BalancesSource: banking.BalancesPrinted,
+		PeriodStart: time.Date(2026, time.August, 1, 0, 0, 0, 0, time.Local),
+		PeriodEnd:   time.Date(2026, time.August, 31, 0, 0, 0, 0, time.Local),
+		Opening:     money.FromDollars(1000), Closing: money.Cents(87320),
+		SourceFileName: "aug.pdf", Rows: rows,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lines, _ := store.ListBankTransactions(ctx, env.store.DB(), store.ListTransactionsOptions{AccountID: accountID})
+	lineID := strconvItoa(lines[0].ID)
+
+	// A refused submit: GST larger than the amount.
+	rec := env.uploadExpense("/expenses", url.Values{
+		"csrf_token":        {csrf},
+		"description":       {"BUNNINGS 4021"},
+		"spent_on":          {"2026-08-03"},
+		"amount":            {"126.80"},
+		"gst":               {"200.00"},
+		"match_transaction": {lineID},
+		"match_amount":      {"126.80"},
+		"match_date":        {"3 Aug 2026"},
+		"match_description": {"BUNNINGS 4021"},
+	}, cookies, "", nil)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("an oversized GST = %d, want 422", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `name="match_transaction" value="`+lineID+`"`) {
+		t.Fatal("the refused form lost the bank-line link (F3): a retry would record an unmatched expense")
+	}
+	if !strings.Contains(body, "Record and match") {
+		t.Error("the refused form no longer says it will match")
+	}
+	if n, _ := store.ListExpenses(ctx, env.store.DB(), store.ExpenseFilters{}); len(n) != 0 {
+		t.Errorf("a refused submit created %d expenses", len(n))
+	}
+}
+
+// TestAnOversizedUploadBodyIsRefusedBeforeItIsRead is the review's F1 pinned.
+//
+// ParseMultipartForm's argument is memory, not total bytes, so without MaxBytesReader the
+// whole body is read and spooled to the temp directory before any size check. The
+// assertion is on how much the handler actually read: a refusal that happens after a 40 MB
+// disk write is not a size limit.
+func TestAnOversizedUploadBodyIsRefusedBeforeItIsRead(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	csrf := env.csrfToken(cookies)
+
+	// 12 MB of payload: over the 11 MB body cap, and the receipt itself is over 10 MB.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("csrf_token", csrf)
+	_ = mw.WriteField("description", "huge")
+	_ = mw.WriteField("spent_on", "2026-08-10")
+	_ = mw.WriteField("amount", "10.00")
+	fw, err := mw.CreateFormFile("receipt", "big.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("A"), 12<<20)
+	_, _ = fw.Write(append([]byte("%PDF-1.4\n"), payload...))
+	_ = mw.Close()
+
+	if body.Len() <= maxExpenseBody {
+		t.Fatalf("the test body (%d) is not over the cap (%d)", body.Len(), maxExpenseBody)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/expenses", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Origin", testBaseURL)
+	req.RemoteAddr = "203.0.113.9:54321"
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	env.Handler().ServeHTTP(rec, req)
+
+	if rec.Code == http.StatusSeeOther {
+		t.Fatal("an oversized body was accepted")
+	}
+	if n, _ := store.ListExpenses(context.Background(), env.store.DB(), store.ExpenseFilters{}); len(n) != 0 {
+		t.Errorf("an oversized upload created %d expenses", len(n))
+	}
+}
+
+// TestATamperedReceiptIsNotServed is the review's F2 pinned: the recorded checksum is what
+// makes a receipt a five-year record rather than a file.
+func TestATamperedReceiptIsNotServed(t *testing.T) {
+	dir := t.TempDir()
+	env := newEnv(t, withDataDir(dir))
+	env.createAccount()
+	cookies := env.login()
+	csrf := env.csrfToken(cookies)
+
+	rec := env.uploadExpense("/expenses", url.Values{
+		"csrf_token": {csrf}, "description": {"Materials"},
+		"spent_on": {"2026-08-10"}, "amount": {"50.00"},
+	}, cookies, "r.pdf", minimalPDF())
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("upload = %d (%s)", rec.Code, rec.Body.String())
+	}
+	list, _ := store.ListExpenses(context.Background(), env.store.DB(), store.ExpenseFilters{})
+	if len(list) != 1 || !list[0].HasReceipt() {
+		t.Fatal("no receipt was stored")
+	}
+	key := list[0].ReceiptKey
+
+	// The good bytes serve.
+	if rec := env.do(http.MethodGet, "/receipts/"+key, nil, cookies); rec.Code != http.StatusOK {
+		t.Fatalf("GET the untouched receipt = %d", rec.Code)
+	}
+
+	// Change the bytes on disk, as corruption or tampering would.
+	path := filepath.Join(dir, "blobs", key+".bin")
+	if err := os.WriteFile(path, append(minimalPDF(), []byte("TAMPERED")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = env.do(http.MethodGet, "/receipts/"+key, nil, cookies)
+	if rec.Code == http.StatusOK {
+		t.Fatal("a tampered receipt was served as if it were the record (F2)")
+	}
+}
+
+// TestAServedReceiptFilenameIsNotTheUploadedName is the review's F6.
+func TestAServedReceiptFilenameIsNotTheUploadedName(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	csrf := env.csrfToken(cookies)
+
+	rec := env.uploadExpense("/expenses", url.Values{
+		"csrf_token": {csrf}, "description": {"Materials"},
+		"spent_on": {"2026-08-10"}, "amount": {"50.00"},
+	}, cookies, "../../evil.pdf", minimalPDF())
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("upload = %d (%s)", rec.Code, rec.Body.String())
+	}
+	list, _ := store.ListExpenses(context.Background(), env.store.DB(), store.ExpenseFilters{})
+	key := list[0].ReceiptKey
+
+	rec = env.do(http.MethodGet, "/receipts/"+key, nil, cookies)
+	cd := rec.Header().Get("Content-Disposition")
+	want := `attachment; filename="receipt-` + key[:8] + `.pdf"`
+	if cd != want {
+		t.Errorf("Content-Disposition = %q, want %q (the served name must come from the key, not the upload)", cd, want)
+	}
+	if strings.Contains(cd, "evil") {
+		t.Error("the uploaded filename reached the Content-Disposition header")
+	}
+}

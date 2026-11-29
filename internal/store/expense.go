@@ -94,8 +94,6 @@ type Expense struct {
 	Description string
 	Reference   string
 	ReceiptKey  string
-	ReceiptName string
-	ReceiptType string
 	Notes       string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
@@ -347,15 +345,19 @@ func CreateExpense(ctx context.Context, db *sql.DB, blobs *BlobStore, gstRegiste
 				return err
 			}
 		}
-		key, name, ctype := "", "", ""
+		var (
+			key    string
+			stored StoredBlob
+		)
 		if in.Receipt != nil {
-			stored, err := blobs.Put(in.Receipt.Bytes, in.Receipt.ContentType, in.Receipt.OriginalName)
+			var err error
+			stored, err = blobs.Put(in.Receipt.Bytes, in.Receipt.ContentType, in.Receipt.OriginalName)
 			if err != nil {
 				return err
 			}
 			// A blob written inside a transaction that then rolls back is orphaned on
-			// the volume; putBlob records the key so the failure path can remove it.
-			key, name, ctype = stored.Key, stored.OriginalName, stored.ContentType
+			// the volume, so every failure below removes it.
+			key = stored.Key
 		}
 		now := formatTime(time.Now())
 		res, err := ex.ExecContext(ctx,
@@ -376,7 +378,8 @@ func CreateExpense(ctx context.Context, db *sql.DB, blobs *BlobStore, gstRegiste
 			return fmt.Errorf("store: create expense: %w", err)
 		}
 		if key != "" {
-			if err := recordBlobMeta(ctx, ex, blobs, key, name, ctype); err != nil {
+			if err := recordBlobMeta(ctx, ex, stored); err != nil {
+				blobs.Discard(key)
 				return err
 			}
 		}
@@ -414,7 +417,7 @@ func UpdateExpense(ctx context.Context, db *sql.DB, blobs *BlobStore, gstRegiste
 			}
 		}
 
-		key, name, ctype := current.ReceiptKey, current.ReceiptName, current.ReceiptType
+		key := current.ReceiptKey
 		// A new upload replaces; otherwise keep, unless removal was asked for.
 		if in.Receipt != nil {
 			stored, err := blobs.Put(in.Receipt.Bytes, in.Receipt.ContentType, in.Receipt.OriginalName)
@@ -422,8 +425,9 @@ func UpdateExpense(ctx context.Context, db *sql.DB, blobs *BlobStore, gstRegiste
 				return err
 			}
 			old := key
-			key, name, ctype = stored.Key, stored.OriginalName, stored.ContentType
-			if err := recordBlobMeta(ctx, ex, blobs, key, name, ctype); err != nil {
+			key = stored.Key
+			if err := recordBlobMeta(ctx, ex, stored); err != nil {
+				blobs.Discard(key)
 				return err
 			}
 			// The superseded blob is removed only after the row points at the new one,
@@ -437,7 +441,7 @@ func UpdateExpense(ctx context.Context, db *sql.DB, blobs *BlobStore, gstRegiste
 			// Removal is deliberate, so the blob goes with it. This is the one path
 			// that deletes a receipt on purpose; the app never expires one.
 			old := key
-			key, name, ctype = "", "", ""
+			key = ""
 			blobs.Discard(old)
 		} else if in.KeepReceiptKey != "" && current.ReceiptKey == "" {
 			// A key was carried through the form for an expense that has none. Fail

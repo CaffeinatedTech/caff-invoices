@@ -556,3 +556,114 @@ func asValidation(err error, target **ValidationError) bool {
 	}
 	return ok
 }
+
+// TestValidBlobKeyIsTheOnlyPathGuard is the M10 review's F5.
+//
+// `ValidBlobKey` is the sole thing standing between a submitted key and a path, and with
+// it weakened to `return true` the whole suite stayed green — because the web test's
+// traversal keys 404 from the database lookup before the key is ever used as a path. This
+// table tests the guard itself, so a regression cannot pass as a 404.
+func TestValidBlobKeyIsTheOnlyPathGuard(t *testing.T) {
+	valid := []string{
+		"0123456789abcdef0123456789abcdef",
+		"ffffffffffffffffffffffffffffffff",
+	}
+	for _, k := range valid {
+		if !ValidBlobKey(k) {
+			t.Errorf("ValidBlobKey(%q) = false, want true", k)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"..",
+		"../victim",
+		"../../etc/passwd",
+		"/etc/passwd",
+		"..%2fvictim",
+		"0123456789abcdef0123456789abcde",   // 31
+		"0123456789abcdef0123456789abcdef0", // 33
+		"0123456789ABCDEF0123456789ABCDEF",  // uppercase
+		"0123456789abcdef0123456789abcdeg",  // non-hex
+		"0123456789abcdef0123456789abcde\x00",
+		"0123456789abcdef0123456789abcde/",
+		"0123456789abcdef0123456789abcde.",
+	}
+	for _, k := range invalid {
+		if ValidBlobKey(k) {
+			t.Errorf("ValidBlobKey(%q) = true, want false", k)
+		}
+	}
+}
+
+// TestReadRefusesATraversalKey is the same guard at the function that opens the file.
+func TestReadRefusesATraversalKey(t *testing.T) {
+	dir := t.TempDir()
+	blobs, err := NewBlobStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A file one level above the blobs directory, which a traversal key would reach.
+	secret := filepath.Join(dir, "victim")
+	if err := os.WriteFile(secret, []byte("SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"../victim", "../../etc/passwd", "..%2fvictim"} {
+		if data, err := blobs.Read(key); err == nil {
+			t.Errorf("Read(%q) returned %q, want a refusal", key, data)
+		}
+	}
+}
+
+// TestAnOversizedReceiptIsRefusedByTheStore is the M10 review's N-1 at the store layer.
+func TestAnOversizedReceiptIsRefusedByTheStore(t *testing.T) {
+	blobs := testBlobs(t)
+	big := make([]byte, maxReceiptBytes+1)
+	if _, err := blobs.Put(big, ContentTypePDF, "big.pdf"); err == nil {
+		t.Fatal("the store accepted a receipt over its cap")
+	}
+
+	// And exactly at the cap is accepted, so the boundary is not off by one.
+	exact := make([]byte, maxReceiptBytes)
+	stored, err := blobs.Put(exact, ContentTypePDF, "exact.pdf")
+	if err != nil {
+		t.Fatalf("the store refused a receipt exactly at the cap: %v", err)
+	}
+	blobs.Discard(stored.Key)
+}
+
+// TestATamperedBlobFailsVerification is the store half of the M10 review's F2.
+func TestATamperedBlobFailsVerification(t *testing.T) {
+	db := storeDB(t)
+	dir := t.TempDir()
+	blobs, err := NewBlobStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	id, err := CreateExpense(ctx, db, blobs, false, ExpenseInput{
+		SpentOn: "2026-08-10", Amount: money.FromDollars(50), Description: "Materials",
+		Receipt: &ReceiptUpload{OriginalName: "r.pdf", ContentType: ContentTypePDF, Bytes: []byte("%PDF-1.4 original")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := GetExpense(ctx, db, id)
+
+	// The untouched bytes verify, and the hash is the uploaded content's.
+	if _, got, err := blobs.ReadVerified(ctx, db, e.ReceiptKey); err != nil {
+		t.Fatalf("ReadVerified() on an untouched receipt = %v", err)
+	} else if want := sha256Hex([]byte("%PDF-1.4 original")); got != want {
+		t.Errorf("recorded hash = %s, want the uploaded bytes' %s", got, want)
+	}
+
+	// Changed bytes are a hard error, not a warning.
+	path := filepath.Join(dir, "blobs", e.ReceiptKey+".bin")
+	if err := os.WriteFile(path, []byte("%PDF-1.4 tampered"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := blobs.ReadVerified(ctx, db, e.ReceiptKey); err == nil {
+		t.Fatal("ReadVerified() served bytes that no longer match the recorded checksum")
+	}
+}
