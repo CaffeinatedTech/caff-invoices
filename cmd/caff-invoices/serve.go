@@ -26,11 +26,6 @@ const (
 	writeTimeout      = 30 * time.Second
 	idleTimeout       = 60 * time.Second
 	shutdownGrace     = 15 * time.Second
-
-	// quarantineGrace is how long a refused import's file is kept before the startup
-	// sweep removes it (ADR-011). A week is enough to investigate a failure and retry
-	// the parse, and short enough that a forgotten file does not become permanent.
-	quarantineGrace = 7 * 24 * time.Hour
 )
 
 // cmdServe runs the HTTP server until it receives SIGINT/SIGTERM, then shuts
@@ -73,7 +68,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	// statement row records (docs/reviews/M9-statements.md F3).
 	if dir, derr := statementsDir(cfg.DataDir); derr != nil {
 		logger.Warn("locate the statement quarantine directory", "err", derr)
-	} else if removed, serr := web.SweepQuarantine(dir, quarantineGrace, time.Now()); serr != nil {
+	} else if removed, serr := web.SweepQuarantine(dir, cfg.StatementGrace, time.Now()); serr != nil {
 		logger.Warn("sweep quarantined statement files", "err", serr)
 	} else if len(removed) > 0 {
 		logger.Info("removed stale quarantined statement files", "count", len(removed))

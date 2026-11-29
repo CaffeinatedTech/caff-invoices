@@ -15,6 +15,7 @@ import (
 	"net/mail"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -23,12 +24,13 @@ import (
 // Environment variable names. This is the whole configuration surface; keep it
 // in step with AGENTS.md and README.md.
 const (
-	envDataDir    = "CAFF_DATA_DIR"
-	envDBKey      = "CAFF_DB_KEY"
-	envListenAddr = "CAFF_LISTEN_ADDR"
-	envBaseURL    = "CAFF_BASE_URL"
-	envTrustProxy = "CAFF_TRUST_PROXY"
-	envSessionTTL = "CAFF_SESSION_TTL"
+	envDataDir        = "CAFF_DATA_DIR"
+	envDBKey          = "CAFF_DB_KEY"
+	envListenAddr     = "CAFF_LISTEN_ADDR"
+	envBaseURL        = "CAFF_BASE_URL"
+	envTrustProxy     = "CAFF_TRUST_PROXY"
+	envSessionTTL     = "CAFF_SESSION_TTL"
+	envStatementGrace = "CAFF_STATEMENT_GRACE"
 
 	envSMTPHost         = "CAFF_SMTP_HOST"
 	envSMTPPort         = "CAFF_SMTP_PORT"
@@ -78,8 +80,12 @@ const (
 
 // Defaults for optional configuration.
 const (
-	defaultListenAddr      = ":8080"
-	defaultSessionTTL      = 720 * time.Hour
+	defaultListenAddr = ":8080"
+	defaultSessionTTL = 720 * time.Hour
+	// defaultStatementGrace is a week: long enough to investigate a refused parse and
+	// retry it, short enough that a forgotten personal bank statement does not become a
+	// permanent file on the volume (F12.8).
+	defaultStatementGrace  = 7 * 24 * time.Hour
 	defaultBounceMailbox   = "INBOX"
 	defaultInvoiceTemplate = "INV-{year}-{seq}"
 	defaultInvoiceStart    = 1
@@ -94,6 +100,11 @@ type Config struct {
 	BaseURL    string
 	TrustProxy bool
 	SessionTTL time.Duration
+	// StatementGrace is how long a refused statement import's file is kept before the
+	// startup sweep removes it (F7.9, F12.8, ADR-011). It is configuration because the
+	// requirement says "a configurable grace period (default 7 days)" and the first version
+	// hardcoded a week, which is a default that cannot be changed without a rebuild.
+	StatementGrace time.Duration
 
 	SMTP   SMTP
 	Bounce BounceIMAP
@@ -221,12 +232,13 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	l := &loader{lookup: lookup}
 
 	cfg := Config{
-		DataDir:         l.required(envDataDir),
+		DataDir:         l.absoluteDir(envDataDir),
 		DBKey:           l.dbKey(),
 		ListenAddr:      l.listenAddr(),
 		BaseURL:         l.baseURL(),
 		TrustProxy:      l.boolean(envTrustProxy, false),
 		SessionTTL:      l.duration(envSessionTTL, defaultSessionTTL),
+		StatementGrace:  l.duration(envStatementGrace, defaultStatementGrace),
 		SMTP:            l.smtp(),
 		Bounce:          l.bounceIMAP(),
 		Business:        l.business(),
@@ -284,6 +296,25 @@ func (l *loader) required(name string) string {
 	if !ok {
 		l.failf(name, "required but not set")
 		return ""
+	}
+	return v
+}
+
+// absoluteDir requires a variable to be an absolute path.
+//
+// It exists because the store builds a `file:` DSN from this value (internal/store.dsn), and
+// SQLite resolves a relative path in that DSN against the filesystem root rather than the
+// working directory: `CAFF_DATA_DIR=data` silently addresses `/data`, which on a dev machine
+// is someone else's directory and on a container happens to look right — until it does not.
+// A relative path is a configuration mistake, so it is refused by name at startup (F12.1)
+// rather than becoming a confusing "no database" or, worse, a database in the wrong place.
+func (l *loader) absoluteDir(name string) string {
+	v := l.required(name)
+	if v == "" {
+		return v // already reported as missing
+	}
+	if !filepath.IsAbs(v) {
+		l.failf(name, "must be an absolute path, got %q (a relative path is resolved against / by the database driver)", v)
 	}
 	return v
 }

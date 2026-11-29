@@ -375,7 +375,7 @@ func addExpenseSpend(ctx context.Context, db *sql.DB, p *ProfitAndLoss, start, e
 
 		name := strings.TrimSpace(e.Category)
 		if name == "" {
-			name = "Uncategorised"
+			name = UncategorisedLabel
 		}
 		ct, ok := byCategory[name]
 		if !ok {

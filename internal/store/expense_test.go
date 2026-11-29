@@ -854,3 +854,108 @@ func TestDeletingAnExpenseRecordsWhatItWas(t *testing.T) {
 		t.Errorf("GetExpense after delete = %v, want ErrNotFound", err)
 	}
 }
+
+// TestUncategorisedDrillThroughFindsTheRows is M14's F8.8 fix.
+//
+// The P&L groups rows with no category under the label "Uncategorised" and links the total to
+// /expenses?category=Uncategorised. The list filtered `e.category = ?` literally, and the stored
+// value is NULL, so the link behind a non-zero total returned nothing. "A figure that is not
+// stated cannot be checked" — here it was stated and could not be checked.
+func TestUncategorisedDrillThroughFindsTheRows(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+
+	if _, err := CreateExpense(ctx, db, testBlobs(t), false, ExpenseInput{
+		SpentOn: "2026-08-01", Amount: 10000, Description: "Steel", Category: "Materials",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateExpense(ctx, db, testBlobs(t), false, ExpenseInput{
+		SpentOn: "2026-08-02", Amount: 2500, Description: "Sundries", // no category
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := ListExpenses(ctx, db, ExpenseFilters{FY: "2026-27"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cats := TotalsForRows(rows)
+	var uncategorised money.Cents
+	for _, c := range cats {
+		if c.Category == UncategorisedLabel {
+			uncategorised = c.Amount
+		}
+	}
+	if uncategorised.IsZero() {
+		t.Fatal("the fixture produced no Uncategorised total to check")
+	}
+
+	drill, err := ListExpenses(ctx, db, ExpenseFilters{FY: "2026-27", Category: UncategorisedLabel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drill) != 1 {
+		t.Fatalf("the Uncategorised total links to %d rows; 1 row is behind it", len(drill))
+	}
+	// And the total behind the link equals the total on the report, so the two agree.
+	total, _ := TotalsForRows(drill)
+	if total.Amount != uncategorised {
+		t.Errorf("linked rows total %s, the report says %s", total.Amount.Format(), uncategorised.Format())
+	}
+}
+
+// TestEditingAnExpenseKeepsItsRecordedGST is M14's data-loss fix.
+//
+// While the business is unregistered the expense form hides the GST field, so an edit posts no
+// `gst` at all. `resolveGST` read the absence as a deliberate zero and wiped the stored figure —
+// destroying a recorded GST on a five-year business record as a side effect of fixing a typo in
+// its description. F5a.5 explicitly allows non-zero recorded GST on a database whose flag is off.
+func TestEditingAnExpenseKeepsItsRecordedGST(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	blobs := testBlobs(t)
+
+	// Created while registered, so it carries a real GST figure.
+	id, err := CreateExpense(ctx, db, blobs, true, ExpenseInput{
+		SpentOn: "2026-08-01", Amount: money.FromDollars(110), Description: "Steel",
+	})
+	if err != nil {
+		t.Fatalf("CreateExpense() error = %v", err)
+	}
+	before, err := GetExpense(ctx, db, id)
+	if err != nil {
+		t.Fatalf("GetExpense() error = %v", err)
+	}
+	if before.GST.IsZero() {
+		t.Fatal("the fixture recorded no GST to preserve")
+	}
+
+	// Edited while unregistered, with no gst field in the input at all — exactly what the form
+	// posts when the field is hidden.
+	if err := UpdateExpense(ctx, db, blobs, false, id, ExpenseInput{
+		SpentOn: "2026-08-01", Amount: money.FromDollars(110), Description: "Steel, corrected",
+	}); err != nil {
+		t.Fatalf("UpdateExpense() error = %v", err)
+	}
+	after, err := GetExpense(ctx, db, id)
+	if err != nil {
+		t.Fatalf("GetExpense() error = %v", err)
+	}
+	if after.GST != before.GST {
+		t.Errorf("recorded GST = %s after an unrelated edit, was %s — a business record was destroyed",
+			after.GST.Format(), before.GST.Format())
+	}
+
+	// An explicit zero is still honoured: the owner can clear it on purpose.
+	zero := money.Cents(0)
+	if err := UpdateExpense(ctx, db, blobs, false, id, ExpenseInput{
+		SpentOn: "2026-08-01", Amount: money.FromDollars(110), Description: "Steel, corrected", GST: &zero,
+	}); err != nil {
+		t.Fatalf("UpdateExpense() error = %v", err)
+	}
+	cleared, _ := GetExpense(ctx, db, id)
+	if !cleared.GST.IsZero() {
+		t.Errorf("an explicit zero GST was not honoured: %s", cleared.GST.Format())
+	}
+}

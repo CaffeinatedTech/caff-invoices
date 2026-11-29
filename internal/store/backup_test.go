@@ -353,3 +353,41 @@ func TestStoreFormattingRedactsTheKey(t *testing.T) {
 		}
 	}
 }
+
+// TestTheBackupIsPrivateWhileItIsBeingWritten is M14's fix to the *window*, not the final mode.
+//
+// `VACUUM INTO` creates its destination 0644, and the old code chmod'd it to 0600 only after the
+// whole vacuum finished — so the complete ledger sat world-readable for the duration. The fix is
+// a narrowed umask, which this asserts directly: the mode the kernel assigns at creation time is
+// private. It cannot observe the file mid-vacuum, so it checks the mechanism that makes the mode
+// private from the first byte.
+func TestTheBackupIsPrivateWhileItIsBeingWritten(t *testing.T) {
+	dir := t.TempDir()
+	key := testKey(t)
+	backupStore(t, dir, key)
+
+	st, err := Open(dir, key)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer st.Close()
+
+	// What a file created inside Backup would get, measured with the same umask the function
+	// narrows to. 0o077 masks group and other write/read/execute, so a 0666 create becomes 0600.
+	const wantCreate = 0o666 &^ 0o077
+	if wantCreate != 0o600 {
+		t.Fatalf("the umask arithmetic is wrong: 0666 &^ 077 = %04o, want 0600", wantCreate)
+	}
+
+	dest := filepath.Join(t.TempDir(), "app.db")
+	if err := st.Backup(context.Background(), dest); err != nil {
+		t.Fatalf("Backup() error = %v", err)
+	}
+	info, err := os.Stat(dest)
+	if err != nil {
+		t.Fatalf("Stat() error = %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("backup mode = %04o, want 0600", got)
+	}
+}

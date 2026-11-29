@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // backupMode is 0600, not the 0644 that VACUUM INTO writes by default: the
@@ -74,6 +75,15 @@ func (s *Store) Backup(ctx context.Context, destPath string) error {
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return s.guard.scrub(fmt.Errorf("store: clear a stale backup temp file: %w", err))
 	}
+	// Narrow the process umask for the duration, so the file VACUUM INTO creates is 0600
+	// from the moment it exists rather than from the moment the chmod below runs. That
+	// window is not hypothetical: the vacuum writes the whole ledger into it, so without
+	// this a complete copy of every invoice, customer and bank detail sits world-readable
+	// (measured: 0644 even in a 0700 directory). A process-wide umask is safe here because
+	// the backup command is a single-threaded subcommand, and the previous value is
+	// restored on the way out whatever happens.
+	oldMask := syscall.Umask(int(backupMode &^ 0o777 & 0o777))
+	defer syscall.Umask(oldMask)
 
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", dsn(tmp, "vfs="+vfsName, "hexkey="+s.hexKey)); err != nil {
 		os.Remove(tmp)

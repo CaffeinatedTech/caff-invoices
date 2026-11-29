@@ -172,8 +172,16 @@ func ListExpenses(ctx context.Context, db *sql.DB, f ExpenseFilters) ([]Expense,
 		args = append(args, formatDate(start), formatDate(end))
 	}
 	if c := strings.TrimSpace(f.Category); c != "" {
-		clauses = append(clauses, "e.category = ?")
-		args = append(args, c)
+		// "Uncategorised" is the P&L's *label* for a row with no category (F8.3), not a stored
+		// value, so filtering on it literally matched nothing: the figure on the report linked
+		// to an empty list (F8.8). The sentinel is recognised here and translated into the NULL
+		// test the label actually means.
+		if c == UncategorisedLabel {
+			clauses = append(clauses, `(e.category IS NULL OR trim(e.category) = '')`)
+		} else {
+			clauses = append(clauses, "e.category = ?")
+			args = append(args, c)
+		}
 	}
 	if f.VendorID > 0 {
 		clauses = append(clauses, "e.vendor_id = ?")
@@ -282,7 +290,7 @@ func TotalsForRows(expenses []Expense) (ExpenseTotals, []CategoryTotal) {
 
 		name := strings.TrimSpace(e.Category)
 		if name == "" {
-			name = "Uncategorised"
+			name = UncategorisedLabel
 		}
 		ct, ok := byCategory[name]
 		if !ok {
@@ -300,6 +308,11 @@ func TotalsForRows(expenses []Expense) (ExpenseTotals, []CategoryTotal) {
 	sortCategoryTotals(out)
 	return t, out
 }
+
+// UncategorisedLabel is how a row with no category is reported and linked (F8.3/F8.8). It is
+// exported because the report's drill-through has to send the same string back, and two
+// spellings of it is exactly how the link stopped matching its total.
+const UncategorisedLabel = "Uncategorised"
 
 // CategoryTotal is one line of an expense breakdown by category.
 type CategoryTotal struct {
@@ -417,12 +430,27 @@ func UpdateExpense(ctx context.Context, db *sql.DB, blobs *BlobStore, gstRegiste
 	if err != nil {
 		return err
 	}
-	gst := resolveGST(in, gstRegistered)
 
 	return inTx(ctx, db, func(ex execer) error {
 		current, err := getExpenseInTx(ctx, ex, id)
 		if err != nil {
 			return err
+		}
+		// An edit that does not mention GST keeps the stored figure. This is not the create
+		// rule ("blank means the default") and must not be: the form hides the GST field while
+		// the business is unregistered, so an edit of an unrelated field posted no `gst` at
+		// all, resolveGST read that as a deliberate zero, and a five-year business record's
+		// recorded GST was destroyed in passing. F5a.5 says such figures can legitimately be
+		// non-zero on a database whose flag is off.
+		gst := current.GST
+		switch {
+		case in.GST != nil:
+			// An explicit value always wins (F6.2).
+			gst = *in.GST
+		case current.GST.IsZero() && gstRegistered:
+			// Registered, and nothing was recorded: the amount changed, so re-derive the
+			// default rather than leaving an old zero against a new total.
+			gst = money.GSTOfInclusive(in.Amount)
 		}
 		if in.VendorID > 0 {
 			if err := requireVendor(ctx, ex, in.VendorID); err != nil {

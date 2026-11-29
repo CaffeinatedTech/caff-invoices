@@ -748,3 +748,61 @@ func TestLogLevelIsAClosedList(t *testing.T) {
 		}
 	}
 }
+
+// TestStatementGraceIsConfigurable is M14's F12.8 fix. The requirement says "a configurable
+// grace period (default 7 days)" and the first version hardcoded a const, so the default was
+// honoured and the configurability was not.
+func TestStatementGraceIsConfigurable(t *testing.T) {
+	// The default when unset.
+	cfg, err := LoadFrom(lookupFrom(validEnv()))
+	if err != nil {
+		t.Fatalf("LoadFrom() error = %v", err)
+	}
+	if cfg.StatementGrace != 7*24*time.Hour {
+		t.Errorf("default StatementGrace = %v, want 168h", cfg.StatementGrace)
+	}
+
+	// An explicit value is honoured.
+	env := validEnv()
+	env["CAFF_STATEMENT_GRACE"] = "24h"
+	cfg, err = LoadFrom(lookupFrom(env))
+	if err != nil {
+		t.Fatalf("LoadFrom() error = %v", err)
+	}
+	if cfg.StatementGrace != 24*time.Hour {
+		t.Errorf("StatementGrace = %v, want 24h", cfg.StatementGrace)
+	}
+
+	// A nonsense value is a startup error naming the variable, not a silent default.
+	env["CAFF_STATEMENT_GRACE"] = "a week"
+	if _, err := LoadFrom(lookupFrom(env)); err == nil {
+		t.Error("a malformed CAFF_STATEMENT_GRACE was accepted")
+	} else if !strings.Contains(err.Error(), "CAFF_STATEMENT_GRACE") {
+		t.Errorf("the error does not name the variable: %v", err)
+	}
+}
+
+// TestADataDirMustBeAbsolute is M14: a relative CAFF_DATA_DIR builds a `file:` DSN that SQLite
+// resolves against `/`, so `CAFF_DATA_DIR=data` silently addresses `/data`. A configuration
+// mistake must be a startup error naming the variable (F12.1), not a database in the wrong
+// place.
+func TestADataDirMustBeAbsolute(t *testing.T) {
+	env := validEnv()
+	env["CAFF_DATA_DIR"] = "data"
+	_, err := LoadFrom(lookupFrom(env))
+	if err == nil {
+		t.Fatal("a relative CAFF_DATA_DIR was accepted")
+	}
+	if !strings.Contains(err.Error(), "CAFF_DATA_DIR") {
+		t.Errorf("the error does not name the variable: %v", err)
+	}
+	if !strings.Contains(err.Error(), "absolute") {
+		t.Errorf("the error does not say what is wrong: %v", err)
+	}
+
+	// A single dot is relative too, and is the shape someone types when they mean "here".
+	env["CAFF_DATA_DIR"] = "./data"
+	if _, err := LoadFrom(lookupFrom(env)); err == nil {
+		t.Fatal("a ./ data dir was accepted")
+	}
+}
