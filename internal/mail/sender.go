@@ -334,9 +334,18 @@ func (s *Sender) sendOne(ctx context.Context, e store.EmailLog) sendOutcome {
 		return sendFailed
 	}
 
+	// The acceptance write runs on a context that is **not** the caller's, once the transport
+	// has accepted the message. A graceful shutdown cancels the caller's context, and a cancel
+	// landing between the server's 250 and this write would fail the record and leave the row
+	// `sending` — the one state where a recovery pass might resend, and the exact acceptance
+	// F10.7 says must be recorded the instant the transport returns. Measured: a worker test
+	// cancelled mid-send and the row stayed `sending` under load, because MarkEmailAccepted
+	// returned "context canceled". The write is bounded so a wedged database still gives up.
 	sendErr := s.transport.Send(ctx, msg)
 	if sendErr == nil {
-		if err := store.MarkEmailAccepted(ctx, s.db, e.ID, s.now()); err != nil {
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if err := store.MarkEmailAccepted(recordCtx, s.db, e.ID, s.now()); err != nil {
 			// The server accepted the message but the local record did not. Say so
 			// loudly: this is the one case where the queue and reality disagree, and
 			// the next recovery pass could resend. It is logged at error level with the
@@ -371,6 +380,12 @@ func (s *Sender) sendOne(ctx context.Context, e store.EmailLog) sendOutcome {
 // recordFailure persists the failure and, for a permanent one, writes the audit row
 // the owner reads.
 func (s *Sender) recordFailure(ctx context.Context, e store.EmailLog, cause error, permanent bool) {
+	// Same reasoning as the acceptance write: a cancelled caller context must not turn a
+	// recorded failure into an unrecorded one. A row left `sending` is recovered later, so this
+	// is less dangerous than losing an acceptance, but recording the outcome on a bounded
+	// context that outlives the request is strictly better than dropping it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	updated, err := store.FailEmail(ctx, s.db, e.ID, cause, permanent, s.now())
 	if store.IsAlreadyAccepted(err) {
 		// The transport reported a failure but the row says the server accepted an
