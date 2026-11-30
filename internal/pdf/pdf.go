@@ -50,7 +50,9 @@ import (
 // total were drawn at the wrong x, so a page carrying an ITEM column printed them
 // under DESCRIPTION and left AMOUNT empty (see the comment in table). The figures
 // themselves were always the stored ones; only their place on the page was wrong.
-const GeneratorVersion = 4
+// v5: a PO row in the invoice details block, printed only when the invoice carries a
+// purchase order (F4.1b). A document without one renders exactly as v4 did.
+const GeneratorVersion = 5
 
 // Seller is the supplier identity printed at the top of the page (F9.4, F5a.3).
 // The ABN is always printed; it identifies the supplier whether or not it is
@@ -109,9 +111,13 @@ type Document struct {
 	Heading string
 	// Number is the allocated invoice number. Render refuses an empty one: a
 	// document without a number is not a document (F4.6).
-	Number    string
-	IssueDate time.Time
-	DueDate   time.Time
+	Number string
+	// PurchaseOrder is the buyer's own reference for the order, or empty (F4.1b). It is on
+	// the document because matching the invoice to their purchase order is what their
+	// accounts payable do before they pay it.
+	PurchaseOrder string
+	IssueDate     time.Time
+	DueDate       time.Time
 
 	Seller Seller
 	Buyer  Buyer
@@ -320,11 +326,20 @@ func (p *painter) parties() {
 	p.pdf.SetTextColor(100, 116, 139)
 	p.pdf.CellFormat(metaW, blockCaption, "INVOICE DETAILS", "", 1, "L", false, 0, "")
 	y += blockCaption
-	for _, pair := range [][2]string{
+	meta := [][2]string{
 		{"Invoice number", cleanLine(d.Number)},
-		{"Issue date", formatDate(d.IssueDate)},
-		{"Due date", formatDate(d.DueDate)},
-	} {
+	}
+	// The customer's PO on their invoice (F4.1b). Below the number rather than above it,
+	// because the number is what identifies this document and the PO is what identifies
+	// their order; a page with no PO has one fewer row and no gap.
+	if po := strings.TrimSpace(d.PurchaseOrder); po != "" {
+		meta = append(meta, [2]string{"Purchase order", cleanLine(po)})
+	}
+	meta = append(meta,
+		[2]string{"Issue date", formatDate(d.IssueDate)},
+		[2]string{"Due date", formatDate(d.DueDate)},
+	)
+	for _, pair := range meta {
 		p.pdf.SetXY(metaX, y)
 		p.pdf.SetFont(fontFamily, "", 9)
 		p.pdf.SetTextColor(100, 116, 139)

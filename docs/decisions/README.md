@@ -836,3 +836,42 @@ and it is a different function whose name says so.
 - Alternatives rejected: `dark:` per utility (a thousand edits and a permanent tax);
   `prefers-color-scheme` only (ignores an explicit choice); localStorage + inline script
   (flash, and dead with JavaScript off).
+
+# ADR-021 — The purchase order is a snapshot string, not a purchase-orders table
+
+- Status: accepted (2026-11-30, owner request: "Invoices need an optional Purchase Order
+  field PO")
+- Context: an Australian trade business is regularly invoiced by, and invoices, organisations
+  whose accounts payable will not process a document without their own PO number on it. The
+  field is therefore a **document requirement**, not bookkeeping: it goes on the PDF and in
+  the email body, or the invoice sits in a queue and the owner waits another month to be paid.
+  Three shapes were available:
+  - a free-text `purchase_order` column on `invoices`;
+  - a `purchase_orders` table with invoices pointing at it;
+  - a status/approval workflow around the PO.
+- Decision: **a nullable, length-capped `TEXT` column on `invoices` (and on
+  `recurring_invoices`), storing exactly what the owner typed.** `NULL` means "no PO"; an
+  empty string is refused by a `CHECK`, so the absence of a PO has one stored spelling.
+  It is printed in the invoice-details block of the PDF (below the number, only when set),
+  repeated as a `PO` fact line in the email body, and shown on the detail page; a template's
+  PO is snapshotted onto each generated invoice because a generated invoice is issued
+  immediately and its header is then immutable (F4.7).
+- Why not a table: this system never creates, tracks, approves, or reconciles a purchase
+  order. It only records the buyer's reference, which is a label like a line's item code —
+  and ADR-018 already settled the same question for that case. A table would buy uniqueness
+  (which nobody asked for: two invoices may legitimately quote one PO), and would put another
+  row between the owner and a field they type in five seconds. It also invites the workflow
+  that must not exist here: nothing in this app should ever be blocked waiting for an
+  approval.
+- Why not on the invoice only: a generated recurring invoice is issued inside the scheduler
+  transaction, so a PO added afterwards could never be saved — an issued invoice is
+  immutable. The template is therefore the only place a standing order's PO can be typed,
+  and F11.2's snapshot rule copies it forward.
+- Consequences:
+  - A typo in a PO is corrected the same way as any other header mistake: void and reissue
+    (F4.7). It is not editable after issue, deliberately.
+  - The 60-character cap and the `NULL`-or-empty rule live in the schema as well as the
+    validator, so a second write path cannot bypass them. A test asserts the schema's literal
+    matches `store.MaxPurchaseOrderLen`.
+  - The PDF's generator version moved to 5, so a document rendered before this field existed
+    stays identifiable as the older layout rather than as a v5 that happened to have no PO.

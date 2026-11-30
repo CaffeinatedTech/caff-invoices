@@ -20,6 +20,9 @@
       {{else}}No customer{{end}}
       · {{if .Invoice.IsDraft}}dated{{else}}issued{{end}} {{.Invoice.IssueDate.Format "2 Jan 2006"}}
       · due {{.Invoice.DueDate.Format "2 Jan 2006"}}
+      {{/* The customer's own reference (F4.1b). Shown here because it is the string they
+           will quote on the phone when they ask about this invoice. */}}
+      {{with .Invoice.PurchaseOrder}}· PO {{.}}{{end}}
     </p>
     <p class="mt-1 flex flex-wrap gap-1 text-xs">
       <span class="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">{{.Invoice.Status}}</span>

@@ -55,10 +55,11 @@ func Render(inv store.Invoice, id Identity, gstRegistered bool) ([]byte, string,
 	}
 
 	data, err := pdf.Render(pdf.Document{
-		Heading:   invoice.Heading(gstRegistered),
-		Number:    inv.Number,
-		IssueDate: inv.IssueDate,
-		DueDate:   inv.DueDate,
+		Heading:       invoice.Heading(gstRegistered),
+		Number:        inv.Number,
+		PurchaseOrder: inv.PurchaseOrder,
+		IssueDate:     inv.IssueDate,
+		DueDate:       inv.DueDate,
 		Seller: pdf.Seller{
 			Name:    id.Name,
 			ABN:     id.ABN,

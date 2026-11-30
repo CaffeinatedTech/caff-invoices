@@ -68,6 +68,11 @@
       </div>
     </div>
 
+    {{/* F4.1b on a template: a standing order is the invoice most likely to need a PO, and a
+         generated invoice is issued immediately, so a PO that could only be typed later would
+         be a PO no recurring invoice could ever carry. */}}
+    {{template "field" (dict "name" "purchase_order" "label" "Purchase order" "value" .Form.PurchaseOrder "error" (index .Errors "purchase_order") "hint" "The customer's PO number, if they gave one. Copied onto every invoice it generates.")}}
+
     {{template "field" (dict "name" "notes" "label" "Notes on the invoice" "type" "textarea" "value" .Form.Notes "error" (index .Errors "notes") "hint" "These are printed on every invoice it generates.")}}
   </div>
 

@@ -315,6 +315,48 @@ func TestPaymentDetailsArePresentInFull(t *testing.T) {
 	}
 }
 
+// TestPurchaseOrderIsPrintedOnlyWhenPresent is F4.1b: the buyer's reference goes on the
+// document so their accounts payable can match it, and an invoice without one must not grow
+// an empty "Purchase order" row — a label with nothing beside it reads as a missing value.
+func TestPurchaseOrderIsPrintedOnlyWhenPresent(t *testing.T) {
+	without := extract(t, sample(t))
+	if strings.Contains(without, "Purchase order") {
+		t.Errorf("a document with no PO printed the label:\n%s", without)
+	}
+
+	with := sample(t)
+	with.PurchaseOrder = "PO-88421"
+	got := extract(t, with)
+	if !strings.Contains(got, "Purchase order") || !strings.Contains(got, "PO-88421") {
+		t.Errorf("the purchase order is not on the page:\n%s", got)
+	}
+	// The rest of the meta block must survive: the row is inserted, not substituted.
+	for _, want := range []string{"Invoice number", with.Number, "Issue date", "Due date"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q went missing once a PO was printed:\n%s", want, got)
+		}
+	}
+}
+
+// TestPurchaseOrderChangesTheBytes: the PO is part of the document, so a re-render that adds
+// one must be a new version rather than identical bytes. Without this the content-hash
+// identity would treat the two as the same document and the PO would never reach the file.
+func TestPurchaseOrderChangesTheBytes(t *testing.T) {
+	with := sample(t)
+	with.PurchaseOrder = "PO-88421"
+	a, err := Render(sample(t))
+	if err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	b, err := Render(with)
+	if err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	if bytes.Equal(a, b) {
+		t.Fatal("a document with a PO rendered byte-identically to one without")
+	}
+}
+
 // TestAPlainDocumentStillRenders covers the minimal configuration: a business
 // with no PayID and a customer with no address. Nothing may be printed as the
 // word "nil" or as an empty label, and the render must succeed.

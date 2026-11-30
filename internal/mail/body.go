@@ -72,6 +72,14 @@ func bodyLines(in MessageInput, variant Variant) []bodyLine {
 	lines = append(lines,
 		bodyLine{kind: lineBlank},
 		bodyLine{kind: lineField, text: field("Invoice", in.Number)},
+	)
+	// The buyer's own reference, when they gave one (F4.1b). Printed only when set: an
+	// empty row is noise in a message a customer reads, and the whole reason the field
+	// exists is that their accounts payable match on it.
+	if po := strings.TrimSpace(in.PurchaseOrder); po != "" {
+		lines = append(lines, bodyLine{kind: lineField, text: field("PO", po)})
+	}
+	lines = append(lines,
 		bodyLine{kind: lineField, text: field("Issued", formatDate(in.IssueDate))},
 		bodyLine{kind: lineField, text: field("Due", formatDate(in.DueDate))},
 		bodyLine{kind: lineField, text: field("Amount", amountLine(in))},

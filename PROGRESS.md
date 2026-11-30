@@ -3831,3 +3831,77 @@ change — the embed globs `static/*.svg`, so the replacement is picked up with 
 **Deferred.** There is still no brand mark anywhere else (no logo on the sign-in page, no
 wordmark in the layout), and `requirements.md` does not ask for one. This fixes the drawing
 that exists rather than deciding the identity — that is an owner decision, not a defect.
+
+## 2026-11-30 — an optional purchase order on invoices
+
+Milestone: M16 (purchase order, owner feedback)   Status: done
+
+> "Invoices need an optional Puchase Order field PO."
+
+A customer's accounts payable will not pay an invoice without their own PO number on it, so
+this is a document requirement rather than bookkeeping — which is why it went on the PDF and
+into the email body, not just into a column.
+
+**What happened**
+
+- Schema v9 (`internal/store/migrations/0009_invoice_purchase_order_v9.sql`): a nullable
+  `purchase_order TEXT` on `invoices` **and** on `recurring_invoices`, each with a `CHECK`
+  that refuses an empty string and caps the length at 60. `NULL` is the only spelling of
+  "no PO" — the same rule `invoice_lines.item_code` follows (ADR-018).
+- The template column is not optional convenience: a generated recurring invoice is issued
+  inside the scheduler transaction and is immutable from that moment (F4.7), so without a
+  column on the template a standing order's invoice could never carry a PO at all. F11.2's
+  snapshot copies it onto each generated invoice, and a test proves a later template edit
+  does not rewrite an invoice already generated.
+- ADR-021 records one decision: a snapshot string, not a `purchase_orders` table. This app
+  never creates, tracks or reconciles a PO; it records the buyer's reference. A table would
+  buy a uniqueness rule nobody wants (two invoices may quote one PO) and invite the approval
+  workflow that must not exist here.
+- Store: `Invoice.PurchaseOrder`, `InvoiceDraftInput.PurchaseOrder`,
+  `RecurringTemplate.PurchaseOrder`, `RecurringInput.PurchaseOrder`,
+  `store.MaxPurchaseOrderLen = 60`; validator refuses an over-long value with a
+  `purchase_order` field error; `invoiceColumns`/`scanInvoice` and the recurring equivalents
+  read it back; create/update/generation write it.
+- PDF: the field is printed in the invoice-details block **below the number and only when
+  set** — an empty "Purchase order" row reads to a customer as a missing value. Generator
+  version bumped 4 → 5 so a pre-existing stored document stays identifiable as the older
+  layout, and the committed fixture (`docs/reviews/fixtures/invoice-sample.pdf`) regenerated.
+- Email: a `PO` fact line in both parts of the body, only when present (F10.5 —
+  the body is the substance, and matching the invoice is what gets it paid).
+- Web: the editor field (`invoice_form.html`, hint explains it is optional and printed), the
+  `PO …` marker in the detail page's header line, and the same field on the recurring
+  template form with a hint saying it is copied onto every generated invoice.
+- Spec updated: F4.1b (new), F11.1 and F11.2; the deliverability doc's sample body gained the
+  conditional `PO` line.
+
+**Evidence**
+
+- `gofmt -l .` empty; `go vet ./...` and `go build ./...` clean; `go test ./...` all 14
+  packages ok offline; `make css-check` green (198 classes, no new class was needed — the
+  field goes through the existing `field` partial).
+- New tests: `internal/store/invoice_test.go` (`TestPurchaseOrderRoundTripsAndIsOptional` —
+  proves a blank value stores `NULL` and not `''`, a PO survives issue, and a generated
+  invoice carries its template's PO while a template edit does not rewrite it;
+  `TestPurchaseOrderIsCappedAtTheBoundary` — 60 accepted, 61 refused as a field error),
+  `internal/store/migrate_test.go` (`TestPurchaseOrderColumnIsNullableAndBounded` — the
+  schema refuses `''` and whitespace, accepts `MaxPurchaseOrderLen`, refuses one more, on
+  both tables), `internal/pdf/pdf_test.go` (printed only when present; the rest of the meta
+  block survives; the PO changes the bytes so it is a new document version),
+  `internal/mail/message_test.go` (present in both parts when set, absent when not), and
+  `internal/web/m16_purchase_order_test.go` (typed in the editor → stored → shown back in
+  the editor → on the detail page → on the issued PDF; the negative case prints no label
+  anywhere; an over-long value is a 422 that keeps the typed text; the recurring template's
+  PO is stored and redisplayed).
+- The PDF fixture was regenerated and `pdftotext -layout` on it shows the meta block
+  unchanged for the sample (which has no PO), which is the expected result.
+
+**Deferred / open**
+
+- No PO column on the invoice list or the reports. Nothing asked for it, and a PO is a
+  per-document reference rather than something to sort a ledger by.
+- No search on PO. The list search covers number and customer name; adding a third field is
+  one clause but nobody has needed to find an invoice by the customer's PO.
+- Existing stored documents are untouched: an invoice issued before this change keeps the
+  PDF it was issued with (F9.1). Its PO is empty, so re-rendering it produces the same page
+  with a newer generator version — which the store treats as a new document version, as it
+  should.

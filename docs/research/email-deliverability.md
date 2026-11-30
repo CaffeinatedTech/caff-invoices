@@ -112,6 +112,7 @@ Invoice 2026-0001 for $1,210.00 (incl. GST) is attached and due on
 14 December 2026.
 
   Invoice   2026-0001
+  PO        PO-88421          (only when the customer gave one, F4.1b)
   Issued    30 November 2026
   Due       14 December 2026
   Amount    $1,210.00 incl. GST

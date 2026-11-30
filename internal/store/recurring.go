@@ -72,10 +72,15 @@ type RecurringTemplate struct {
 	// AutoSend and SendAfter are F11.7's delivery policy. AutoSend defaults on.
 	AutoSend  bool
 	SendAfter time.Duration
-	Notes     string
-	Lines     []InvoiceLine
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	// PurchaseOrder is the buyer's reference copied onto every generated invoice (F11.2,
+	// F4.1b). It is on the template because a generated invoice is issued immediately and
+	// after that its header is immutable (F4.7) — a PO the owner could only add later would
+	// be a PO no recurring invoice could ever carry.
+	PurchaseOrder string
+	Notes         string
+	Lines         []InvoiceLine
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 // Schedule is the recurrence half, for internal/invoice's period arithmetic.
@@ -94,8 +99,10 @@ type RecurringInput struct {
 	Active     bool
 	AutoSend   bool
 	SendAfter  time.Duration
-	Notes      string
-	Lines      []InvoiceLineInput
+	// PurchaseOrder is the buyer's reference, optional (F4.1b).
+	PurchaseOrder string
+	Notes         string
+	Lines         []InvoiceLineInput
 }
 
 const (
@@ -112,7 +119,8 @@ const DefaultTermsDays = 14
 // recurringColumns is the SELECT list in scan order.
 const recurringColumns = `SELECT r.id, r.customer_id, coalesce(c.name, ''), r.reference,
        r.frequency, coalesce(r.anchor_day, 0), r.next_issue_date, coalesce(r.end_date, ''),
-       r.active, r.auto_send, r.send_after_minutes, coalesce(r.notes, ''), r.created_at, r.updated_at
+       r.active, r.auto_send, r.send_after_minutes, coalesce(r.purchase_order, ''),
+       coalesce(r.notes, ''), r.created_at, r.updated_at
   FROM recurring_invoices r
   LEFT JOIN customers c ON c.id = r.customer_id`
 
@@ -184,8 +192,8 @@ func scanRecurring(row rowScanner) (RecurringTemplate, error) {
 		createdAt, updatedAt string
 	)
 	if err := row.Scan(&t.ID, &t.CustomerID, &t.CustomerName, &t.Reference, &frequency,
-		&t.AnchorDay, &nextIssue, &endDate, &active, &autoSend, &sendAfter, &t.Notes,
-		&createdAt, &updatedAt); err != nil {
+		&t.AnchorDay, &nextIssue, &endDate, &active, &autoSend, &sendAfter, &t.PurchaseOrder,
+		&t.Notes, &createdAt, &updatedAt); err != nil {
 		return RecurringTemplate{}, fmt.Errorf("store: scan recurring template: %w", err)
 	}
 	freq, err := invoice.ParseFrequency(frequency)
@@ -263,12 +271,12 @@ func CreateRecurringTemplate(ctx context.Context, db *sql.DB, now time.Time, in 
 		res, err := ex.ExecContext(ctx,
 			`INSERT INTO recurring_invoices
 			   (customer_id, reference, frequency, anchor_day, next_issue_date, end_date,
-			    active, auto_send, send_after_minutes, notes, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			    active, auto_send, send_after_minutes, purchase_order, notes, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			in.CustomerID, in.Reference, string(in.Frequency), nullAnchorDay(in.AnchorDay),
 			formatDate(nextPeriod), nullDate(in.EndDate), boolInt(in.Active),
-			boolInt(in.AutoSend), int64(in.SendAfter/time.Minute), nullText(in.Notes),
-			ts, ts)
+			boolInt(in.AutoSend), int64(in.SendAfter/time.Minute), orNull(in.PurchaseOrder),
+			nullText(in.Notes), ts, ts)
 		if err != nil {
 			return fmt.Errorf("store: create recurring template: %w", err)
 		}
@@ -296,11 +304,13 @@ func UpdateRecurringTemplate(ctx context.Context, db *sql.DB, now time.Time, id 
 		res, err := ex.ExecContext(ctx,
 			`UPDATE recurring_invoices
 			    SET customer_id = ?, reference = ?, frequency = ?, anchor_day = ?, end_date = ?,
-			        active = ?, auto_send = ?, send_after_minutes = ?, notes = ?, updated_at = ?
+			        active = ?, auto_send = ?, send_after_minutes = ?, purchase_order = ?,
+			        notes = ?, updated_at = ?
 			  WHERE id = ?`,
 			in.CustomerID, in.Reference, string(in.Frequency), nullAnchorDay(in.AnchorDay),
 			nullDate(in.EndDate), boolInt(in.Active), boolInt(in.AutoSend),
-			int64(in.SendAfter/time.Minute), nullText(in.Notes), formatTime(now), id)
+			int64(in.SendAfter/time.Minute), orNull(in.PurchaseOrder), nullText(in.Notes),
+			formatTime(now), id)
 		if err != nil {
 			return fmt.Errorf("store: update recurring template: %w", err)
 		}
@@ -365,6 +375,8 @@ func validateRecurring(in RecurringInput) error {
 		return &ValidationError{Field: "reference", Message: fmt.Sprintf("The name must be %d characters or fewer.", maxTemplateReferenceLen)}
 	case len(in.Notes) > maxTemplateNotesLen:
 		return &ValidationError{Field: "notes", Message: fmt.Sprintf("Notes must be %d characters or fewer.", maxTemplateNotesLen)}
+	case len(strings.TrimSpace(in.PurchaseOrder)) > MaxPurchaseOrderLen:
+		return &ValidationError{Field: "purchase_order", Message: fmt.Sprintf("A purchase order number must be %d characters or fewer.", MaxPurchaseOrderLen)}
 	case in.AnchorDay < 0 || in.AnchorDay > 31:
 		return &ValidationError{Field: "anchor_day", Message: "The day of the month must be between 1 and 31."}
 	case in.SendAfter < 0:
@@ -702,10 +714,10 @@ func insertGeneratedInvoice(ctx context.Context, ex execer, tmpl RecurringTempla
 	res, err := ex.ExecContext(ctx,
 		`INSERT INTO invoices
 		   (customer_id, recurring_template_id, period_start, number, issue_date, due_date,
-		    notes, issued_at, created_at, updated_at)
-		 VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?)`,
+		    purchase_order, notes, issued_at, created_at, updated_at)
+		 VALUES (?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)`,
 		tmpl.CustomerID, tmpl.ID, formatDate(periodStart), formatDate(issueDate),
-		formatDate(dueDate), nullText(tmpl.Notes), ts, ts)
+		formatDate(dueDate), orNull(tmpl.PurchaseOrder), nullText(tmpl.Notes), ts, ts)
 	if err != nil {
 		// A UNIQUE violation here is F11.4 doing its job; report it as such rather than as
 		// a driver error, because the caller's answer is "nothing to do", not "failed".

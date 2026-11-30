@@ -1084,3 +1084,50 @@ func TestTheLoginAttemptsRebuildPreservesRows(t *testing.T) {
 		t.Errorf("found %d of the 2 login_attempts indexes after the rebuild", idx)
 	}
 }
+
+// TestPurchaseOrderColumnIsNullableAndBounded covers the schema half of F4.1b. The Check
+// constraint is the second guard behind validateInvoiceInput: an empty string must be
+// refused rather than stored as a second spelling of "no PO", and a reference longer than
+// MaxPurchaseOrderLen must be refused by the database too, so a second write path cannot
+// smuggle one past the form.
+//
+// The bound is asserted against the constant rather than against 60 so the two cannot drift:
+// the CHECK has to contain a literal, so this is the test that keeps the literal honest.
+func TestPurchaseOrderColumnIsNullableAndBounded(t *testing.T) {
+	st := migratedStore(t, t.TempDir(), testKey(t), Options{InvoiceStart: 1})
+	defer st.Close()
+
+	customerID := insertCustomer(t, st.DB())
+	insert := func(po any) error {
+		_, err := st.DB().Exec(`INSERT INTO invoices
+			(customer_id, issue_date, due_date, purchase_order, created_at, updated_at)
+			VALUES (?, '2026-07-01', '2026-07-15', ?, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z')`,
+			customerID, po)
+		return err
+	}
+
+	if err := insert(nil); err != nil {
+		t.Fatalf("a NULL purchase order was refused: %v", err)
+	}
+	if err := insert(""); err == nil {
+		t.Error("an empty-string purchase order was accepted; NULL must be the only spelling of \"no PO\"")
+	}
+	if err := insert("   "); err == nil {
+		t.Error("a whitespace-only purchase order was accepted")
+	}
+	if err := insert(strings.Repeat("A", MaxPurchaseOrderLen)); err != nil {
+		t.Errorf("a PO of exactly %d characters was refused: %v", MaxPurchaseOrderLen, err)
+	}
+	if err := insert(strings.Repeat("A", MaxPurchaseOrderLen+1)); err == nil {
+		t.Errorf("a PO longer than %d characters was accepted", MaxPurchaseOrderLen)
+	}
+
+	// The same shape on the recurring template, because a generated invoice's PO comes from
+	// there and a template is written by a different function.
+	if _, err := st.DB().Exec(`INSERT INTO recurring_invoices
+		(customer_id, reference, frequency, next_issue_date, purchase_order, created_at, updated_at)
+		VALUES (?, 'Retainer', 'monthly', '2026-07-01', '', '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z')`,
+		customerID); err == nil {
+		t.Error("a template with an empty-string purchase order was accepted")
+	}
+}

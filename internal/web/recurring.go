@@ -149,8 +149,10 @@ type recurringForm struct {
 	Active     bool
 	AutoSend   bool
 	SendAfterH string
-	Notes      string
-	Lines      []lineRow
+	// PurchaseOrder is the buyer's reference copied onto each generated invoice (F4.1b).
+	PurchaseOrder string
+	Notes         string
+	Lines         []lineRow
 }
 
 // handleRecurringList renders every template.
@@ -364,16 +366,17 @@ func (s *Server) handleRecurringEdit(w http.ResponseWriter, r *http.Request) {
 		ID:     id,
 		Errors: map[string]string{},
 		Form: recurringForm{
-			CustomerID: t.CustomerID,
-			Reference:  t.Reference,
-			Frequency:  string(t.Frequency),
-			AnchorDay:  strconv.Itoa(t.AnchorDay),
-			EndDate:    dateOrEmpty(t.EndDate),
-			Active:     t.Active,
-			AutoSend:   t.AutoSend,
-			SendAfterH: sendAfter,
-			Notes:      t.Notes,
-			Lines:      rows,
+			CustomerID:    t.CustomerID,
+			Reference:     t.Reference,
+			Frequency:     string(t.Frequency),
+			AnchorDay:     strconv.Itoa(t.AnchorDay),
+			EndDate:       dateOrEmpty(t.EndDate),
+			Active:        t.Active,
+			AutoSend:      t.AutoSend,
+			SendAfterH:    sendAfter,
+			PurchaseOrder: t.PurchaseOrder,
+			Notes:         t.Notes,
+			Lines:         rows,
 		},
 	}
 	s.finishRecurringForm(&model)
@@ -479,15 +482,16 @@ func (s *Server) recurringFormFromRequest(r *http.Request) recurringFormPage {
 	rows, _, invalid := parseLineRows(r, errors)
 
 	form := recurringForm{
-		Reference:  r.FormValue("reference"),
-		Frequency:  r.FormValue("frequency"),
-		AnchorDay:  r.FormValue("anchor_day"),
-		EndDate:    r.FormValue("end_date"),
-		Active:     r.Form.Has("active"),
-		AutoSend:   r.Form.Has("auto_send"),
-		SendAfterH: r.FormValue("send_after_minutes"),
-		Notes:      r.FormValue("notes"),
-		Lines:      rows,
+		Reference:     r.FormValue("reference"),
+		Frequency:     r.FormValue("frequency"),
+		AnchorDay:     r.FormValue("anchor_day"),
+		EndDate:       r.FormValue("end_date"),
+		Active:        r.Form.Has("active"),
+		AutoSend:      r.Form.Has("auto_send"),
+		SendAfterH:    r.FormValue("send_after_minutes"),
+		PurchaseOrder: r.FormValue("purchase_order"),
+		Notes:         r.FormValue("notes"),
+		Lines:         rows,
 	}
 	if v, err := strconv.ParseInt(r.FormValue("customer_id"), 10, 64); err == nil {
 		form.CustomerID = v
@@ -576,12 +580,13 @@ func (s *Server) saveRecurring(w http.ResponseWriter, r *http.Request, id int64)
 	// a save of what was typed, with the extra row dropped, rather than as a new row — an
 	// extra blank row is not a line, and refusing the save would lose the edits.
 	in := store.RecurringInput{
-		Reference: strings.TrimSpace(r.FormValue("reference")),
-		Frequency: invoice.Frequency(r.FormValue("frequency")),
-		Active:    r.Form.Has("active"),
-		AutoSend:  r.Form.Has("auto_send"),
-		Notes:     strings.TrimSpace(r.FormValue("notes")),
-		Lines:     lines,
+		Reference:     strings.TrimSpace(r.FormValue("reference")),
+		Frequency:     invoice.Frequency(r.FormValue("frequency")),
+		Active:        r.Form.Has("active"),
+		AutoSend:      r.Form.Has("auto_send"),
+		PurchaseOrder: strings.TrimSpace(r.FormValue("purchase_order")),
+		Notes:         strings.TrimSpace(r.FormValue("notes")),
+		Lines:         lines,
 	}
 	if v, err := strconv.ParseInt(r.FormValue("customer_id"), 10, 64); err == nil {
 		in.CustomerID = v
@@ -604,16 +609,17 @@ func (s *Server) saveRecurring(w http.ResponseWriter, r *http.Request, id int64)
 		ID:     id,
 		Errors: map[string]string{},
 		Form: recurringForm{
-			CustomerID: in.CustomerID,
-			Reference:  r.FormValue("reference"),
-			Frequency:  r.FormValue("frequency"),
-			AnchorDay:  r.FormValue("anchor_day"),
-			EndDate:    r.FormValue("end_date"),
-			Active:     in.Active,
-			AutoSend:   in.AutoSend,
-			SendAfterH: r.FormValue("send_after_minutes"),
-			Notes:      r.FormValue("notes"),
-			Lines:      rows,
+			CustomerID:    in.CustomerID,
+			Reference:     r.FormValue("reference"),
+			Frequency:     r.FormValue("frequency"),
+			AnchorDay:     r.FormValue("anchor_day"),
+			EndDate:       r.FormValue("end_date"),
+			Active:        in.Active,
+			AutoSend:      in.AutoSend,
+			SendAfterH:    r.FormValue("send_after_minutes"),
+			PurchaseOrder: r.FormValue("purchase_order"),
+			Notes:         r.FormValue("notes"),
+			Lines:         rows,
 		},
 	}
 

@@ -125,10 +125,14 @@ type MessageInput struct {
 	// Invoice facts, as stored. The body repeats these rather than describing the
 	// attachment, because that repetition is the single largest authenticity signal
 	// available to the receiving filter and to the human (deliverability doc §5).
-	Number    string
-	IssueDate time.Time
-	DueDate   time.Time
-	Total     money.Cents
+	Number string
+	// PurchaseOrder is the buyer's own reference (F4.1b), empty when they gave none. It is
+	// repeated in the body when set, because matching the invoice to their order is how the
+	// customer's accounts payable decide to pay it.
+	PurchaseOrder string
+	IssueDate     time.Time
+	DueDate       time.Time
+	Total         money.Cents
 	// GSTLine is the caption for the total's GST component ("GST (10%)" or
 	// "GST not collected"), so the body cannot disagree with the document about
 	// the business's registration (F5a).

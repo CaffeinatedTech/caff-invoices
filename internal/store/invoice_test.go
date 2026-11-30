@@ -1082,3 +1082,173 @@ func TestVoidingCancelsAQueuedEmail(t *testing.T) {
 		t.Errorf("state = %q retriable = %v, want failed and not retriable", row.State, row.Retriable)
 	}
 }
+
+// TestPurchaseOrderRoundTripsAndIsOptional is F4.1b: the buyer's reference is stored as
+// typed, is absent for an invoice without one, and is editable while the invoice is a draft.
+//
+// The negative half is the important one: an empty field must store NULL, not ”, so "no PO"
+// has exactly one representation in the database (the same rule invoice_lines.item_code
+// follows). A ” would pass a read-back test and then behave differently in a query.
+func TestPurchaseOrderRoundTripsAndIsOptional(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+
+	// No PO. The column must be NULL, not an empty string.
+	id, err := CreateDraft(ctx, db, InvoiceDraftInput{
+		CustomerID: cust,
+		IssueDate:  sydDate(t, 2026, time.November, 27),
+		DueDate:    sydDate(t, 2026, time.December, 11),
+		Lines:      []InvoiceLineInput{{Description: "Welding", Quantity: money.Qty(1), UnitPrice: 1000, Treatment: invoice.TreatmentGST}},
+	})
+	if err != nil {
+		t.Fatalf("CreateDraft() error = %v", err)
+	}
+	inv, err := GetInvoice(ctx, db, id, true)
+	if err != nil {
+		t.Fatalf("GetInvoice() error = %v", err)
+	}
+	if inv.PurchaseOrder != "" {
+		t.Errorf("PurchaseOrder = %q, want none", inv.PurchaseOrder)
+	}
+	var raw sql.NullString
+	if err := db.QueryRow(`SELECT purchase_order FROM invoices WHERE id = ?`, id).Scan(&raw); err != nil {
+		t.Fatalf("read the column: %v", err)
+	}
+	if raw.Valid {
+		t.Errorf("a blank PO was stored as %q; want NULL so \"no PO\" has one spelling", raw.String)
+	}
+
+	// A PO, stored and read back exactly as typed.
+	if err := UpdateDraft(ctx, db, id, InvoiceDraftInput{
+		CustomerID:    cust,
+		IssueDate:     sydDate(t, 2026, time.November, 27),
+		DueDate:       sydDate(t, 2026, time.December, 11),
+		PurchaseOrder: "PO-88421",
+		Lines:         []InvoiceLineInput{{Description: "Welding", Quantity: money.Qty(1), UnitPrice: 1000, Treatment: invoice.TreatmentGST}},
+	}); err != nil {
+		t.Fatalf("UpdateDraft() error = %v", err)
+	}
+	inv, err = GetInvoice(ctx, db, id, true)
+	if err != nil {
+		t.Fatalf("GetInvoice() error = %v", err)
+	}
+	if inv.PurchaseOrder != "PO-88421" {
+		t.Errorf("PurchaseOrder = %q, want PO-88421", inv.PurchaseOrder)
+	}
+
+	// It survives issuing: the PO is part of the document, so it must be readable from an
+	// immutable row.
+	if _, err := Issue(ctx, db, newAllocator(t, db), id); err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+	issued, err := GetInvoice(ctx, db, id, true)
+	if err != nil {
+		t.Fatalf("GetInvoice() error = %v", err)
+	}
+	if issued.PurchaseOrder != "PO-88421" {
+		t.Errorf("the issued invoice lost its PO: %q", issued.PurchaseOrder)
+	}
+}
+
+// TestPurchaseOrderIsCappedAtTheBoundary proves the length limit is enforced where the owner
+// types it, rather than only by the schema CHECK — a 500 from SQLite names no field, and the
+// form has nowhere to put the message.
+func TestPurchaseOrderIsCappedAtTheBoundary(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+
+	in := InvoiceDraftInput{
+		CustomerID:    cust,
+		IssueDate:     sydDate(t, 2026, time.November, 27),
+		DueDate:       sydDate(t, 2026, time.December, 11),
+		PurchaseOrder: strings.Repeat("A", MaxPurchaseOrderLen+1),
+		Lines:         []InvoiceLineInput{{Description: "Welding", Quantity: money.Qty(1), UnitPrice: 1000, Treatment: invoice.TreatmentGST}},
+	}
+	_, err := CreateDraft(ctx, db, in)
+	var ve *ValidationError
+	if !errors.As(err, &ve) || ve.Field != "purchase_order" {
+		t.Fatalf("CreateDraft(over-long PO) error = %v, want a purchase_order ValidationError", err)
+	}
+
+	// Exactly at the limit is accepted: the ceiling is inclusive, and a PO of 60 characters
+	// is a real reference rather than a typo.
+	in.PurchaseOrder = strings.Repeat("A", MaxPurchaseOrderLen)
+	if _, err := CreateDraft(ctx, db, in); err != nil {
+		t.Errorf("CreateDraft(PO of exactly %d) error = %v, want it accepted", MaxPurchaseOrderLen, err)
+	}
+}
+
+// TestGeneratedInvoiceCarriesTheTemplatePurchaseOrder is F11.2's snapshot applied to F4.1b: a
+// generated invoice is issued the moment it exists, so its PO can only come from the
+// template. Copying it happens at generation and never again — editing the template afterwards
+// must not rewrite a document already sent.
+func TestGeneratedInvoiceCarriesTheTemplatePurchaseOrder(t *testing.T) {
+	ctx := context.Background()
+	db := storeDB(t)
+	cust := minimalCustomer(t, db, "Acme Welding")
+
+	tmplID, err := CreateRecurringTemplate(ctx, db, time.Now(), RecurringInput{
+		CustomerID:    cust,
+		Reference:     "Monthly retainer",
+		Frequency:     invoice.FrequencyMonthly,
+		AnchorDay:     1,
+		Active:        true,
+		AutoSend:      false,
+		PurchaseOrder: "PO-4410",
+		Lines:         []InvoiceLineInput{{Description: "Retainer", Quantity: money.Qty(1), UnitPrice: money.FromDollars(500), Treatment: invoice.TreatmentGST}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRecurringTemplate() error = %v", err)
+	}
+	tmpl, err := GetRecurringTemplate(ctx, db, tmplID)
+	if err != nil {
+		t.Fatalf("GetRecurringTemplate() error = %v", err)
+	}
+	if tmpl.PurchaseOrder != "PO-4410" {
+		t.Errorf("template PurchaseOrder = %q, want PO-4410", tmpl.PurchaseOrder)
+	}
+
+	// Generate the current period through the real generation path.
+	generate(t, db, tmplID, time.Now(), nil)
+	rows, err := db.QueryContext(ctx, `SELECT purchase_order FROM invoices WHERE recurring_template_id = ?`, tmplID)
+	if err != nil {
+		t.Fatalf("read generated invoices: %v", err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var po sql.NullString
+		if err := rows.Scan(&po); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		n++
+		if po.String != "PO-4410" {
+			t.Errorf("a generated invoice carries PO %q, want PO-4410", po.String)
+		}
+	}
+	if n == 0 {
+		t.Fatal("generation produced no invoice, so the assertion proved nothing")
+	}
+
+	// Editing the template's PO leaves the generated invoice alone (F11.2).
+	if err := UpdateRecurringTemplate(ctx, db, time.Now(), tmplID, RecurringInput{
+		CustomerID:    cust,
+		Reference:     "Monthly retainer",
+		Frequency:     invoice.FrequencyMonthly,
+		AnchorDay:     1,
+		Active:        true,
+		PurchaseOrder: "PO-9999",
+		Lines:         []InvoiceLineInput{{Description: "Retainer", Quantity: money.Qty(1), UnitPrice: money.FromDollars(500), Treatment: invoice.TreatmentGST}},
+	}); err != nil {
+		t.Fatalf("UpdateRecurringTemplate() error = %v", err)
+	}
+	var po sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT purchase_order FROM invoices WHERE recurring_template_id = ?`, tmplID).Scan(&po); err != nil {
+		t.Fatalf("re-read the generated invoice: %v", err)
+	}
+	if po.String != "PO-4410" {
+		t.Errorf("editing the template rewrote a generated invoice's PO to %q", po.String)
+	}
+}

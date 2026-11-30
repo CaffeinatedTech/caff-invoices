@@ -22,6 +22,11 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done and verified
   and built. The catalogue (`/items`), the code on a line, the picker, the add-from-the-editor
   round trip, and the conditional `ITEM` column on the PDF. ADR-018 records the one decision
   that shaped it. M14's review box stays open and is unaffected.
+- **Also completed: Milestone 16 — optional purchase order (owner request, 2026-11-30).**
+  "Invoices need an optional Purchase Order field PO." A nullable, length-capped
+  `purchase_order` on `invoices` and on `recurring_invoices`, printed on the PDF and repeated
+  in the email body only when set. ADR-021 records why it is a snapshot string rather than a
+  table. Also does not touch M14's review box.
 - **Then:** the owner works `docs/runbooks/deployment.md` § E–I. No agent may mark those
   passed.
 
@@ -1243,6 +1248,37 @@ Owner ask: "add a dark mode, switchable in the settings." Requirement: Q9, ADR-0
   invoice editor, the match screen, the invoice detail page and a genuinely cookie-free
   sign-in page.
 - [x] `make check` clean; `requirements.md` (Q9), ADR-020, `PLAN.md`, `PROGRESS.md` updated.
+
+### Milestone 16 — optional purchase order (owner request)
+
+Owner request, 2026-11-30: "Invoices need an optional Purchase Order field PO."
+Requirements: F4.1b (new), F11.1, F11.2. Decision: ADR-021.
+
+- [x] Migration `0009_invoice_purchase_order_v9.sql`: nullable `purchase_order TEXT` on
+  `invoices` and `recurring_invoices`, each with a `CHECK` refusing `''`/whitespace and
+  capping the length — so "no PO" has one stored spelling.
+- [x] `internal/store`: `Invoice.PurchaseOrder`, the draft input and both recurring shapes,
+  `MaxPurchaseOrderLen = 60` enforced at the write boundary with a field error, read back in
+  `scanInvoice`/`scanRecurring`, written by create/update/generation.
+- [x] `internal/pdf`: the PO row in the invoice-details block, printed only when set.
+  `GeneratorVersion` 4 → 5; committed fixture regenerated.
+- [x] `internal/mail`: a `PO` fact line in both body parts, only when present.
+- [x] Web: the editor field, the `PO …` marker on the detail page, and the same field on the
+  recurring template form (the only place a standing order's PO can be typed, because a
+  generated invoice is issued immediately).
+- [x] Tests: store (blank stores `NULL`, round trip, survives issue, 60/61 boundary, template
+  PO snapshotted and not rewritten by a later edit), migration (schema refuses `''` and 61
+  characters on both tables), PDF (present/absent, meta block intact, bytes change), mail
+  (present in both parts, absent when unset), web (editor → stored → redisplayed → detail
+  page → issued PDF; the negative case prints no label; over-long is a 422 keeping the text;
+  template PO persisted and redisplayed).
+- [x] `make check` clean (`gofmt -l` empty, `css-check` green — no new class was needed,
+  `go vet`, `go build`, `go test ./...` offline).
+- [x] `requirements.md` (F4.1b, F11.1, F11.2), the email-deliverability sample, ADR-021,
+  `PLAN.md`, `PROGRESS.md` updated.
+
+**Not done, deliberately:** no PO column on the invoice list or in reports, and no PO in the
+list search. A PO is a per-document reference; nobody has asked to sort or search by it.
 
 ---
 

@@ -282,6 +282,44 @@ func TestBothAlternativePartsArePresent(t *testing.T) {
 	_ = htmlBody
 }
 
+// TestBodyCarriesThePurchaseOrderWhenOneWasGiven is F4.1b on the email side. The PO is
+// repeated in the body only when it exists: an empty "PO" row is noise in a message a
+// customer reads, and the field exists precisely so their accounts payable can match on it
+// without opening the PDF.
+func TestBodyCarriesThePurchaseOrderWhenOneWasGiven(t *testing.T) {
+	without := sampleInput()
+	msg, err := Build(without)
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	if strings.Contains(msg.PlainText, "PO") {
+		t.Errorf("a message with no PO printed a PO line:\n%s", msg.PlainText)
+	}
+
+	with := sampleInput()
+	with.PurchaseOrder = "PO-88421"
+	msg, err = Build(with)
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	raw := encoded(t, msg)
+	plain, ok := findPart(t, walkMIME(t, raw), "text/plain")
+	if !ok {
+		t.Fatal("no text/plain part")
+	}
+	body := string(decodeTransfer(t, plain))
+	if !strings.Contains(body, "PO-88421") {
+		t.Errorf("the plain-text body does not carry the purchase order:\n%s", body)
+	}
+	htmlPart, ok := findPart(t, walkMIME(t, raw), "text/html")
+	if !ok {
+		t.Fatal("no text/html part")
+	}
+	if !strings.Contains(string(decodeTransfer(t, htmlPart)), "PO-88421") {
+		t.Error("the HTML part does not carry the purchase order, so the two parts disagree")
+	}
+}
+
 // TestBodyCarriesTheInvoiceSubstance is F10.5's actual requirement — not "there is a
 // body" but "the body says what the invoice is".
 func TestBodyCarriesTheInvoiceSubstance(t *testing.T) {

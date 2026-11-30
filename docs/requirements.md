@@ -179,6 +179,25 @@ product code, the way InvoiceNinja calls a line's "item" as well as its descript
 
 - **F4.1** Fields: customer, invoice number, issue date, due date, line items, notes,
   status, tax-invoice flag, currency (AUD), created/updated timestamps.
+- **F4.1b** An invoice may carry an optional **purchase order** reference — the buyer's own
+  identifier for the order. Added 2026-11-30 from the owner's request ("Invoices need an
+  optional Purchase Order field PO").
+  - It is stored as the owner typed it (a TEXT snapshot, not a foreign key: there is no
+    purchase-orders table and this is not the start of one). `NULL` means "no PO" and an
+    empty string is **refused**, so the absence of a PO has exactly one stored spelling —
+    the same rule an invoice line's `item_code` follows (F4.2b, ADR-018).
+  - Capped at 60 characters at the write boundary **and** by a schema `CHECK`, so a second
+    write path cannot smuggle a longer one in.
+  - It is printed on the document, in the invoice-details block beneath the invoice number,
+    **only when present** — an empty "Purchase order" row reads as a missing value. It is
+    repeated in the email body as a `PO` fact line, again only when present, because
+    matching the invoice to their order is what the customer's accounts payable do before
+    they pay it (F10.5).
+  - It is header data written while the invoice is a draft and immutable once issued, like
+    the amounts (F4.7).
+  - A **recurring template carries one too** (F11.1), copied onto each generated invoice at
+    generation time (F11.2). A generated invoice is issued the moment it exists, so without
+    a column on the template a recurring invoice could never carry a PO at all.
 - **F4.2** Line items: description, quantity, unit price, GST treatment
   (`gst` / `gst-free` / `input-taxed`), and a computed line total. A unit price may not
   be negative, a quantity must be greater than zero, and an unknown treatment is
@@ -546,12 +565,13 @@ Explicitly out of scope, and the UI must not ask for them:
 
 ### F11 — Recurring invoices
 
-- **F11.1** A recurring template holds: customer, line items, notes, frequency
-  (`monthly` / `yearly`), an anchor day, next issue date, end condition (never, or
-  until a date), and an active flag.
+- **F11.1** A recurring template holds: customer, line items, notes, an optional purchase
+  order (F4.1b), frequency (`monthly` / `yearly`), an anchor day, next issue date, end
+  condition (never, or until a date), and an active flag.
 - **F11.2** On its due date a real invoice is created from the template, **preserving
   the template's line items and prices at issue time** (later template edits do not
-  retroactively change issued invoices).
+  retroactively change issued invoices). The template's notes and purchase order are
+  snapshotted onto the invoice the same way (F4.1b).
 - **F11.3** The generated invoice number is the next sequential number rendered normally
   but with **`R` prepended to the whole number** — e.g. next available is
   `INV-2026-0042`, so the recurring invoice is `RINV-2026-0042`. The sequence advances

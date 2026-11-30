@@ -65,8 +65,12 @@ type Invoice struct {
 	// not IssuedAt, which is the instant the row was written.
 	IssueDate time.Time
 	DueDate   time.Time
-	Notes     string
-	Lines     []InvoiceLine
+	// PurchaseOrder is the buyer's own reference for the order, or empty for none
+	// (F4.1b). It is a snapshot of what the customer asked for, printed on the
+	// document, and it is not a link to anything: there is no purchase-order table.
+	PurchaseOrder string
+	Notes         string
+	Lines         []InvoiceLine
 
 	IssuedAt time.Time
 	VoidedAt time.Time
@@ -143,8 +147,10 @@ type InvoiceDraftInput struct {
 	// IssueDate and DueDate are calendar dates (midnight Sydney).
 	IssueDate time.Time
 	DueDate   time.Time
-	Notes     string
-	Lines     []InvoiceLineInput
+	// PurchaseOrder is the buyer's reference for this order, optional (F4.1b).
+	PurchaseOrder string
+	Notes         string
+	Lines         []InvoiceLineInput
 }
 
 // Line validation limits. A description is required because an invoice line that
@@ -155,6 +161,11 @@ const (
 	maxInvoiceNotesLen    = 4000
 	maxInvoiceLines       = 200
 )
+
+// MaxPurchaseOrderLen is the ceiling on a customer's PO reference (F4.1b). It is
+// exported because the recurring-template form enforces the same limit, and because a test
+// asserts it matches the length in the schema CHECK (which has to be a literal).
+const MaxPurchaseOrderLen = 60
 
 // validateInvoiceInput checks a draft at the boundary and names the field the
 // form uses.
@@ -179,6 +190,9 @@ func validateInvoiceInput(in InvoiceDraftInput) error {
 	}
 	if len(in.Notes) > maxInvoiceNotesLen {
 		return &ValidationError{Field: "notes", Message: fmt.Sprintf("Notes must be %d characters or fewer.", maxInvoiceNotesLen)}
+	}
+	if len(strings.TrimSpace(in.PurchaseOrder)) > MaxPurchaseOrderLen {
+		return &ValidationError{Field: "purchase_order", Message: fmt.Sprintf("A purchase order number must be %d characters or fewer.", MaxPurchaseOrderLen)}
 	}
 	return validateLines(in.Lines)
 }
@@ -252,9 +266,10 @@ func CreateDraft(ctx context.Context, db *sql.DB, in InvoiceDraftInput) (int64, 
 	err := inTx(ctx, db, func(ex execer) error {
 		now := formatTime(time.Now())
 		res, err := ex.ExecContext(ctx,
-			`INSERT INTO invoices (customer_id, issue_date, due_date, currency, notes, created_at, updated_at)
-			 VALUES (?, ?, ?, 'AUD', ?, ?, ?)`,
-			in.CustomerID, formatDate(in.IssueDate), formatDate(in.DueDate), orNull(in.Notes), now, now)
+			`INSERT INTO invoices (customer_id, issue_date, due_date, currency, purchase_order, notes, created_at, updated_at)
+			 VALUES (?, ?, ?, 'AUD', ?, ?, ?, ?)`,
+			in.CustomerID, formatDate(in.IssueDate), formatDate(in.DueDate),
+			orNull(in.PurchaseOrder), orNull(in.Notes), now, now)
 		if err != nil {
 			return fmt.Errorf("store: create invoice: %w", err)
 		}
@@ -285,10 +300,11 @@ func UpdateDraft(ctx context.Context, db *sql.DB, id int64, in InvoiceDraftInput
 	return inTx(ctx, db, func(ex execer) error {
 		res, err := ex.ExecContext(ctx,
 			`UPDATE invoices
-			    SET customer_id = ?, issue_date = ?, due_date = ?, notes = ?, updated_at = ?
+			    SET customer_id = ?, issue_date = ?, due_date = ?, purchase_order = ?, notes = ?,
+			        updated_at = ?
 			  WHERE id = ? AND issued_at IS NULL`,
-			in.CustomerID, formatDate(in.IssueDate), formatDate(in.DueDate), orNull(in.Notes),
-			formatTime(time.Now()), id)
+			in.CustomerID, formatDate(in.IssueDate), formatDate(in.DueDate),
+			orNull(in.PurchaseOrder), orNull(in.Notes), formatTime(time.Now()), id)
 		if err != nil {
 			return fmt.Errorf("store: update draft: %w", err)
 		}
@@ -587,7 +603,8 @@ func DeleteDraft(ctx context.Context, db *sql.DB, id int64) error {
 }
 
 // invoiceColumns is the SELECT list, in the order scanInvoice reads it.
-const invoiceColumns = `SELECT i.id, i.customer_id, i.number, i.issue_date, i.due_date, i.notes,
+const invoiceColumns = `SELECT i.id, i.customer_id, i.number, i.issue_date, i.due_date,
+       i.purchase_order, i.notes,
        i.issued_at, i.voided_at, i.void_reason, i.created_at, i.updated_at,
        (SELECT coalesce(sum(p.amount_cents), 0) FROM payments p
          WHERE p.invoice_id = i.id AND p.deleted_at IS NULL) AS amount_paid
@@ -597,16 +614,18 @@ func scanInvoice(row rowScanner) (Invoice, error) {
 	var (
 		inv                            Invoice
 		number, notes                  sql.NullString
+		purchaseOrder                  sql.NullString
 		issue, due                     string
 		issuedAt, voidedAt, voidReason sql.NullString
 		createdAt, updatedAt           string
 		paid                           int64
 	)
-	if err := row.Scan(&inv.ID, &inv.CustomerID, &number, &issue, &due, &notes,
+	if err := row.Scan(&inv.ID, &inv.CustomerID, &number, &issue, &due, &purchaseOrder, &notes,
 		&issuedAt, &voidedAt, &voidReason, &createdAt, &updatedAt, &paid); err != nil {
 		return Invoice{}, err
 	}
 	inv.Number, inv.Notes = number.String, notes.String
+	inv.PurchaseOrder = purchaseOrder.String
 	inv.IssuedAt, inv.VoidedAt, inv.VoidReason = parseTime(issuedAt.String), parseTime(voidedAt.String), voidReason.String
 	inv.CreatedAt, inv.UpdatedAt = parseTime(createdAt), parseTime(updatedAt)
 	inv.AmountPaid = money.Cents(paid)

@@ -61,6 +61,10 @@
 
       {{template "field" (dict "name" "issue_date" "label" "Issue date" "type" "date" "value" .IssueDate "error" (index .Errors "issue_date") "required" true "hint" "Sets the year segment of the number.")}}
       {{template "field" (dict "name" "due_date" "label" "Due date" "type" "date" "value" .DueDate "error" (index .Errors "due_date") "required" true "hint" "Overdue is worked out from this date, never stored.")}}
+      {{/* F4.1b: the customer's own reference for the order. Optional, printed on the
+           document and repeated in the email body, because matching the invoice to their PO
+           is what their accounts payable do before they pay it. */}}
+      {{template "field" (dict "name" "purchase_order" "label" "Purchase order" "value" .PurchaseOrder "error" (index .Errors "purchase_order") "hint" "The customer's PO number, if they gave one. Printed on the invoice. Optional.")}}
     </div>
 
     {{template "invoice_lines_editor" .}}

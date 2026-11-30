@@ -328,6 +328,7 @@ func (s *Server) renderEditorError(w http.ResponseWriter, r *http.Request, model
 	model.CustomerID = in.CustomerID
 	model.IssueDate = in.IssueDate.Format("2006-01-02")
 	model.DueDate = in.DueDate.Format("2006-01-02")
+	model.PurchaseOrder = in.PurchaseOrder
 	model.Notes = in.Notes
 	model.Items = s.itemPicks(r)
 	s.finishEditor(&model)

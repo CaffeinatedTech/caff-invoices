@@ -39,7 +39,9 @@ type invoiceEditor struct {
 	CustomerID int64
 	IssueDate  string
 	DueDate    string
-	Notes      string
+	// PurchaseOrder is the buyer's reference, optional (F4.1b).
+	PurchaseOrder string
+	Notes         string
 	// Lines are the rows the editor renders; at least one always exists so the
 	// form is usable without JavaScript (Q1).
 	Lines []lineRow
@@ -185,6 +187,7 @@ func (s *Server) editorFromInvoice(r *http.Request, inv store.Invoice) invoiceEd
 		CustomerID:    inv.CustomerID,
 		IssueDate:     inv.IssueDate.Format("2006-01-02"),
 		DueDate:       inv.DueDate.Format("2006-01-02"),
+		PurchaseOrder: inv.PurchaseOrder,
 		Notes:         inv.Notes,
 		Customer:      inv.Customer,
 		Errors:        map[string]string{},
@@ -230,11 +233,13 @@ func (s *Server) editorInput(r *http.Request) (store.InvoiceDraftInput, invoiceE
 	if d, err := parseFormDate(r.FormValue("due_date")); err == nil {
 		in.DueDate = d
 	}
+	in.PurchaseOrder = strings.TrimSpace(r.FormValue("purchase_order"))
 	// The dates are echoed as typed even when they do not parse, so a typo is not
 	// silently replaced by today's date.
 	model.IssueDate = r.FormValue("issue_date")
 	model.DueDate = r.FormValue("due_date")
 	model.CustomerID = in.CustomerID
+	model.PurchaseOrder = in.PurchaseOrder
 	model.Notes = in.Notes
 
 	// "Add a line" is a live recalculation with one more empty row, so the same
