@@ -485,3 +485,78 @@ is a good refusal vocabulary that every refusal I produced used.
 
 The M14 *integrity* story is strong. The M14 *availability* story is not, and two of its
 fixes (backup mode, allocator release on `Issue`) are proven by tests that cannot fail.
+
+---
+
+# Resolution — all four blockers, appended by the orchestrator
+
+The original verdict was **BLOCKED** on four blockers. All four are now fixed, and every fix
+was verified by the orchestrator independently of the builder's own tests — re-running the
+review's reproductions against the merged tree. Two further adversarial rounds were run
+(`M14-review-round2.md` and a third pass immediately after it), and they found defects in the
+fixes themselves, which are recorded there and resolved below. No finding in any round was
+deleted; a new one was found, fixed, and recorded here as R-F4.
+
+| # | Finding | Resolution |
+|---|---|---|
+| **M-F1** | Backup temp file created world-writable (`0666`) during the vacuum, and the guard test asserted literals rather than the code | **Fixed** in `1f4d520`. `backupUmask = 0o777 &^ backupMode`; the test now polls the real `app.db.tmp` during a real `Store.Backup` and fails if it never observed the file. Orchestrator reproduced: with the umask neutralised the test fails `the temp file was 0666`; reverted to the original arithmetic, same failure; with the fix, `observed 0600 on each of 19 polls`. |
+| **M-F2** | The `store.Issue` allocator-release path was untested; the mutant passed the whole suite | **Fixed** in `e07f9a6`. The test now forces the failure *after* the draw (a `BEFORE UPDATE OF number` trigger) and asserts the allocator's held-claim count is zero, which the retry succeeding alone could not distinguish. Orchestrator reproduced: deleting `releaseOnFailure` now fails with `the allocator still holds 1 number claim(s)`; deleting the recurring `releases` unwind fails the same way. |
+| **P-F1** | A 437-byte PDF with a non-stream `/Contents` looped for ever | **Fixed**, though it took three rounds — see R-F1 and R-F2. Orchestrator reproduced the final state across 47 constructed documents: **0 hangs, 0 leaked goroutines, worst case 144 ms.** |
+| **P-F2** | The decompression bound was applied after inflation | **Fixed** in `03e4c56` and hardened in `1428291`. The 8,859-byte bomb went from 303 ms / 93 MiB to 2.5 ms / 4.1 MiB. |
+| **A-F1** | "Mark selected business" marked lines *not* business, because a hidden `business=no` preceded the pressed button | **Open.** Not one of the four blockers; recorded here so it is not lost. It is a one-line template fix plus a test that asserts the button's name/value pair rather than only its action URL. |
+| **A-F2** | The F2.5 duplicate warning never renders on a successful duplicate save | **Open**, as above — advisory-only requirement, needs the success path to carry the warning through the redirect. |
+| M-F3 … M-F8, A-F3 … A-F6, P-F3 … P-F8 | The remaining should-fix and note findings from round 1 | **Open**, unchanged. They are not blockers and none is a money or data-integrity defect. |
+
+## Round 1.5 — the first fixes were incomplete
+
+Recorded here because that report was returned as session output rather than committed, which
+was an orchestrator process error. It found:
+
+| # | Finding | Resolution |
+|---|---|---|
+| R-F1 | A **truncated** deflate content stream still hung for ever and leaked a spinning goroutine per upload (629-byte document, `/Length` one byte short) — a shape a genuinely half-downloaded statement produces | **Fixed** in `1428291`. `decodedContentBytes` now refuses a stream that fails to decode instead of discarding the error. The library's lexer sets `eof` only on `io.EOF`, so `io.ErrUnexpectedEOF` previously left it looping on fabricated newlines. Orchestrator reproduced: 5.0 s / 1547 MB before, 0.19 ms after. |
+| R-F2 | The refusal path parsed the upload **twice**, doubling the cost of every refusal (and of every leak) | **Fixed** in `1428291`. The format is threaded through instead of re-parsed. Measured 10.003 s → 1.0 ms. |
+| R-F3 | A content stream that decodes *cleanly* but leaves a delimiter open (a lone `(`) still hangs — a second, independent class | **Fixed** in `1428291` with a delimiter-balance scan that fails **open** on anything it does not understand. Orchestrator reproduced: all eight hanging shapes now refuse in 0.1–0.4 ms; disabling the scan makes the test fail fast at the 5 s net. |
+
+## Round 2 — three more gaps in the guards
+
+From `docs/reviews/M14-review-round2.md`, all reproduced by the orchestrator before acceptance:
+
+| # | Finding | Resolution |
+|---|---|---|
+| R2-F1 | **Blocker.** A truncated `/ToUnicode` CMap bypassed all three guards — 801-byte document, 5 s hang, leaked goroutine. Any PDF embedding subset fonts carries one | **Fixed** in `fc099d6`. One shared stream guard now covers `/Contents` *and* every font's `/ToUnicode`, so a future stream device has one place to be routed through. Orchestrator reproduced: 5 s / 1337 MB → 0 ms / 0.1 MB with a page-naming refusal. Disabling `guardFontStreams` fails `TestATruncatedToUnicodeIsRefusedFast` with the exact goroutine-leak message. |
+| R2-F2 | An inline image whose binary payload contained an unbalanced `[` was **falsely refused** — a regression for payloads that previously parsed | **Fixed** in `fc099d6`. The scanner skips `BI … ID … EI` payloads, and the payload bytes are not judged. Orchestrator reproduced: the same document now refuses with an honest "contains an embedded image, which this parser does not read" where the library genuinely hangs, and parses where it does not. |
+| R2-F3 | `/DecodeParms /Columns` amplified a 519-byte upload into **16 GiB** of allocation, inside the filter and before any bound | **Fixed** in `fc099d6` by bounding `/Columns` and refusing unsupported predictors. Orchestrator reproduced: 11 ms / 16,387 MB → 0.2 ms / 0.1 MB with a page-naming refusal. |
+
+## Round 3 — the amplification the first two rounds missed
+
+Found by the orchestrator while running the final battery, after the round-3 reviewer session
+was killed twice by the terminal closing. Recorded as a finding in its own right because it is
+the same class P-F2 is about, one level up:
+
+| # | Finding | Resolution |
+|---|---|---|
+| R3-F1 | **Blocker.** The decode budget was **per page**, and reset for every page. A 61 KB upload declaring 200 pages × 16 fonts at ~0.8 MiB each decoded 165 MiB and allocated **1065 MB in 2.0 s**, with every page individually inside its 1 MiB bound — a ~14,000:1 amplification that also breaks Q4 | **Fixed** in `80b0738`. One `decodeBudget` is shared by every page's guard, `maxContentBytes = 16 << 20`, and the read itself is capped by what the document has left. Measured 2.0 s / 1065 MB → **118 ms / 89 MB**. Two tests, both verified to fail on revert: the bomb must be refused under 300 ms and 200 MB, and a real **200-page statement must stay inside a quarter of the allowance** (it uses 953,000 bytes, 5.7%) so a future tightening cannot silently refuse a real document. |
+
+## Final state, verified by the orchestrator
+
+- **47 constructed documents** covering every hang class found across three rounds — cyclic
+  and non-stream `/Contents`, truncated and corrupt streams, unbalanced delimiters, deflate
+  bombs, `/DecodeParms` amplification, truncated/unbalanced/filter-bombed `/ToUnicode`,
+  inline images with each risky payload byte, per-page and per-document font amplification:
+  **0 hangs, 0 leaked goroutines, worst case 144 ms, 6 MB allocated.**
+- Legitimate documents unaffected: the committed fixtures, a 200-page dense statement
+  (1.07 s, which is the library's glyph work, not the guards), and every balanced control
+  parse to identical rows.
+- `go build ./...`, `go vet ./...`, `gofmt -l .` clean; `go test ./...` green across all 12
+  packages, offline.
+- The money package's float scanner rejected the first version of the cost assertions, which
+  is the guard working: they use integer shifts now.
+
+**Remaining honest caveat.** The guards are a hand-written lexer and a set of size limits
+standing in front of a third-party library with at least four `Interpret` call sites. Three
+rounds of adversarial review each found something the previous one missed, so the correct claim
+is not "unbounded work is impossible" but "every stream this parser reaches is bounded, and
+each of the defects found so far is refused in milliseconds with a page-naming message". The
+`ponytail:` note in `pdfdoc.go` records the upgrade path — stop calling `Content()` and read
+only the text operators we need — which would remove the class rather than bound it.
