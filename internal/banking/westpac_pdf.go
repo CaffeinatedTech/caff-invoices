@@ -523,20 +523,25 @@ const maxPDFPageTreeDepth = 10
 // with no cross-check against `/Kids`, and a measured 618-byte upload declaring
 // `Count 1000000` did not finish in 300 s (docs/reviews/M9-statements.md F1).
 //
-// The time bound is defence in depth and it is deliberately the *second* line. The first
-// is contentStreams in pdfdoc.go, which refuses a page whose /Contents is not a readable
-// stream before the library gets to inflate or interpret it; that is what stops the
-// endless /Contents loop in docs/reviews/M14-review.md P-F1, and it is a refusal rather
-// than a timeout. This wrapper exists because that review also proved the library has at
-// least one loop no structural check anticipates, so a page walk that cannot outlive a
-// bounded time is the difference between one wedged request and a wedged process.
+// The time bound is defence in depth and it is deliberately the *last* of four lines. The
+// first three are contentStreams in pdfdoc.go, and each refuses a shape before the library
+// gets to inflate or interpret it: the structural shape of /Contents, the filter, and the
+// stream's own bytes (does it decode, does it leave a delimiter open). That is what stops
+// the endless /Contents loop in docs/reviews/M14-review.md P-F1, and it is a refusal rather
+// than a timeout. This wrapper exists because a structural check can only refuse the shapes
+// someone thought of, so a page walk that cannot outlive a bounded time is the difference
+// between one wedged request and a wedged process.
 //
 // ponytail: the goroutine below cannot be cancelled — the library's lexer loop has no
 // cancellation point and no way to be stopped from outside — so on a timeout it is
 // abandoned and keeps consuming CPU until the process exits. The time bound makes the
-// *handler* return; it does not kill the loop. Consequence, stated plainly: a repeated
-// attack leaks one spinning goroutine per hung parse and can still exhaust the CPU. That
-// is why the structural refusal upstream is the fix and this is only the net under it.
+// *handler* return; it does not kill the loop. This is a real, still-open residual: a
+// document that defeats all three structural checks leaks one spinning goroutine per
+// attempt, and a repeated attack can exhaust the CPU. It is narrower than it was — a
+// truncated stream, an unbalanced one and a non-stream /Contents are all refused in
+// milliseconds now — but it is not empty, and it is not claimed to be. Closing it fully
+// means not calling the library's Content() at all: see the ponytail note on
+// unbalancedDelimiter for that path.
 func (d *pdfDocument) pages() ([]pdfPage, error) {
 	type walk struct {
 		pages []pdfPage
