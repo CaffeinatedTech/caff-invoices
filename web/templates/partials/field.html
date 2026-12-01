@@ -1,5 +1,7 @@
 {{/* A labelled form field with an inline error.
-     Arguments: a dict with keys name, label, value, error, type, required, hint, autocomplete.
+     Arguments: a dict with keys name, label, value, error, type, required, hint, autocomplete,
+     readonly. `readonly` is for a value that is being confirmed rather than edited: it is still
+     submitted, unlike `disabled`, so a confirmation page stores exactly what was reviewed.
      Every input on every form goes through this, so the error association (aria-describedby)
      and the error styling cannot be forgotten on a new field. */}}
 {{define "field" -}}
@@ -9,6 +11,7 @@
   {{if eq .type "textarea" -}}
   <textarea id="{{$id}}" name="{{.name}}" rows="{{if .rows}}{{.rows}}{{else}}3{{end}}"
             {{if .required}}required{{end}}
+            {{if .readonly}}readonly{{end}}
             {{if .error}}aria-invalid="true" aria-describedby="{{$id}}_err"{{end}}
             class="mt-1 block w-full rounded-md border px-3 py-2 text-sm {{if .error}}border-red-500{{else}}border-slate-300{{end}}">{{.value}}</textarea>
   {{- else if eq .type "select" -}}
@@ -20,6 +23,7 @@
   <input id="{{$id}}" name="{{.name}}" type="{{if .type}}{{.type}}{{else}}text{{end}}"
          value="{{.value}}"
          {{if .required}}required{{end}}
+         {{if .readonly}}readonly{{end}}
          {{with .inputmode}}inputmode="{{.}}"{{end}}
          {{with .autocomplete}}autocomplete="{{.}}"{{end}}
          {{if .error}}aria-invalid="true" aria-describedby="{{$id}}_err"{{end}}

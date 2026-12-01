@@ -419,28 +419,95 @@ func nestedFormCount(root *html.Node) int {
 // handler ever called the store function, so the field was always nil and the warning could
 // never appear. A feature whose three parts are all present and never joined is the shape of
 // defect a string-based template test cannot see.
-func TestDuplicateCustomerNameWarns(t *testing.T) {
+// TestDuplicateCustomerNameAsksBeforeCreating is F2.5 as the owner specified it on 2026-12-02:
+// a duplicate name is a **confirmation**, not a warning printed after the fact and not a block.
+//
+// The requirement's wording ("the warning is rendered after a save attempt, including on a
+// validation failure") was only satisfiable if a *successful* save also warned, and the shipped
+// code warned only on the failure path — so the case that matters, a valid form with a
+// duplicate name, saved silently. The flow now is: POST -> nothing written, 409 with the
+// matching customers named -> an explicit confirm creates the second record.
+func TestDuplicateCustomerNameAsksBeforeCreating(t *testing.T) {
 	env, cookies, _ := loggedInEnv(t)
 	ctx := context.Background()
 
-	if _, err := store.CreateCustomer(ctx, env.store.DB(), store.CustomerInput{
-		Name: "Acme Welding", Email: "customer@example.com",
-	}); err != nil {
+	// Every field the confirmation summarises is populated, because a template bug in one of
+	// them (a nested {{`{{with}}`}} that rebinds "." to a string) only shows up when the field
+	// has a value — the empty-field case renders fine and hides it.
+	existing, err := store.CreateCustomer(ctx, env.store.DB(), store.CustomerInput{
+		Name: "Acme Welding", Email: "customer@example.com", Phone: "0400000000",
+		AddressLine1: "1 Test St", Suburb: "Testville",
+	})
+	if err != nil {
 		t.Fatalf("CreateCustomer() error = %v", err)
 	}
 
-	// A second customer with the same name is accepted (advisory, not a block) and the form
-	// it comes back with names the first.
+	// 1. A valid form with a duplicate name writes nothing and asks.
 	rec := env.do(http.MethodPost, "/customers", url.Values{
 		"csrf_token": {env.csrfToken(cookies)},
 		"name":       {"Acme Welding"},
+		"email":      {"accounts@example.com"},
 	}, cookies)
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("status = %d, want 303: a duplicate name must not be refused (F2.5)", rec.Code)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: a duplicate must be confirmed, not silently created (F2.5)", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "already") && !strings.Contains(body, "There is already") {
+		t.Error("the confirmation page does not say a customer with this name already exists")
+	}
+	if !strings.Contains(body, `href="/customers/`+strconv.FormatInt(existing, 10)+`"`) {
+		t.Error("the confirmation page does not link to the existing customer")
+	}
+	for _, want := range []string{"customer@example.com", "0400000000", "1 Test St"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the confirmation page does not summarise the existing customer's details (missing %q)", want)
+		}
+	}
+	if !strings.Contains(body, "Yes, create a second customer") {
+		t.Error("the confirmation page does not offer to create the second customer")
+	}
+	if !strings.Contains(body, "Go back and fix the details") {
+		t.Error("the confirmation page does not offer to go back and edit")
 	}
 
-	// The warning path: a validation failure re-renders the form, and that render carries the
-	// duplicate notice. Provoke a failure with an unusable email alongside the duplicate name.
+	// Nothing was written by the asking request.
+	all, err := store.ListCustomers(ctx, env.store.DB(), store.ListCustomersOptions{})
+	if err != nil {
+		t.Fatalf("ListCustomers() error = %v", err)
+	}
+	if len(all) != 1 {
+		t.Fatalf("%d customers after the asking request, want 1: the confirmation must not write", len(all))
+	}
+
+	// 2. Confirming creates it. The value is what the button submits.
+	rec = env.do(http.MethodPost, "/customers", url.Values{
+		"csrf_token":       {env.csrfToken(cookies)},
+		"name":             {"Acme Welding"},
+		"email":            {"accounts@example.com"},
+		"create_duplicate": {"yes"},
+	}, cookies)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303 after confirming (body: %s)", rec.Code, rec.Body.String())
+	}
+	all, err = store.ListCustomers(ctx, env.store.DB(), store.ListCustomersOptions{})
+	if err != nil {
+		t.Fatalf("ListCustomers() error = %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("%d customers after confirming, want 2", len(all))
+	}
+	var gotEmail string
+	for _, c := range all {
+		if c.EmailDisplay == "accounts@example.com" {
+			gotEmail = c.EmailDisplay
+		}
+	}
+	if gotEmail == "" {
+		t.Error("the confirmed customer was stored without the email that was on the form")
+	}
+
+	// 3. A validation failure still shows the duplicate notice, so the owner sees both problems
+	//    at once rather than fixing the email and being surprised by the question afterwards.
 	rec = env.do(http.MethodPost, "/customers", url.Values{
 		"csrf_token": {env.csrfToken(cookies)},
 		"name":       {"Acme Welding"},
@@ -449,12 +516,8 @@ func TestDuplicateCustomerNameWarns(t *testing.T) {
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422 for a malformed email", rec.Code)
 	}
-	body := rec.Body.String()
-	if !strings.Contains(body, "already exists") {
-		t.Errorf("the form does not warn about the existing customer with this name (status %d)", rec.Code)
-	}
-	if !strings.Contains(body, "warning, not a block") {
-		t.Error("the warning does not say it is advisory")
+	if !strings.Contains(rec.Body.String(), "already exists") {
+		t.Error("a validation failure does not also show the duplicate notice")
 	}
 }
 

@@ -179,6 +179,23 @@ func CreateCustomer(ctx context.Context, db *sql.DB, in CustomerInput) (int64, e
 
 // UpdateCustomer writes an existing customer's fields. It refuses an archived
 // customer: an archived row is history being kept, not a record being edited.
+// CheckCustomer runs every validation CreateCustomer and UpdateCustomer would run, and writes
+// nothing.
+//
+// It exists so the web layer can ask "is this form valid?" without also being asked "shall I
+// create it?" — the duplicate confirmation has to come after validation, or the owner answers
+// a question about a form that is still wrong. It goes through one always-rolled-back
+// transaction rather than exporting the validator, so there is exactly one definition of a
+// valid customer and no second copy to drift.
+func CheckCustomer(ctx context.Context, db *sql.DB, in CustomerInput) error {
+	return inTx(ctx, db, func(execer) error {
+		// Returning an error is the rollback; there is nothing to undo either way, and keeping
+		// the check inside the store's own transaction means it sees the same database a
+		// concurrent write would.
+		return validateCustomer(in)
+	})
+}
+
 func UpdateCustomer(ctx context.Context, db *sql.DB, id int64, in CustomerInput) error {
 	if err := validateCustomer(in); err != nil {
 		return err

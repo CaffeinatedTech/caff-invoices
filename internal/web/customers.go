@@ -106,8 +106,19 @@ type customerForm struct {
 	Input  store.CustomerInput
 	// Errors maps a field name to its message, for {{template "field"}}.
 	Errors map[string]string
-	// Duplicates is the advisory exact-name warning (F2.5).
+	// Duplicates holds the customers whose name matches this one exactly (F2.5). When it is
+	// non-empty the form is in its *confirm* state: the details are shown read-only, nothing
+	// is written, and the owner either saves anyway or goes back to the form to correct the
+	// name or copy the existing customer's details over. The requirement calls this advisory
+	// and that is right — two customers may legitimately share a name — but "advisory" is a
+	// statement about not blocking, not about not asking.
 	Duplicates []store.Customer
+	// Confirming is true while the form is asking. createDuplicate exists only on that path,
+	// so a POST that merely re-renders a validation error cannot write a second record.
+	Confirming bool
+	// Defaults is copied into every field, so the confirm state can offer a checkbox per
+	// field without the form losing what was typed.
+	Defaults store.CustomerInput
 }
 
 func newCustomerForm(r *http.Request, title string) customerForm {
@@ -155,12 +166,72 @@ func (s *Server) handleCustomerNew(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleCustomerCreate validates and inserts, re-rendering the form on a field error.
+//
+// The duplicate question (F2.5) is asked *before* anything is written, and it is a
+// confirmation rather than a warning: the form is re-rendered with the matching customers and
+// the details read-only, and the only way to proceed is to press "create it anyway". The old
+// behaviour warned only on the validation-failure path, so the one case that matters — a
+// valid form with a duplicate name — saved silently and told nobody.
 func (s *Server) handleCustomerCreate(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
 	in, termsErr := inputFromRequest(r)
+
+	// Validation comes before the duplicate question, so the owner is never asked to confirm
+	// a form that is still wrong. store.CheckCustomer runs the same validator CreateCustomer
+	// does and writes nothing, which keeps "is this form valid?" and "is this name in use?"
+	// two separate questions with two separate answers.
+	if err := store.CheckCustomer(r.Context(), s.st.DB(), in); err != nil {
+		var ve *store.ValidationError
+		if errors.As(err, &ve) {
+			form := newCustomerForm(r, "New customer")
+			form.page = s.shell(r, "New customer")
+			form.Input = in
+			form.Errors[ve.Field] = ve.Message
+			if termsErr != "" {
+				form.Errors["payment_terms_days"] = termsErr
+			}
+			// Show the duplicates here too: the owner is looking at the name they typed, and
+			// it may be the field that is wrong.
+			form.Duplicates = s.duplicateCustomers(r, in.Name, 0)
+			form.Defaults = store.CustomerInput{Country: "AU", PaymentTermsDays: 14}
+			s.renderPage(w, r, "customer_form.html", http.StatusUnprocessableEntity, form)
+			return
+		}
+		s.logger.ErrorContext(r.Context(), "check customer", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if termsErr != "" {
+		form := newCustomerForm(r, "New customer")
+		form.page = s.shell(r, "New customer")
+		form.Input = in
+		form.Errors["payment_terms_days"] = termsErr
+		form.Duplicates = s.duplicateCustomers(r, in.Name, 0)
+		form.Defaults = store.CustomerInput{Country: "AU", PaymentTermsDays: 14}
+		s.renderPage(w, r, "customer_form.html", http.StatusUnprocessableEntity, form)
+		return
+	}
+
+	// A name that matches an existing customer stops here and asks. The explicit flag is the
+	// only thing that authorises the write, because the confirm page is the same form and a
+	// stray submit must not be read as consent.
+	if r.FormValue("create_duplicate") != "yes" {
+		if dupes := s.duplicateCustomers(r, in.Name, 0); len(dupes) > 0 {
+			form := newCustomerForm(r, "New customer")
+			form.page = s.shell(r, "New customer")
+			form.Input = in
+			form.Duplicates = dupes
+			form.Confirming = true
+			form.Defaults = store.CustomerInput{Country: "AU", PaymentTermsDays: 14}
+			// 409 Conflict: nothing was written, and the request is valid except for the
+			// decision it is asking the owner to make.
+			s.renderPage(w, r, "customer_form.html", http.StatusConflict, form)
+			return
+		}
+	}
 
 	id, err := store.CreateCustomer(r.Context(), s.st.DB(), in)
 	if err != nil {
@@ -173,12 +244,10 @@ func (s *Server) handleCustomerCreate(w http.ResponseWriter, r *http.Request) {
 			if termsErr != "" {
 				form.Errors["payment_terms_days"] = termsErr
 			}
-			// F2.5's advisory duplicate warning. It lives on the re-render because that is
-			// when the owner is looking at what they typed: the store's DuplicateNames was
-			// written and tested at M4 but never called by a handler, so customerForm.Duplicates
-			// was always nil and the template's warning block could not render. Warning, not a
-			// block — two customers may legitimately share a name.
+			// Still show the duplicates on a field error: the owner is looking at the name
+			// they typed, and it may be the field that is wrong.
 			form.Duplicates = s.duplicateCustomers(r, in.Name, 0)
+			form.Defaults = store.CustomerInput{Country: "AU", PaymentTermsDays: 14}
 			// Q5, and the acceptance criterion: the same form, values preserved, 422.
 			s.renderPage(w, r, "customer_form.html", http.StatusUnprocessableEntity, form)
 			return

@@ -130,9 +130,17 @@ Recorded so they are not invented later:
   comparison, with the original preserved for display.
 - **F2.4** Customers are archived, never hard-deleted, while referenced by an invoice.
   Archive hides them from pickers but keeps history and PDF reissue intact.
-- **F2.5** Duplicate detection is advisory only: a warning on an exact name match, not
-  a hard block. The warning is rendered on the form after a save attempt, including on a
-  validation failure, so the owner sees it while looking at the name they typed.
+- **F2.5** Duplicate detection is a **confirmation**, not a block and not a warning printed
+  after the fact (owner decision, 2026-12-02). On an exact name match the create form is
+  re-rendered **before anything is written**, naming the existing customer(s) with their
+  contact details and linking to them, and offering three ways out: confirm and create a
+  second record anyway, go back and correct the details, or cancel. The confirm press is the
+  only thing that authorises the write.
+  - Validation runs **first**, so the owner is never asked to confirm a form that is still
+    invalid; a validation failure shows the field error and the duplicate notice together.
+  - Two customers may legitimately share a name, which is why this is a decision rather than
+    a refusal — but it is a decision, because two records split the invoices and the payment
+    history between them.
 
 ### F3 — Vendors
 
