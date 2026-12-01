@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // backupStore creates a database with a table and one identifiable row, closed
@@ -354,13 +355,16 @@ func TestStoreFormattingRedactsTheKey(t *testing.T) {
 	}
 }
 
-// TestTheBackupIsPrivateWhileItIsBeingWritten is M14's fix to the *window*, not the final mode.
+// TestTheBackupIsPrivateWhileItIsBeingWritten is M14's fix to the *window*, not the
+// final mode: `VACUUM INTO` writes the whole ledger into its destination, so the file
+// must be 0600 from the first byte, not from the chmod that runs after the vacuum.
 //
-// `VACUUM INTO` creates its destination 0644, and the old code chmod'd it to 0600 only after the
-// whole vacuum finished — so the complete ledger sat world-readable for the duration. The fix is
-// a narrowed umask, which this asserts directly: the mode the kernel assigns at creation time is
-// private. It cannot observe the file mid-vacuum, so it checks the mechanism that makes the mode
-// private from the first byte.
+// It watches the real temp file while the real Backup runs, instead of restating the
+// umask arithmetic against literals. The earlier version did the latter and asserted
+// 0666 &^ 0o077 == 0o600, which is true by arithmetic and says nothing about the code:
+// with the umask line deleted — or, as shipped, computing a umask of 0 and making the
+// window 0666 — it stayed green. The file is made large enough that the vacuum takes
+// tens of milliseconds, so the poll sees it on every run.
 func TestTheBackupIsPrivateWhileItIsBeingWritten(t *testing.T) {
 	dir := t.TempDir()
 	key := testKey(t)
@@ -372,22 +376,80 @@ func TestTheBackupIsPrivateWhileItIsBeingWritten(t *testing.T) {
 	}
 	defer st.Close()
 
-	// What a file created inside Backup would get, measured with the same umask the function
-	// narrows to. 0o077 masks group and other write/read/execute, so a 0666 create becomes 0600.
-	const wantCreate = 0o666 &^ 0o077
-	if wantCreate != 0o600 {
-		t.Fatalf("the umask arithmetic is wrong: 0666 &^ 077 = %04o, want 0600", wantCreate)
+	// ~200 bytes a row over 20k rows: measured at 25ms of vacuum, so even a poll that
+	// loses races gets dozens of looks; -race measured 167.
+	note := marker + strings.Repeat("x", 200)
+	tx, err := st.DB().Begin()
+	if err != nil {
+		t.Fatalf("Begin() error = %v", err)
+	}
+	for i := 0; i < 20000; i++ {
+		if _, err := tx.Exec("INSERT INTO t (id, note) VALUES (?, ?)", 1000+i, note); err != nil {
+			t.Fatalf("INSERT %d error = %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit() error = %v", err)
 	}
 
 	dest := filepath.Join(t.TempDir(), "app.db")
-	if err := st.Backup(context.Background(), dest); err != nil {
+	tmp := dest + ".tmp"
+
+	// The vacuum runs on its own goroutine so this one is free to poll: Go preempts
+	// the SQLite call, and a poll from the same goroutine would only ever look once,
+	// after the vacuum had already finished.
+	type sample struct {
+		polls    int
+		firstBad os.FileMode // the first mode that was not backupMode
+		sawBad   bool
+	}
+	sampled := make(chan sample, 1)
+	stopPolling := make(chan struct{})
+	go func() {
+		var s sample
+		for {
+			select {
+			case <-stopPolling:
+				sampled <- s
+				return
+			default:
+			}
+			info, err := os.Stat(tmp)
+			if err != nil {
+				continue
+			}
+			s.polls++
+			if mode := info.Mode().Perm(); mode != backupMode && !s.sawBad {
+				s.firstBad, s.sawBad = mode, true
+			}
+			time.Sleep(20 * time.Microsecond) // spaced so the loop cannot spin a core
+		}
+	}()
+	backupErr := make(chan error, 1)
+	go func() { backupErr <- st.Backup(context.Background(), dest) }()
+	err = <-backupErr
+	close(stopPolling)
+	s := <-sampled
+
+	if err != nil {
 		t.Fatalf("Backup() error = %v", err)
 	}
+	if s.sawBad {
+		t.Fatalf("the temp file was %04o while the ledger was being copied into it, "+
+			"want %04o from the first byte: the umask Backup sets does not make a new "+
+			"file private", s.firstBad, backupMode)
+	}
+	if s.polls == 0 {
+		t.Fatal("never observed the temp file mid-vacuum, so this test proves nothing; " +
+			"make the database bigger rather than deleting the assertion")
+	}
+	t.Logf("observed %04o on each of %d polls during the vacuum", backupMode, s.polls)
+
 	info, err := os.Stat(dest)
 	if err != nil {
 		t.Fatalf("Stat() error = %v", err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Errorf("backup mode = %04o, want 0600", got)
+	if got := info.Mode().Perm(); got != backupMode {
+		t.Errorf("backup mode = %04o, want %04o", got, backupMode)
 	}
 }
