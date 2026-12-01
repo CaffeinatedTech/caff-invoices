@@ -599,13 +599,17 @@ func (d *pdfDocument) readPages() ([]pdfPage, error) {
 		return nil, fmt.Errorf("banking: the PDF has %d pages, which is more than a statement can have (%d)", len(leaves), maxPDFPages)
 	}
 
+	// One budget for the whole document, shared by every page's guard. A per-page allowance
+	// is not a document allowance: 200 pages of legal streams added up to 165 MiB of decode
+	// before this existed (see decodeBudget).
+	budget := &decodeBudget{}
 	out := make([]pdfPage, 0, len(leaves))
 	for _, n := range leaves {
 		page := d.r.Page(n)
 		if page.V.IsNull() {
 			return nil, fmt.Errorf("banking: page %d of the PDF could not be read", n)
 		}
-		rows, err := glyphRows(page, n)
+		rows, err := glyphRows(page, n, budget)
 		if err != nil {
 			return nil, err
 		}

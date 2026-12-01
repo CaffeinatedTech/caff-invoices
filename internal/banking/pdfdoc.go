@@ -140,7 +140,7 @@ type pdfPage struct {
 // positioned glyphs, while a word space is a quarter of an em or more. Explicit
 // space glyphs are dropped and act as separators, so both ways of drawing a space
 // produce the same word boundaries.
-func glyphRows(page pdf.Page, number int) ([]textRow, error) {
+func glyphRows(page pdf.Page, number int, budget *decodeBudget) ([]textRow, error) {
 	// The content streams are checked *before* page.Content() is called, because
 	// Content() is where the library inflates the stream, lexes it and materialises every
 	// glyph. Everything below this point — the glyph bound, the text bound, the geometry —
@@ -148,14 +148,21 @@ func glyphRows(page pdf.Page, number int) ([]textRow, error) {
 	//
 	// glyphRows is the only function that calls Content(), so this is the one gate that
 	// every page has to pass; a future caller cannot reach the library without it.
-	streams, err := contentStreams(page, number)
+	//
+	// budget is the *document's* decode allowance, not this page's. Charging per page alone
+	// let a 61 KB upload declare 200 pages of 16 fonts at ~0.8 MiB each — 165 MiB of decode
+	// and 1065 MB allocated in 2 s, every page individually inside its own 1 MiB bound
+	// (docs/reviews/M14-review-round3.md, measured). The allowance is therefore shared by
+	// every page, so the cost of a document is bounded by the document, exactly like the
+	// page walk and the glyph count are.
+	streams, err := contentStreams(page, number, budget)
 	if err != nil {
 		return nil, err
 	}
 	// Content() also runs the same library lexer over every font's /ToUnicode stream, via
 	// charmapEncoding -> readCmap -> Interpret, so those streams are a second way into the
 	// same endless loop. They pass the identical gate, one line above, before Content().
-	if err := guardFontStreams(page, number); err != nil {
+	if err := guardFontStreams(page, number, budget); err != nil {
 		return nil, err
 	}
 	if len(streams) == 0 {
@@ -273,7 +280,7 @@ func glyphRows(page pdf.Page, number int) ([]textRow, error) {
 // is a legitimate document, and the movement and total checks are what catch a statement
 // whose real rows went missing. A page that names /Contents as null, or as an empty
 // array, is not blank — it is malformed — and both are refused.
-func contentStreams(page pdf.Page, number int) ([]pdf.Value, error) {
+func contentStreams(page pdf.Page, number int, budget *decodeBudget) ([]pdf.Value, error) {
 	contents := page.V.Key("Contents")
 	var streams []pdf.Value
 	switch contents.Kind() {
@@ -304,7 +311,7 @@ func contentStreams(page pdf.Page, number int) ([]pdf.Value, error) {
 		return nil, notATextStream(number)
 	}
 
-	guard := pageStreamGuard{number: number}
+	guard := pageStreamGuard{number: number, budget: budget}
 	for _, s := range streams {
 		if s.Kind() != pdf.Stream {
 			return nil, notATextStream(number)
@@ -356,6 +363,37 @@ const (
 type pageStreamGuard struct {
 	number  int
 	decoded int
+	// budget is the document's remaining decode allowance. It is shared by every guard on
+	// every page, so a document's total decode work cannot exceed maxContentBytes even when
+	// each page is individually within its own page bound.
+	budget *decodeBudget
+}
+
+// decodeBudget is how many decoded content bytes one *document* may cost.
+//
+// It exists because a per-page bound is not a document bound. Measured at the previous
+// revision: a 61 KB upload declaring 200 pages of 16 fonts at ~0.8 MiB of /ToUnicode each
+// decoded 165 MiB and allocated 1065 MB in 2.0 s, while every page stayed inside its own
+// 1 MiB allowance — a 14,000:1 amplification that also broke Q4 (40 pages under 2 s). The
+// page walk is already bounded per document (maxPDFPages) and so is the glyph count, so the
+// decode was the one dimension still charged per page.
+//
+// The allowance is deliberately generous but not unlimited. A real page of a bank statement
+// decodes to a few kilobytes of content: measured on this project's synthetic statement, 5 KB
+// per page, and a dense 40-page/800-row document is 5,011 bytes per page. Even the densest
+// legitimate page that stays inside maxPageGlyphs (10,000 runs at ~17 B/run, the bare form)
+// is ~170 KB, so 200 such pages would be ~34 MB. 16 MB is therefore still ~15× a real 200-page
+// document and ~470× the ordinary case, while keeping the refusal itself cheap: decoding it
+// costs tens of MB rather than hundreds.
+const maxContentBytes = 16 << 20
+
+// decodeBudget is a pointer so every guard on every page charges the same total.
+type decodeBudget struct{ used int }
+
+// charge adds n decoded bytes to the document's total, reporting whether it still fits.
+func (b *decodeBudget) charge(n int) bool {
+	b.used += n
+	return b.used <= maxContentBytes
 }
 
 // check runs the three structural checks and the size bound on one stream.
@@ -363,7 +401,7 @@ func (g *pageStreamGuard) check(s pdf.Value, what streamSubject) error {
 	if err := checkStreamFilter(s, g.number, what); err != nil {
 		return err
 	}
-	decoded, err := decodedContent(s, g.number, what)
+	decoded, err := decodedContent(s, g.number, what, g.budget)
 	if err != nil {
 		return err
 	}
@@ -375,6 +413,11 @@ func (g *pageStreamGuard) check(s pdf.Value, what streamSubject) error {
 	// refusal for the wrong reason is what this test suite treats as a defect.
 	if g.decoded > maxPageContentBytes {
 		return contentTooLarge(g.number, what)
+	}
+	// The page bound above is about one page; this is about the whole document, so 200
+	// pages of individually-legal streams cannot add up to an unmetered amount of work.
+	if g.budget != nil && !g.budget.charge(len(decoded)) {
+		return documentTooLarge(g.number, what)
 	}
 	scan := scanStream(decoded)
 	if scan.openDelimiter {
@@ -402,7 +445,7 @@ func (g *pageStreamGuard) check(s pdf.Value, what streamSubject) error {
 // interprets nothing. The count is bounded because the dictionary is uploader-written: a
 // statement page uses one to three fonts, and sixteen leaves room for a decorative header
 // without letting a page multiply 1 MiB of decode per font.
-func guardFontStreams(page pdf.Page, number int) error {
+func guardFontStreams(page pdf.Page, number int, budget *decodeBudget) error {
 	names := page.Fonts()
 	if len(names) == 0 {
 		return nil
@@ -411,7 +454,7 @@ func guardFontStreams(page pdf.Page, number int) error {
 	if len(names) > maxPageFonts {
 		return tooManyFonts(number, len(names))
 	}
-	guard := pageStreamGuard{number: number}
+	guard := pageStreamGuard{number: number, budget: budget}
 	for _, name := range names {
 		// Font() reads the same dictionary Fonts() listed, so a name that vanished
 		// between the two calls resolves to a null value and is skipped.
@@ -461,13 +504,34 @@ func guardFontStreams(page pdf.Page, number int) error {
 //
 // The caller judges the size before the delimiters, because the returned slice is a
 // *prefix* once the cap is hit: see contentStreams.
-func decodedContent(s pdf.Value, number int, what streamSubject) ([]byte, error) {
+func decodedContent(s pdf.Value, number int, what streamSubject, budget *decodeBudget) ([]byte, error) {
 	r := s.Reader()
 	defer r.Close()
 	// capacity is the cap plus one, not the /Length: a bomb declares a small length and
 	// inflates to the bound.
+	//
+	// The read is capped by what the *document* has left, not by the page bound alone, so the
+	// last stream of an over-budget document costs the remainder rather than another full
+	// 1 MiB. Without this the bound stops the work only after the next stream has been read
+	// and thrown away — the same "bound applied after the work" mistake this file exists to
+	// correct, one level up (measured: 638 ms and 376 MB to refuse a 61 KB upload, against
+	// 12 ms and 6 MB with the remaining allowance as the cap).
+	limit := int64(maxPageContentBytes) + 1
+	if budget != nil {
+		// +1 rather than the exact remainder, because "over the budget by even one byte" is
+		// what makes the charge fail; asking for exactly the remainder would report a stream
+		// that hits the limit exactly as within it, and the next stream would pay.
+		if left := int64(maxContentBytes-budget.used) + 1; left < limit {
+			limit = left
+		}
+		if limit < 1 {
+			// The budget is already spent: one byte is enough to prove there is more to read,
+			// and it keeps the refusal to a single read rather than a whole stream.
+			limit = 1
+		}
+	}
 	buf := bytes.NewBuffer(make([]byte, 0, 4096))
-	if _, err := io.Copy(buf, io.LimitReader(r, maxPageContentBytes+1)); err != nil {
+	if _, err := io.Copy(buf, io.LimitReader(r, limit)); err != nil {
 		return nil, corruptedStream(number, what)
 	}
 	return buf.Bytes(), nil
@@ -819,6 +883,19 @@ func contentTooLarge(number int, what streamSubject) *IntegrityError {
 		Code: ProblemUnreadable,
 		Detail: fmt.Sprintf("Page %d of the PDF has more content than a statement page can hold in its %s (over %d bytes), so it was not read.",
 			number, what, maxPageContentBytes),
+	}}}
+}
+
+// documentTooLarge is the whole-document decode refusal. It names the document rather than a
+// page because no single page is at fault: every page was inside its own bound and their sum
+// was not. A real statement never reaches this — 200 pages of a dense statement decode to
+// about 1 MB, against a 64 MB allowance — so reaching it means the upload declared far more
+// text than the document can hold.
+func documentTooLarge(number int, what streamSubject) *IntegrityError {
+	return &IntegrityError{Institution: "westpac", Problems: []Problem{{
+		Code: ProblemUnreadable,
+		Detail: fmt.Sprintf("This PDF holds more text than a statement can contain (over %d MB by page %d, its %s), so it was not read.",
+			maxContentBytes>>20, number, what),
 	}}}
 }
 

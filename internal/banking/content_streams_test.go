@@ -515,7 +515,7 @@ func TestTheCommittedFixtureStillPassesEveryGuard(t *testing.T) {
 		}
 		for _, n := range leaves {
 			page := doc.r.Page(n)
-			streams, err := contentStreams(page, n)
+			streams, err := contentStreams(page, n, &decodeBudget{})
 			if err != nil {
 				t.Fatalf("%s: page %d was refused by the content guard: %v", f.name, n, err)
 			}
@@ -524,7 +524,7 @@ func TestTheCommittedFixtureStillPassesEveryGuard(t *testing.T) {
 			}
 			total := 0
 			for i, s := range streams {
-				decoded, err := decodedContent(s, n, contentStream)
+				decoded, err := decodedContent(s, n, contentStream, &decodeBudget{})
 				if err != nil {
 					t.Fatalf("%s: page %d stream %d was refused by the decode guard: %v", f.name, n, i, err)
 				}
@@ -539,6 +539,141 @@ func TestTheCommittedFixtureStillPassesEveryGuard(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestTheDocumentDecodeBudgetIsNotPerPage is the guard for the amplification the round-3
+// review measured: a per-page bound is not a document bound. A 61 KB upload declaring 200
+// pages of 16 fonts at ~0.8 MiB of /ToUnicode each decoded 165 MiB and allocated 1065 MB in
+// 2.0 s, while every page stayed inside its own 1 MiB allowance.
+//
+// The test builds that shape and requires the document to be refused by the *document*
+// budget, cheaply: under 300 ms and under 200 MB allocated on this machine, against the
+// 2.0 s / 1065 MB it cost when the budget was per page.
+func TestTheDocumentDecodeBudgetIsNotPerPage(t *testing.T) {
+	raw := fontBombPDF(200, 16, (1<<20)/16-700)
+
+	var m0, m1 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&m0)
+	start := time.Now()
+	_, err := Parse(raw)
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&m1)
+	allocMB := int64(m1.TotalAlloc-m0.TotalAlloc) >> 20
+
+	if err == nil {
+		t.Fatal("Parse() accepted a document whose pages multiply their decode work")
+	}
+	var ie *IntegrityError
+	if !errors.As(err, &ie) {
+		t.Fatalf("Parse() error = %v, want an IntegrityError", err)
+	}
+	if !strings.Contains(err.Error(), "more text than a statement can contain") {
+		t.Errorf("refused for the wrong reason, so the document budget is not what stopped it: %v", err)
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Errorf("refusing the document took %v; the budget must stop the work, not fund it", elapsed)
+	}
+	if allocMB > 200 {
+		t.Errorf("refusing the document allocated %d MB; the ceiling is 200 MB", allocMB)
+	}
+	t.Logf("refused %d bytes in %v allocating %d MB", len(raw), elapsed.Round(time.Millisecond), allocMB)
+}
+
+// TestADenseStatementStaysInsideTheDocumentBudget is the positive control for the budget: the
+// refusal above must not come at the price of a real document. A 200-page statement is the
+// largest a statement can be (maxPDFPages), and it decodes to about 0.9 MB against the 16 MB
+// allowance, so it must pass with a wide margin. If this test starts failing, the budget has
+// been tightened below what a real statement needs.
+func TestADenseStatementStaysInsideTheDocumentBudget(t *testing.T) {
+	raw := denseStatementPDF(200)
+	doc, err := openPDF(raw)
+	if err != nil {
+		t.Fatalf("openPDF() error = %v", err)
+	}
+	leaves, err := doc.pageLeaves()
+	if err != nil {
+		t.Fatalf("pageLeaves() error = %v", err)
+	}
+	budget := &decodeBudget{}
+	for _, n := range leaves {
+		page := doc.r.Page(n)
+		if _, err := contentStreams(page, n, budget); err != nil {
+			t.Fatalf("page %d of a 200-page statement was refused: %v", n, err)
+		}
+		if err := guardFontStreams(page, n, budget); err != nil {
+			t.Fatalf("page %d of a 200-page statement was refused: %v", n, err)
+		}
+	}
+	if budget.used == 0 {
+		t.Fatal("the budget saw no content, so this test proves nothing")
+	}
+	if budget.used > maxContentBytes/4 {
+		t.Errorf("a 200-page statement decodes to %d bytes, over a quarter of the %d-byte "+
+			"document allowance: the allowance is too tight for a real statement",
+			budget.used, maxContentBytes)
+	}
+	t.Logf("200-page statement decodes to %d bytes, %d%% of the %d-byte allowance",
+		budget.used, 100*budget.used/maxContentBytes, maxContentBytes)
+}
+
+// fontBombPDF builds a document whose pages each carry `fonts` fonts whose /ToUnicode
+// streams are one shared CMap object decoding to `per` bytes, so every page is inside the
+// per-page bound while the document as a whole is not. It is the shape the round-3 review
+// used to measure the amplification.
+func fontBombPDF(pages, fonts, per int) []byte {
+	cmap := "begincmap "
+	for i := 0; i < per/12; i++ {
+		cmap += "<00> <ff> "
+	}
+	cmap += "endcmap"
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	if _, err := zw.Write([]byte(cmap)); err != nil {
+		panic(err)
+	}
+	if err := zw.Close(); err != nil {
+		panic(err)
+	}
+	comp := zbuf.Bytes()
+
+	fontDict := "<< "
+	for i := 0; i < fonts; i++ {
+		fontDict += fmt.Sprintf("/F%d 4 0 R ", i)
+	}
+	fontDict += ">>"
+
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>", // 1
+		"",                                  // 2 pages node, filled below
+		fmt.Sprintf("<< /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream", len(comp), comp),    // 3 cmap
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /Identity-H /ToUnicode 3 0 R >>", // 4 font
+		contentStreamObject("BT /F0 7 Tf 72 700 Td (X) Tj ET"),                                          // 5 contents
+	}
+	var kids []string
+	for p := 0; p < pages; p++ {
+		objs = append(objs, fmt.Sprintf(
+			"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R /Resources << /Font %s >> >>",
+			fontDict))
+		kids = append(kids, fmt.Sprintf("%d 0 R", len(objs)))
+	}
+	objs[1] = fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), pages)
+
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objs)+1)
+	for i, o := range objs {
+		offsets[i+1] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n", len(objs)+1)
+	b.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objs); i++ {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	return b.Bytes()
 }
 
 // denseStatementPDF builds a statement-shaped document with `pages` pages of twenty
