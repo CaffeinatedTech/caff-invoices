@@ -67,13 +67,16 @@ type statementsPage struct {
 	// QuarantineID names the kept file after a refused import, so the discard action
 	// has a target.
 	QuarantineID string
-	// CSVNeedsBalances says the chosen file is a CSV, so the form shows the two
-	// confirmation fields ADR-008 requires.
+	// CSVNeedsBalances, UploadedName and UploadedFmt describe the file being imported.
+	//
+	// ponytail: the template does not currently render them — the two balance fields are
+	// always shown, marked "(CSV only)" — so they are carried rather than displayed. They
+	// used to cost a *second parse of the upload*, because the only way to know the format
+	// was to parse the file again; the format now comes from the parse that already
+	// happened (see renderStatementConfirm), so they are free.
 	CSVNeedsBalances bool
-	// UploadedName and UploadedFmt echo the file being imported when the confirmation
-	// step is shown.
-	UploadedName string
-	UploadedFmt  string
+	UploadedName     string
+	UploadedFmt      string
 	// ConfirmedOpening / ConfirmedClosing echo the typed balances on a refusal.
 	ConfirmedOpening string
 	ConfirmedClosing string
@@ -198,33 +201,33 @@ func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
 	// number is caught without parsing the file first.
 	opts, confirmErr := confirmedBalances(r)
 	if confirmErr != nil {
-		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, confirmErr.Error())
+		s.renderStatementConfirm(w, r, "", header.Filename, accountID, confirmErr.Error())
 		return
 	}
 
 	if accountID <= 0 {
-		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, "Choose the account this statement belongs to.")
+		s.renderStatementConfirm(w, r, "", header.Filename, accountID, "Choose the account this statement belongs to.")
 		return
 	}
 
 	st, err := banking.Parse(raw)
 	if err != nil {
-		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, err.Error())
+		s.renderStatementConfirm(w, r, "", header.Filename, accountID, err.Error())
 		return
 	}
 	// A CSV must have the two confirmed numbers; a PDF must not be asked for them.
 	if st.Format == banking.FormatCSV && !balancesProvided(r) {
-		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, "")
+		s.renderStatementConfirm(w, r, st.Format, header.Filename, accountID, "")
 		return
 	}
 
 	if verr := st.Verify(opts); verr != nil {
 		var ie *banking.IntegrityError
 		if errors.As(verr, &ie) {
-			s.quarantineAndExplain(w, r, raw, header.Filename, accountID, ie)
+			s.quarantineAndExplain(w, r, raw, st.Format, header.Filename, accountID, ie)
 			return
 		}
-		s.renderStatementConfirm(w, r, raw, header.Filename, accountID, verr.Error())
+		s.renderStatementConfirm(w, r, st.Format, header.Filename, accountID, verr.Error())
 		return
 	}
 
@@ -256,7 +259,7 @@ func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var ve *store.ValidationError
 		if errors.As(err, &ve) {
-			s.renderStatementConfirm(w, r, raw, header.Filename, accountID, ve.Message)
+			s.renderStatementConfirm(w, r, st.Format, header.Filename, accountID, ve.Message)
 			return
 		}
 		s.logger.ErrorContext(r.Context(), "import statement", "err", err)
@@ -285,7 +288,7 @@ func (s *Server) handleStatementUpload(w http.ResponseWriter, r *http.Request) {
 // The file is written under an opaque, generated name — never the uploaded filename,
 // which is attacker-controlled. It is kept only so the owner can inspect or retry the
 // parse; the discard action removes it (F7.9).
-func (s *Server) quarantineAndExplain(w http.ResponseWriter, r *http.Request, raw []byte, fileName string, accountID int64, ie *banking.IntegrityError) {
+func (s *Server) quarantineAndExplain(w http.ResponseWriter, r *http.Request, raw []byte, format banking.Format, fileName string, accountID int64, ie *banking.IntegrityError) {
 	keepName, err := s.writeQuarantine(raw, fileName, ie)
 	if err != nil {
 		// A quarantine that cannot be written must not turn a parse refusal into a 500;
@@ -293,7 +296,7 @@ func (s *Server) quarantineAndExplain(w http.ResponseWriter, r *http.Request, ra
 		s.logger.WarnContext(r.Context(), "keep a quarantined statement", "err", err)
 	}
 
-	model := s.statementConfirmModel(r, raw, fileName, accountID, "")
+	model := s.statementConfirmModel(r, format, fileName, accountID, "")
 	model.Error = "This statement was not imported: it did not prove itself complete."
 	for _, p := range ie.Problems {
 		model.Problems = append(model.Problems, p.Detail)
@@ -365,26 +368,31 @@ func (s *Server) handleStatementDiscard(w http.ResponseWriter, r *http.Request) 
 
 // renderStatementConfirm re-renders the screen with a message, e.g. a missing
 // confirmed balance or a chosen account.
-func (s *Server) renderStatementConfirm(w http.ResponseWriter, r *http.Request, raw []byte, fileName string, accountID int64, errMsg string) {
-	model := s.statementConfirmModel(r, raw, fileName, accountID, errMsg)
+//
+// format is the format the parser detected, or "" when the file has not been parsed (or
+// could not be): the screen then simply does not claim to know what it is. It is passed
+// in rather than re-derived, because re-deriving it means parsing the upload a second
+// time — on a refused document that doubles what a refusal costs, and before the content
+// guard existed it doubled the leaked work too.
+func (s *Server) renderStatementConfirm(w http.ResponseWriter, r *http.Request, format banking.Format, fileName string, accountID int64, errMsg string) {
+	model := s.statementConfirmModel(r, format, fileName, accountID, errMsg)
 	s.renderPage(w, r, "statements.html", http.StatusUnprocessableEntity, model)
 }
 
 // statementConfirmModel builds the screen with the state needed to finish a CSV import.
-func (s *Server) statementConfirmModel(r *http.Request, raw []byte, fileName string, accountID int64, errMsg string) statementsPage {
+// It never parses the upload: see renderStatementConfirm.
+func (s *Server) statementConfirmModel(r *http.Request, format banking.Format, fileName string, accountID int64, errMsg string) statementsPage {
 	accounts, _ := store.ListBankAccounts(r.Context(), s.st.DB())
 	model := statementsPage{
 		page:            s.shell(r, "Bank statements"),
 		Accounts:        accountOptions(accounts, accountID),
 		SelectedAccount: accountID,
 		UploadedName:    filepath.Base(fileName),
+		UploadedFmt:     strings.ToUpper(string(format)),
 		Error:           errMsg,
 	}
 	// Tell the form it is looking at a CSV so the two balance fields appear.
-	if st, err := banking.Parse(raw); err == nil {
-		model.UploadedFmt = strings.ToUpper(string(st.Format))
-		model.CSVNeedsBalances = st.Format == banking.FormatCSV
-	}
+	model.CSVNeedsBalances = format == banking.FormatCSV
 	return model
 }
 

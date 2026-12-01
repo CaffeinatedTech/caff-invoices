@@ -25,6 +25,7 @@ package banking
 // em is an em in any scale.
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"slices"
@@ -53,11 +54,18 @@ const (
 	// the wire size, is the amplifier.
 	//
 	// 1 MiB cannot refuse a real statement page. The committed synthetic statement's three
-	// content streams are 3,954, 2,396 and 5,510 bytes *undecoded*; the real eStatement is
-	// the same order; and a page dense enough to reach maxPageGlyphs (10,000 text runs)
-	// needs roughly 30 bytes of operators per run, about 300 KiB. A page whose content
-	// exceeds 1 MiB therefore cannot be inside the glyph bound, so refusing it here costs
-	// nothing legitimate and the two bounds agree instead of disagreeing.
+	// content streams are 3,954, 2,396 and 5,510 bytes *decoded*; a 40-page / 800-row
+	// synthetic statement is 4,765 bytes of content per page; and the real eStatement is the
+	// same order. A page dense enough to reach maxPageGlyphs (10,000 text runs) costs 53–91
+	// bytes of operators per run in statement shape — measured on the fixture writer's
+	// minimal per-run form (53 B) and on a full `q … cm BT … Tm … Tj ET Q` form with a
+	// description-length string (91 B) — so 10,000 runs is 0.52–0.87 MiB. The two bounds
+	// therefore do *not* agree: the 1 MiB bound binds first, above roughly 11,500–19,800
+	// runs. That is fine, and it is why the constant does not change: a real statement page
+	// is 2.4–5.5 KB of content, so 1 MiB is 190–400× headroom, and a page that exceeds it is
+	// not a statement whatever its run count. Refusing it here costs nothing legitimate.
+	// (docs/reviews/M14-review.md F3: the previous version of this comment claimed the two
+	// bounds agree at ~300 KiB, i.e. ~30 B per run, which is 2–3× below the measurement.)
 	maxPageContentBytes = 1 << 20
 )
 
@@ -217,6 +225,16 @@ func glyphRows(page pdf.Page, number int) ([]textRow, error) {
 // contentStreams returns the streams a page's /Contents names, having refused anything
 // the geometry layer cannot read safely.
 //
+// It is the first of four lines between an upload and an unbounded loop in the library,
+// and it applies the first three; the fourth is the page walk's deadline in westpac_pdf.go.
+// In order:
+//
+//  1. the *shape* of /Contents — must be a stream or a non-empty array of streams;
+//  2. the *filter* — must be one the library implements, or it panics;
+//  3. the *stream itself* — must decode cleanly (corruptedContent) and must not leave a
+//     delimiter open (malformedContent), because either one strands the lexer;
+//  4. the *deadline* — maxParseTime, the net under the other three.
+//
 // A statement page names one stream, or an array of streams, and nothing else. Every
 // other shape is untrusted structure rather than a document, and the library mishandles
 // all of them: page.go:760 acknowledges one endless-loop variant of /Contents (an array
@@ -276,7 +294,10 @@ func contentStreams(page pdf.Page, number int) ([]pdf.Value, error) {
 	//
 	// The alternative, refusing on the declared /Length, would refuse nothing that matters
 	// (a bomb declares a small length) and would refuse real pages whose /Length is written
-	// a few bytes short, which the library itself tolerates.
+	// a few bytes pessimistic, which the library itself tolerates.
+	//
+	// This one decode is also where the two ways a stream can strand the library are caught,
+	// and that is the more important half: see decodedContent and unbalancedDelimiter.
 	total := 0
 	for _, s := range streams {
 		if s.Kind() != pdf.Stream {
@@ -285,26 +306,167 @@ func contentStreams(page pdf.Page, number int) ([]pdf.Value, error) {
 		if err := checkContentFilter(s, number); err != nil {
 			return nil, err
 		}
-		total += decodedContentBytes(s)
+		decoded, err := decodedContent(s, number)
+		if err != nil {
+			return nil, err
+		}
+		total += len(decoded)
+		// The size is judged before the delimiters, and deliberately: decodedContent stops
+		// at the cap, so a stream over the bound is one we have only seen a prefix of, and a
+		// prefix that ends mid-string is not evidence that the document is unbalanced. Calling
+		// it malformed would be a false accusation about bytes we chose to throw away — and a
+		// refusal for the wrong reason is what this test suite treats as a defect.
 		if total > maxPageContentBytes {
 			return nil, contentTooLarge(number)
+		}
+		if unbalancedDelimiter(decoded) {
+			return nil, malformedContent(number)
 		}
 	}
 	return streams, nil
 }
 
-// decodedContentBytes counts a content stream's decoded bytes, stopping at
-// maxPageContentBytes+1 so a bomb costs one capped inflate instead of an unbounded one.
+// decodedContent returns a content stream's decoded bytes, stopping at
+// maxPageContentBytes+1 so a bomb costs one capped inflate instead of an unbounded one,
+// and refuses the stream if it does not decode.
 //
-// Read errors are ignored on purpose: this is a measurement, and the decode that matters
-// happens in the library immediately afterwards, where a broken stream is either a
-// refusal (a recovered panic) or simply produces no text. Failing here would refuse a
-// page whose /Length is a few bytes pessimistic, which real documents are.
-func decodedContentBytes(s pdf.Value) int {
+// A decode error has three possible consequences in the library, not two, and the third
+// is why this returned no error before (docs/reviews/M14-review.md P-F1 residual):
+//
+//  1. a panic, which Parse recovers into a refusal — the shape checkContentFilter relies
+//     on;
+//  2. a stream that decodes to nothing useful, which produces no text; or
+//  3. an *unbounded loop*. The library's lexer sets its eof flag only on io.EOF; a
+//     truncated zlib stream returns io.ErrUnexpectedEOF, which is not io.EOF, so eof is
+//     never set, readToken treats the read error as a newline and Interpret fabricates
+//     tokens for ever. Nothing panics, so the recover never sees it, and no bound in this
+//     package is reached because Content() never returns. Measured at 70777f6: a 635-byte
+//     upload whose /Length was one byte short ran for ever (5.0 s, 1.5 GB allocated,
+//     then abandoned by the page-walk deadline) and leaked a spinning goroutine per
+//     attempt; the same document with an honest /Length was refused in 0.3 ms.
+//
+// So the error is the whole point of the decode, not a by-product of the measurement.
+// It is safe to judge the stream by *our* decode because the library's own decode is the
+// same bytes through the same filters on the same Value — there is nothing left that
+// could turn a clean decode here into a failing one there.
+//
+// io.Copy never returns io.EOF — it treats it as the end of a clean copy — so any non-nil
+// error here means the stream is genuinely broken, not merely ended.
+//
+// The bytes are returned rather than discarded because a clean decode is not by itself
+// enough: unbalancedDelimiter judges the operators, which is the other half of the class.
+// Holding one page's content costs at most maxPageContentBytes (1 MiB); measured, a
+// two-page statement retains 3.9 KB at a time and a 40-page / 800-row document peaks at
+// 4.8 KB, so the memory is a rounding error next to the library's own glyph list.
+//
+// The caller judges the size before the delimiters, because the returned slice is a
+// *prefix* once the cap is hit: see contentStreams.
+func decodedContent(s pdf.Value, number int) ([]byte, error) {
 	r := s.Reader()
 	defer r.Close()
-	n, _ := io.Copy(io.Discard, io.LimitReader(r, maxPageContentBytes+1))
-	return int(n)
+	// capacity is the cap plus one, not the /Length: a bomb declares a small length and
+	// inflates to the bound.
+	buf := bytes.NewBuffer(make([]byte, 0, 4096))
+	if _, err := io.Copy(buf, io.LimitReader(r, maxPageContentBytes+1)); err != nil {
+		return nil, corruptedContent(number)
+	}
+	return buf.Bytes(), nil
+}
+
+// unbalancedDelimiter reports whether a decoded content stream leaves a delimiter open:
+// a `(` literal string, a `<` hex string, a `<<` dictionary or a `[` array with no match
+// before the end of the stream.
+//
+// Why this exists. The truncation fix above catches a stream that does not decode, but the
+// library has a *second* way into the same endless loop and it needs a stream that decodes
+// perfectly: readLiteralString, readHexString, readName and readByte all loop calling
+// readByte(), which returns '\n' for ever once reload() has failed. Any construct whose
+// terminator never arrives therefore spins on fabricated newlines, and Interpret's
+// `tok == io.EOF` break is unreachable because the buffer never reports EOF. Measured on a
+// 544-byte document whose whole content stream is `(`: no return in 3 s, and through the
+// real parser the page-walk deadline fires at 5.0 s having allocated 1.79 GB, leaving a
+// goroutine still allocating 448 MB per 500 ms after the handler returned. A stray *close*
+// delimiter (`) (`), an unterminated hex string (`<41`), dict (`<< /A 1`) and array
+// (`[1 2`) all hang the same way, and all 8 shapes hang with the stream deflated, so the
+// decode check cannot see them.
+//
+// Why it is safe to be the judge. This is a second, private lexer, so it is written to fail
+// only in the direction that is already broken: it refuses on a *definite* imbalance of the
+// four constructs whose unterminated form loops, and everything it does not fully
+// understand — braces, comments, name tokens, operators, anything else — it ignores. An
+// exotic construct it misreads leaves the document reaching the deadline net, which is
+// exactly what shipped before; it cannot refuse a document on a guess. Backslash escapes
+// inside a literal string are honoured (a `\)` does not close it) and `%` comments are
+// skipped, because both appear in real content streams.
+//
+// ponytail: this scanner can disagree with the library on a construct neither anticipated,
+// and the failure mode is a refused statement import — safe for the data (nothing is
+// written, F7.3) and visible to the owner with a page number, but an import they have to
+// work around. The ceiling is that we are modelling the library's lexer instead of owning
+// it. The upgrade path is to stop calling Content() altogether and read only the text
+// operators this parser needs (`BT`/`ET`, `Tf`, `Td`/`Tm`, `Tj`/`TJ`), which would delete
+// both the dependence on the library's recovery behaviour and this scanner with it.
+func unbalancedDelimiter(b []byte) bool {
+	var (
+		literal int // depth of `(` nesting
+		hex     bool
+		dict    int
+		array   int
+	)
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if literal > 0 {
+			switch c {
+			case '\\':
+				// A backslash escapes the next byte, so `\)` is content, not a close.
+				// An escape at the very end is itself suspicious, but it cannot be told
+				// apart from a `\` that the lexer would also swallow, so it is left to the
+				// deadline rather than guessed at here.
+				i++
+			case '(':
+				literal++
+			case ')':
+				literal--
+			}
+			continue
+		}
+		if hex {
+			if c == '>' {
+				hex = false
+			}
+			continue
+		}
+		switch c {
+		case '%':
+			// A comment runs to end of line, and a `(` inside one is not a delimiter.
+			for i < len(b) && b[i] != '\n' && b[i] != '\r' {
+				i++
+			}
+		case '(':
+			literal = 1
+		case '<':
+			if i+1 < len(b) && b[i+1] == '<' {
+				dict++
+				i++
+			} else {
+				hex = true
+			}
+		case '>':
+			if i+1 < len(b) && b[i+1] == '>' {
+				if dict > 0 {
+					dict--
+				}
+				i++
+			}
+		case '[':
+			array++
+		case ']':
+			if array > 0 {
+				array--
+			}
+		}
+	}
+	return literal > 0 || hex || dict > 0 || array > 0
 }
 
 // checkContentFilter refuses a content stream the library would panic on.
@@ -345,7 +507,7 @@ func checkFilterName(name string, number int) error {
 	return unsupportedContentFilter(number, "/"+name)
 }
 
-// The three refusals below are the whole vocabulary a page's structure can produce.
+// The five refusals below are the whole vocabulary a page's structure can produce.
 func notATextStream(number int) *IntegrityError {
 	return &IntegrityError{Institution: "westpac", Problems: []Problem{{
 		Code:   ProblemUnreadable,
@@ -364,6 +526,27 @@ func unsupportedContentFilter(number int, filter string) *IntegrityError {
 	return &IntegrityError{Institution: "westpac", Problems: []Problem{{
 		Code:   ProblemUnreadable,
 		Detail: fmt.Sprintf("Page %d of the PDF compresses its content with %s, which this parser does not read.", number, filter),
+	}}}
+}
+
+// corruptedContent refuses a content stream that does not decode cleanly — a truncated
+// download of a real statement, a half-written file, or a byte flipped in transit. The
+// owner sees a sentence that tells them to fetch the statement again rather than a retry
+// that will fail the same way.
+func corruptedContent(number int) *IntegrityError {
+	return &IntegrityError{Institution: "westpac", Problems: []Problem{{
+		Code:   ProblemUnreadable,
+		Detail: fmt.Sprintf("Page %d of the PDF is damaged: its content stops part-way through, so its transactions cannot be read. Download the statement again and retry.", number),
+	}}}
+}
+
+// malformedContent refuses a content stream whose operators are unbalanced: a string,
+// dictionary or array that is opened and never closed. It is the shape that decodes
+// cleanly and then strands the library's lexer, so it is refused before Content().
+func malformedContent(number int) *IntegrityError {
+	return &IntegrityError{Institution: "westpac", Problems: []Problem{{
+		Code:   ProblemUnreadable,
+		Detail: fmt.Sprintf("Page %d of the PDF is malformed: part of its content is opened and never closed, so its transactions cannot be read. Download the statement again and retry.", number),
 	}}}
 }
 

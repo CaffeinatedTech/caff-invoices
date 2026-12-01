@@ -9,12 +9,14 @@ package web
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -397,5 +399,171 @@ func TestACyclicContentsUploadIsRefusedFast(t *testing.T) {
 	}
 	if rows := env.listQuarantine(); len(rows) != 0 {
 		t.Errorf("a structurally malformed PDF was quarantined (%d files); it is not a statement to re-read", len(rows))
+	}
+}
+
+// truncatedStatementPDF builds a small PDF whose content stream is a real deflate stream cut
+// in half — the shape a genuinely truncated download produces, and the shape that hung the
+// parser before the P-F1 residual fix.
+//
+// It is deflated on purpose. A *plain* content stream with a short /Length only loses a few
+// operators, which is harmless and parses (measured: the fixture writer's uncompressed stream
+// with /Length one byte short still imports). The defect needs a stream that fails to
+// *decode*, so the fixture has to be compressed.
+func truncatedStatementPDF(t *testing.T) []byte {
+	t.Helper()
+
+	var deflated bytes.Buffer
+	zw := zlib.NewWriter(&deflated)
+	if _, err := zw.Write([]byte(statementOperators)); err != nil {
+		t.Fatalf("deflate the content stream: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close the deflate stream: %v", err)
+	}
+	half := deflated.Bytes()[:deflated.Len()/2]
+
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>",
+		fmt.Sprintf("<< /Filter /FlateDecode /Length %d >>\nstream\n%s\nendstream", len(half), half),
+	}
+
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objs)+1)
+	for i, o := range objs {
+		offsets[i+1] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n", len(objs)+1)
+	b.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objs); i++ {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	return b.Bytes()
+}
+
+// statementOperators is a plausible page of statement content. It never has to parse as a
+// statement — the document is refused before its operators are interpreted — but it is
+// deflated, so it needs to look like the thing a bank would send rather than like a bomb.
+const statementOperators = `BT /F1 8 Tf 40 758 Td (DATE) Tj 105 0 Td (TRANSACTION DESCRIPTION) Tj ET
+BT /F1 8 Tf 40 747 Td (01/08/26) Tj 105 0 Td (EFTPOS BUNNINGS 4021 PENRITH) Tj ET
+BT /F1 8 Tf 40 736 Td (03/08/26) Tj 105 0 Td (DEPOSIT ONLINE 2290481) Tj ET
+BT /F1 8 Tf 40 725 Td (06/08/26) Tj 105 0 Td (WITHDRAWAL ONLINE 1182734) Tj ET
+`
+
+// TestATruncatedStreamUploadIsRefusedFast is the P-F1 residual at the layer an attacker
+// reaches, and it asserts the four things the review measured as broken: the response
+// arrives, it arrives in milliseconds rather than at the 10-second deadline, nothing is
+// written, and no goroutine is left spinning.
+//
+// Before the fix this request took 10.004 s and added two goroutines: the parser hung on the
+// truncated stream, and the refusal path then parsed the same upload a second time to learn
+// its format, doubling both.
+func TestATruncatedStreamUploadIsRefusedFast(t *testing.T) {
+	env, cookies, acct := loggedInEnv(t)
+	env.cfg.DataDir = t.TempDir()
+	raw := truncatedStatementPDF(t)
+	if len(raw) > 64<<10 {
+		t.Fatalf("the fixture is %d bytes; it is meant to be a small upload", len(raw))
+	}
+
+	before := runtime.NumGoroutine()
+	type result struct{ rec *httptest.ResponseRecorder }
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		done <- result{rec: env.uploadStatement(cookies, "truncated.pdf", raw,
+			map[string]string{"account": strconv.FormatInt(acct, 10)})}
+	}()
+
+	var rec *httptest.ResponseRecorder
+	select {
+	case r := <-done:
+		rec = r.rec
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the upload handler was still running after 10s on a %d-byte truncated document: the P-F1 residual is back", len(raw))
+	}
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 for a truncated content stream (body: %s)", rec.Code, rec.Body.String())
+	}
+	// Generous against the measured ~10 ms (hundreds of µs of parse, plus the store read the
+	// confirmation screen does), and far below the 5 s parse deadline the unfixed path hit
+	// twice. A regression cannot pass this by being merely slow.
+	if elapsed > time.Second {
+		t.Errorf("refusing the truncated upload took %v; it must be refused before the library reads it", elapsed)
+	}
+	if n := countBankTransactions(t, env, acct); n != 0 {
+		t.Fatalf("%d transactions written by a refused import; want 0", n)
+	}
+	if rows := env.listQuarantine(); len(rows) != 0 {
+		t.Errorf("a truncated PDF was quarantined (%d files); a stream that stops early is not a statement to re-read", len(rows))
+	}
+
+	// A parse that ran to completion on its own goroutine should leave nothing behind. The
+	// settle is deliberate: the handler's own goroutine may not have been reaped yet, and
+	// this checks for a *leaked* one rather than a race.
+	time.Sleep(50 * time.Millisecond)
+	if after := runtime.NumGoroutine(); after > before {
+		t.Errorf("goroutines went %d -> %d after a refused upload: a spinning parse was left behind", before, after)
+	}
+	t.Logf("refused the %d-byte truncated upload in %v, goroutines %d -> %d", len(raw), elapsed, before, runtime.NumGoroutine())
+}
+
+// TestTheRefusalScreenIsBuiltWithoutTheUpload pins the second half of the P-F1 residual:
+// the confirmation screen used to re-parse the upload purely to learn its format, which
+// doubled the cost of every refusal (measured on a 40-page/800-row statement: 73–86 ms with
+// the second parse, 44–49 ms without) and, while the parser could still hang, doubled the
+// leaked work.
+//
+// The pin is structural rather than a timing threshold, because a threshold would be flaky
+// and would not say *why*. statementConfirmModel is not given the document at all — only the
+// format the one real parse produced — so re-introducing a second parse is not a one-line
+// change that this test happens to catch, it is a signature change it refuses to compile.
+// The assertions below then check the format is genuinely threaded through: if the value were
+// dropped on the floor they fail.
+func TestTheRefusalScreenIsBuiltWithoutTheUpload(t *testing.T) {
+	env, cookies, _ := loggedInEnv(t)
+	req := httptest.NewRequest(http.MethodGet, "/statements", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+
+	for _, tc := range []struct {
+		name            string
+		format          banking.Format
+		wantFmt         string
+		wantCSVBalances bool
+	}{
+		{name: "a CSV", format: banking.FormatCSV, wantFmt: "CSV", wantCSVBalances: true},
+		{name: "a PDF", format: banking.FormatPDF, wantFmt: "PDF", wantCSVBalances: false},
+		{
+			// The refusal path: the parse failed, so the format is unknown. The screen must
+			// still render, and must not claim to know what the file was.
+			name: "an unknown format", format: "", wantFmt: "", wantCSVBalances: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := env.statementConfirmModel(req, tc.format, "oct-statement.bin", 0, "This statement was not imported.")
+			if model.UploadedFmt != tc.wantFmt {
+				t.Errorf("UploadedFmt = %q, want %q", model.UploadedFmt, tc.wantFmt)
+			}
+			if model.CSVNeedsBalances != tc.wantCSVBalances {
+				t.Errorf("CSVNeedsBalances = %v, want %v", model.CSVNeedsBalances, tc.wantCSVBalances)
+			}
+			if model.UploadedName != "oct-statement.bin" {
+				t.Errorf("UploadedName = %q, want the base name of the upload", model.UploadedName)
+			}
+			if model.Error == "" {
+				t.Error("the model lost its error message")
+			}
+		})
 	}
 }
