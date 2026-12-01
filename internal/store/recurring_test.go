@@ -1217,6 +1217,96 @@ func invoiceDetailGST(t *testing.T, dollars int64) money.Cents {
 	return money.GSTOfInclusive(money.FromDollars(dollars))
 }
 
+// countingSequencer wraps the real SQL sequencer and records every value it hands out, so a
+// test can prove a claim was actually made — and that a rolled-back draw handed the next
+// attempt the same value. A test that only asserts "the retry succeeded" cannot tell a
+// released claim from a claim that was never taken, which is how the manual-path version of
+// this test passed with the release deleted (M14 review, M-F2).
+type countingSequencer struct {
+	inner invoice.Sequencer
+
+	mu    sync.Mutex
+	drawn []int64
+}
+
+func (c *countingSequencer) NextSeq(ctx context.Context) (int64, error) {
+	seq, err := c.inner.NextSeq(ctx)
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.drawn = append(c.drawn, seq)
+	return seq, nil
+}
+
+// draws returns the values handed out so far, oldest first.
+func (c *countingSequencer) draws() []int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]int64(nil), c.drawn...)
+}
+
+// newCountingAllocator builds the production allocator over a sequencer that records what it
+// drew, so a rollback test can assert both halves of the invariant: the number *was* drawn
+// before the failure, and the claim on it was given back afterwards.
+func newCountingAllocator(t *testing.T, db *sql.DB) (*invoice.Allocator, *countingSequencer) {
+	t.Helper()
+	seq := &countingSequencer{inner: invoiceSequencer{ex: db}}
+	alloc, err := invoice.NewAllocator(seq, invoice.NumberLayout)
+	if err != nil {
+		t.Fatalf("NewAllocator() error = %v", err)
+	}
+	return alloc, seq
+}
+
+// requireNoHeldClaims fails if the allocator is still holding an in-memory number claim after
+// a transaction rolled back. That state is the outage: the counter rolled back with the
+// transaction, so every retry re-draws the same value and record refuses it, and the one
+// operation this design exists to protect stops working until the process restarts (M14 B3).
+func requireNoHeldClaims(t *testing.T, alloc *invoice.Allocator, when string) {
+	t.Helper()
+	if n := alloc.Issued(); n != 0 {
+		t.Fatalf("the allocator still holds %d number claim(s) %s, so every retry re-draws the "+
+			"rolled-back value and is refused: issuance is wedged until the process restarts (M14 B3)",
+			n, when)
+	}
+}
+
+// refuseThePostDrawUpdate installs a trigger that makes the UPDATE which stamps an invoice's
+// number fail, and returns the function that removes it again. The UPDATE runs *after* the
+// allocator has drawn and claimed its number, so this is the shape the release exists for: a
+// failure between the draw and the commit. A cancelled context cannot stand in for it — inTx
+// fails reserving a connection before fn runs, so no number is ever drawn and there is no
+// claim to leak (M14 review, M-F2).
+//
+// The returned drop is registered as a cleanup and is idempotent, so a test that fails between
+// installing and dropping still leaves a usable database behind for the rest of its own body.
+func refuseThePostDrawUpdate(t *testing.T, db *sql.DB) (drop func()) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER test_refuse_post_draw_update
+		BEFORE UPDATE OF number ON invoices
+		BEGIN
+			SELECT RAISE(ABORT, 'the test refused the post-draw UPDATE');
+		END`); err != nil {
+		t.Fatalf("install the post-draw trigger: %v", err)
+	}
+	dropped := false
+	drop = func() {
+		t.Helper()
+		if dropped {
+			return
+		}
+		dropped = true
+		if _, err := db.ExecContext(ctx, `DROP TRIGGER test_refuse_post_draw_update`); err != nil {
+			t.Fatalf("drop the post-draw trigger: %v", err)
+		}
+	}
+	t.Cleanup(drop)
+	return drop
+}
+
 // TestARolledBackGenerationDoesNotPoisonTheSequence is M14's B3.
 //
 // The allocator is a process-lifetime object: it remembers every number it has handed out, and
@@ -1237,7 +1327,7 @@ func TestARolledBackGenerationDoesNotPoisonTheSequence(t *testing.T) {
 	tmpl := newTemplate(t, db, cust, now)
 
 	// One allocator for the whole scenario, as in production.
-	alloc := newAllocator(t, db)
+	alloc, seq := newCountingAllocator(t, db)
 
 	// First attempt: the send seam fails after the number is drawn, so the transaction
 	// rolls back and the counter returns to where it was.
@@ -1245,6 +1335,11 @@ func TestARolledBackGenerationDoesNotPoisonTheSequence(t *testing.T) {
 		&fakeSender{err: errors.New("the queue is unavailable")}, (&fakeRenderer{}).render, false); err == nil {
 		t.Fatal("the first generation should have failed")
 	}
+	if draws := seq.draws(); len(draws) != 1 {
+		t.Fatalf("the failed generation drew %d numbers (%v), want exactly 1: the failure has to "+
+			"happen after the draw, or there is no claim to give back", len(draws), draws)
+	}
+	requireNoHeldClaims(t, alloc, "after a generation that rolled back")
 
 	// Second attempt, same process, same allocator, transient fault gone.
 	res, err := GenerateDueTemplate(ctx, db, alloc, tmpl, now, &fakeSender{}, (&fakeRenderer{}).render, false)
@@ -1255,10 +1350,24 @@ func TestARolledBackGenerationDoesNotPoisonTheSequence(t *testing.T) {
 	if !res.Generated || res.Number == "" {
 		t.Fatalf("the retry generated nothing (%+v); the period is now permanently un-invoiceable", res)
 	}
+	// The rollback un-drew the counter, so the retry re-draws the same value — which is only
+	// possible because the claim on it was given back.
+	draws := seq.draws()
+	if len(draws) != 2 || draws[0] != draws[1] {
+		t.Errorf("draws = %v, want the same value drawn by both attempts", draws)
+	}
+	if got := alloc.Issued(); got != 1 {
+		t.Errorf("after one successful generation the allocator holds %d claims, want 1", got)
+	}
 }
 
 // TestARolledBackIssueDoesNotPoisonTheSequence is the same defect on the manual path, where it
 // is worse: an owner pressing Issue on a draft has no way to know a restart would fix it.
+//
+// The failure is forced with a trigger on the UPDATE that stamps the number, because the
+// rollback has to happen *after* Allocate has drawn and claimed. The version of this test that
+// provoked it with a cancelled context never reached the draw at all, so deleting the
+// releaseOnFailure() call from Issue left it — and the whole suite — green (M14 M-F2).
 func TestARolledBackIssueDoesNotPoisonTheSequence(t *testing.T) {
 	db := storeDB(t)
 	ctx := context.Background()
@@ -1276,19 +1385,34 @@ func TestARolledBackIssueDoesNotPoisonTheSequence(t *testing.T) {
 		t.Fatalf("CreateDraft() error = %v", err)
 	}
 
-	alloc := newAllocator(t, db)
+	// One allocator for the whole scenario, as in production (serve builds it once at startup).
+	alloc, seq := newCountingAllocator(t, db)
 
-	// A failure after the draw: the invoice's own row is fine, so provoke the rollback with a
-	// cancelled context, which is a real shape — a browser that gave up, or a shutdown.
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
-	if _, err := Issue(cancelled, db, alloc, id); err == nil {
-		t.Fatal("Issue() with a cancelled context succeeded; the test needs a rollback after the draw")
+	// A failure after the draw: the invoice's own row is fine, but the statement that stamps
+	// its number is refused, so the transaction rolls back with the claim already taken.
+	allow := refuseThePostDrawUpdate(t, db)
+	if _, err := Issue(ctx, db, alloc, id); err == nil {
+		t.Fatal("Issue() succeeded while the post-draw UPDATE was refused; the test needs a " +
+			"failure after the draw")
 	}
+	allow()
+	if draws := seq.draws(); len(draws) != 1 {
+		t.Fatalf("the failed issue drew %d numbers (%v), want exactly 1: the failure has to "+
+			"happen after NextSeq returns, or there is no claim to give back", len(draws), draws)
+	}
+	// The strong assertion: the claim itself is gone, not merely "a retry happened to work".
+	requireNoHeldClaims(t, alloc, "after a rolled-back issue")
 
 	if _, err := Issue(ctx, db, alloc, id); err != nil {
 		t.Fatalf("a retry after one rolled-back issue failed, so no invoice can be issued until "+
 			"the process restarts: %v", err)
+	}
+	draws := seq.draws()
+	if len(draws) != 2 || draws[0] != draws[1] {
+		t.Errorf("draws = %v, want the same value drawn by both attempts", draws)
+	}
+	if got := alloc.Issued(); got != 1 {
+		t.Errorf("after one successful issue the allocator holds %d claims, want 1", got)
 	}
 }
 

@@ -107,14 +107,27 @@ func NewAllocator(sequencer Sequencer, template string) (*Allocator, error) {
 // database error into a restart-only outage of the one operation this whole design exists to
 // protect.
 //
-// So the caller takes the claim and gives it back on the failure path:
+// So the caller takes the claim and gives it back on the failure path. Two shapes are legal;
+// both call sites in internal/store use the second, because the release can then be handed back
+// from the same accumulator whether the failure is before or inside the transaction:
 //
 //	num, release, err := alloc.Allocate(ctx, date, false)
 //	if err != nil { return err }
-//	defer func() { if !committed { release() } }()
+//	defer func() { if !committed { release() } }()   // the deferred flag form
+//
+//	var releaseOnFailure func()                      // the accumulator form, in use
+//	num, release, err := alloc.Allocate(ctx, date, false)
+//	if err != nil { return err }
+//	releaseOnFailure = release
+//	// ... on any failure from here: releaseOnFailure()
 //
 // On the success path the release is not called and the claim stands for the life of the
 // process, which is what catches a regressing sequencer.
+//
+// Either way the release must follow a failure *after* NextSeq has returned. A failure that
+// stops the call reaching the draw (a cancelled context reserving a connection, say) leaves no
+// claim to leak, so it proves nothing about this invariant — the M14 review's M-F2, where a
+// test built on exactly that failure stayed green with the release removed.
 func (a *Allocator) Allocate(ctx context.Context, issueDate time.Time, recurring bool) (Number, func(), error) {
 	seq, err := a.sequencer.NextSeq(ctx)
 	if err != nil {
