@@ -3905,3 +3905,73 @@ into the email body, not just into a column.
   PDF it was issued with (F9.1). Its PO is empty, so re-rendering it produces the same page
   with a newer generator version — which the store treats as a new document version, as it
   should.
+
+## 2026-12-01 — the M14 adversarial review: BLOCKED, on three blockers and nine should-fix
+
+Milestone: M14 (review defects, catch-up, and reachability)   Status: **review done;
+findings not yet resolved**
+
+The one M14 acceptance box that had never been ticked was the adversarial review. It is now
+done, committed at `docs/reviews/M14-review.md`, and it **blocked the milestone**. Nothing in
+this entry fixes anything — the report is committed unedited and resolution is the next task.
+
+**How it ran.** Three fresh reviewer sessions, one per mandatory focus area (money, auth,
+parser), each in a disposable git worktree pinned at `ee621f2` so mutations could not touch
+the real tree. Each got the specification and the diff range, not the builder's summary.
+Every blocker and every should-fix was then **independently reproduced by the orchestrator**
+before being accepted — the reproductions are in the report's "Orchestrator verification"
+table. Protocol notes: the money reviewer deadlocked on its own probe (killed and steered);
+the parser reviewer hit the 30-minute wall mid-probe and was resumed with a directive to
+report what it had; the workflow runner died with the terminal session once and auto-resumed.
+All three worktrees ended clean.
+
+**The blockers**
+
+1. **M-F1 — the backup is world-writable while it is written.** `syscall.Umask(int(backupMode &^ 0o777 & 0o777))`
+   evaluates to `0`, which *clears* the umask, so `VACUUM INTO` creates the temp copy `0666`
+   for the whole duration — the window in which every invoice, customer and bank line is
+   being written. The commit introducing it claimed the opposite, and the test that guards
+   it asserts literals it writes itself, so deleting the umask block leaves it green.
+   Reproduced: `modes observed on the .tmp during the vacuum: map[-rw-rw-rw-:5]`.
+2. **M-F2 — the allocator release on `store.Issue` is untested.** `TestARolledBackIssueDoesNotPoisonTheSequence`
+   provokes the rollback with a cancelled context, which fails before the number is drawn,
+   so a missing release is invisible: the mutant passes the whole suite. With a trigger
+   forcing a failure *after* the draw, the mutant wedges issuance permanently
+   (`number "INV-2026-0001" already issued for sequence 1`). The fix is correct; its test
+   proves nothing.
+3. **P-F1 — a 437-byte upload loops for ever.** A page whose `/Contents` names the page
+   itself never returns from `banking.Parse` (CPU-pinned, memory flat, `recover` cannot see
+   it). One authenticated POST pins a core; `writeTimeout` does not kill the handler. The
+   `maxPageGlyphs` bound is unreachable because `page.Content()` is where interpretation
+   happens.
+4. **P-F2 — the decompression bound is applied after inflation.** Measured: an 8,859-byte
+   upload costs 93 MiB before being refused; a 2.6 MB one costs 15.7 GiB and 68 s. The
+   `maxStatementBytes` comment claims a bomb "cannot be uploaded at all", which is false.
+
+**The should-fix**, in brief: "Mark selected business" marks *not* business, because the
+nested-form fix added a hidden `business=no` inside the same form and it serialises before
+the pressed button (A-F1 — a new defect introduced by the fix); the F2.5 duplicate warning
+never fires on a successful save (A-F2); one of the two CSV balances satisfies the ADR-008
+gate, so a file ending `$0.00` imports unconfirmed (P-F3); the refusal form loses both typed
+balances (P-F4); "No vendor" has no drill-through (P-F5); `queued`/`sending` count as
+*delivered* in the F11.7 hold logic (M-F3); the `composeFor` void guard is unexercised (M-F4);
+an expense edit records a GST that does not match a changed amount (M-F5) and can turn a
+legitimate correction into a 500 (M-F6).
+
+**What held up, and it is most of it.** The GST-mode document defect — the reason M14 was
+opened — is fixed and verified end to end through the real renderer in both modes, matching
+`GetInvoice` byte for byte. Catch-up is correct, bounded, idempotent, leap-day-correct and
+concurrency-safe under `-race`. The `inTx` panic/rollback fix is right and its test bites.
+"A failed balance check writes nothing" survives every mutant. The auth work is
+textbook-correct across all eleven claims. The nested-form defect is genuinely gone; its test
+simply checks action URLs and never button values, which is how A-F1 hid.
+
+**The pattern worth carrying**, and it is the same lesson M14 was opened to learn: the
+*integrity* story is strong and the *availability* story is weak, and two of the fixes are
+guarded by tests that cannot fail. A guard whose test asserts a literal rather than the code
+is the "test that passes for the wrong reason" M14's own origin note warned about.
+
+**Next.** Resolve the findings under M14, one fix and one reproduction each, appending the
+resolution table to `docs/reviews/M14-review.md` (never deleting a finding). The parser
+blockers come first: they are reachable by one authenticated POST and they take the whole
+container down, which is worse than the backup permission window.

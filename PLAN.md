@@ -12,11 +12,12 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done and verified
 - **Completed:** M0–M13. All fourteen milestones. The last handover entry is at the end
   of `PROGRESS.md`.
 - **In progress: Milestone 14 — Review defects, catch-up, and reachability.** Every
-  deliverable is implemented and demonstrated (see the M14 entry in `PROGRESS.md`); the
-  **next task is its adversarial review**, `docs/reviews/M14-review.md`, which is the one
-  acceptance box still open. Money, auth and the parser are all touched by M14, so all
-  three are mandatory focus areas. The review is read-only and produces a report; findings
-  are then fixed under M14 and the box ticked with a reproduction, not an assertion.
+  deliverable is implemented and demonstrated (see the M14 entry in `PROGRESS.md`), and the
+  **adversarial review is now done**: `docs/reviews/M14-review.md`, three fresh sessions in
+  disposable worktrees, **verdict BLOCKED**. The **next task is resolving its findings**
+  under M14 — four blockers and nine should-fix, each with a reproduction and each to be
+  closed with a test that fails when the fix is reverted (not an assertion). The review is
+  committed unedited; resolution is appended to it in writing.
 - **Also completed: Milestone 15 — item codes (owner feedback, 2026-11-29).** Asked for
   during manual testing; planned in [`docs/plan-line-items-m15.md`](docs/plan-line-items-m15.md)
   and built. The catalogue (`/items`), the code on a line, the picker, the add-from-the-editor
@@ -1127,8 +1128,12 @@ nullable `login_attempts.username`). No reordering of other milestones.
   username counts).
 - [x] ADR-017 written; ADR-016 marked superseded.
 - [x] `PROGRESS.md` entry with what changed, the mutation results, and what is deferred.
-- [ ] Adversarial review in `docs/reviews/M14-review.md`: money, auth and parser are all
-  touched, so all three are mandatory focus areas.
+- [x] Adversarial review in `docs/reviews/M14-review.md`: money, auth and parser are all
+  touched, so all three were mandatory focus areas and ran as three fresh sessions in
+  disposable worktrees. **Verdict BLOCKED** — three blockers (backup umask 0666 during the
+  vacuum, a vacuous allocator test on `store.Issue`, a 437-byte PDF that loops forever, and
+  a decompression bound applied after inflation) and nine should-fix. Findings are not yet
+  resolved; that is the next task under M14, one fix and one reproduction each.
 
 ---
 
