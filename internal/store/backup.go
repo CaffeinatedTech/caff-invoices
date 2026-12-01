@@ -14,6 +14,19 @@ import (
 // destination holds the entire financial history.
 const backupMode = 0o600
 
+// backupUmask is the umask that makes a *newly created* file 0600.
+//
+// The kernel creates a file with mode &^ umask, and SQLite creates its VACUUM INTO
+// destination 0666, so the identity this constant has to satisfy is
+//
+//	0666 &^ 0o077 == 0o600
+//
+// Stated as 0o777 &^ backupMode it reads as "withhold every permission bit that
+// 0600 does not grant", and it stays correct if backupMode ever changes. It is not
+// a restatement of "the permissions to keep": 0o600 &^ 0o777 is 0, and an umask of
+// 0 *clears* the process umask, which makes the file 0666 instead of 0600.
+const backupUmask = 0o777 &^ backupMode
+
 // refuseLiveDatabase rejects a destination that is the database this store has
 // open, or one of its sidecars.
 //
@@ -57,9 +70,10 @@ func (s *Store) refuseLiveDatabase(destPath string) error {
 //  2. SQLite then echoes that URI verbatim in its error text — key included, for
 //     example when the destination directory does not exist — so every error
 //     leaving here is scrubbed (S3).
-//  3. VACUUM INTO creates the file 0644. It is written to a temporary name beside
-//     the destination, tightened to 0600, then renamed, so a partial copy never
-//     sits where a good backup is expected.
+//  3. VACUUM INTO creates the file 0666 under the process umask (0644 by default),
+//     and it holds the whole ledger while it is being written. It is written to a
+//     temporary name beside the destination, private from creation, then renamed,
+//     so a partial copy never sits where a good backup is expected.
 func (s *Store) Backup(ctx context.Context, destPath string) error {
 	if destPath == "" {
 		return errors.New("store: backup destination is empty")
@@ -78,11 +92,18 @@ func (s *Store) Backup(ctx context.Context, destPath string) error {
 	// Narrow the process umask for the duration, so the file VACUUM INTO creates is 0600
 	// from the moment it exists rather than from the moment the chmod below runs. That
 	// window is not hypothetical: the vacuum writes the whole ledger into it, so without
-	// this a complete copy of every invoice, customer and bank detail sits world-readable
-	// (measured: 0644 even in a 0700 directory). A process-wide umask is safe here because
-	// the backup command is a single-threaded subcommand, and the previous value is
+	// this a complete copy of every invoice, customer and bank detail sits world-writable
+	// (measured: 0666 with umask 0, 0644 with the default 022). The previous umask is
 	// restored on the way out whatever happens.
-	oldMask := syscall.Umask(int(backupMode &^ 0o777 & 0o777))
+	//
+	// ponytail: syscall.Umask is process-global, so this also applies to any file created
+	// by another goroutine for the duration of the vacuum. Acceptable today because the
+	// only caller is the single-threaded `backup` subcommand, and it fails closed for the
+	// database. If Backup ever runs beside other work, do not reach for a wider lock:
+	// create the temp file here with os.OpenFile(tmp, O_CREATE|O_EXCL, 0600) and have
+	// SQLite write elsewhere, then move it into place — that removes the shared umask
+	// entirely instead of serialising around it.
+	oldMask := syscall.Umask(backupUmask)
 	defer syscall.Umask(oldMask)
 
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", dsn(tmp, "vfs="+vfsName, "hexkey="+s.hexKey)); err != nil {
