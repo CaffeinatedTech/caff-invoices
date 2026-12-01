@@ -4047,3 +4047,75 @@ is the guard doing exactly its job, on test code.
 (the F2.5 duplicate warning never renders on a successful duplicate save), and the remaining
 should-fix and note findings from round 1. None is a money or data-integrity defect; all are
 listed in the resolution table with their reproductions.
+
+## 2026-12-02 — the two open should-fix items: claim-only matching, and a duplicate that asks
+
+Milestone: M14 (review defects, catch-up, and reachability)   Status: A-F1 and A-F2 closed
+
+The two findings left open after the blockers were fixed, both fixed at the owner's direction
+after they asked what they actually meant. Both turned out to be design questions rather than
+the one-liners the review implied.
+
+**A-F1 — "Mark selected business" marked lines not-business**
+
+The defect was in `match.html`: both bulk buttons submitted the same hidden form, that form
+carried `<input type="hidden" name="business" value="no">`, and a browser serialises a form's
+own controls in document order with the pressed button appended last. So pressing the business
+button sent `business=no&business=yes`, and `r.FormValue` read the hidden value. The green flash
+said "Marked as not business", which is at least honest about what it had just done.
+
+The owner's direction was wider than the fix: *"I shouldn't need to mark personal items, only
+business items and ignore the rest."* That is the right reading of the screen — its own copy
+said most lines are personal and need nothing, while the only buttons invited you to classify
+every one. The flow is now claim-only:
+
+- one **"This is business"** button per table, styled as the primary action
+- **"Not business"** kept on the business table only, because withdrawing a mistaken claim has
+  to be possible — it is no longer a step
+- the copy says claim what is business and leave the rest
+
+Note the business table deliberately still lists unreviewed **credits**: that is where a
+customer payment would match, so it is a real thing to look at, not a nag. It now says so
+under the heading.
+
+**A-F2 — the duplicate warning never appeared where it mattered**
+
+The owner asked for a confirmation rather than a warning, and that is a better design: the
+warning was printed *after* the record existed, which is the wrong moment to ask.
+
+A duplicate name now stops before anything is written. The form comes back as a 409 naming the
+existing customer(s) with their email, phone and address and linking to them, offering three
+exits: **Yes, create a second customer**, **Go back and fix the details**, or **Cancel**. The
+hidden `create_duplicate=yes` is the only thing that authorises the write.
+
+Validation now runs *before* the question, through a new `store.CheckCustomer` that runs the
+same validator `CreateCustomer` does inside an always-rolled-back transaction. Asking someone to
+confirm a form that is still invalid is a bad question, and exporting the validator would have
+created a second definition of "valid customer" free to drift from the first.
+
+**Two bugs found while doing it**
+
+- A nested `{{with .AddressLine1}}{{with .Suburb}}` rebinds `.` to the outer *string*, so
+  `.Suburb` fails and any duplicate carrying an address 500'd the confirm page. The empty-field
+  case rendered fine, which is exactly why it survived my first pass. The test now seeds every
+  field the page summarises; a test with blank fields would not have caught it.
+- The first version of the confirm page made the fields read-only and added per-field
+  "use the existing value" checkboxes. That was over-built — the owner asked for confirm,
+  cancel or edit, not for copying between records — so it was removed. The fields stay editable
+  and "go back and fix the details" is a button, not a navigation trick. Ponytail applies.
+
+**Evidence**
+
+- `go build`, `go vet`, `gofmt -l .` clean; `go test ./... -count=1` green across all 12
+  packages, offline.
+- A-F1: `TestBulkClassificationSubmitsTheButtonItNames` fails when the hidden input is
+  reintroduced; `TestClaimingALineAsBusinessActuallyMarksIt` asserts the stored classification
+  both ways.
+- A-F2: `TestDuplicateCustomerNameAsksBeforeCreating` asserts 409 with the existing customer
+  named and linked, zero rows written by the asking request, exactly one row written after the
+  confirm, and that a validation failure still shows both problems together.
+- Verified by hand that "go back and fix" saves a corrected name (303) while a second stray
+  submit of the same name asks again (409) and writes nothing.
+
+**Still open** — the remaining note and should-fix items from round 1 that are neither of these
+two (M-F3…M-F8, P-F3…P-F8). None is a money or data-integrity defect.
