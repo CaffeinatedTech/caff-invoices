@@ -173,10 +173,10 @@ func TestEverySubmitButtonSubmitsToItsOwnEndpoint(t *testing.T) {
 	}
 
 	want := map[string]string{
-		"Mark selected not business": "/statements/match/business",
-		"Mark selected business":     "/statements/match/business",
-		"Match":                      "/statements/match/payment",
-		"Un-match":                   "/statements/match/unmatch",
+		"This is business": "/statements/match/business",
+		"Not business":     "/statements/match/business",
+		"Match":            "/statements/match/payment",
+		"Un-match":         "/statements/match/unmatch",
 	}
 	var sawMatch bool
 	for _, tg := range targets {
@@ -213,6 +213,184 @@ func TestEverySubmitButtonSubmitsToItsOwnEndpoint(t *testing.T) {
 	// The structural invariant, stated once: no <form> element is a descendant of another.
 	if n := nestedFormCount(root); n != 0 {
 		t.Errorf("%d nested form(s) in the rendered page; the HTML parser drops them, so their controls submit the wrong endpoint", n)
+	}
+}
+
+// TestBulkClassificationSubmitsTheButtonItNames is the A-F1 regression test, and it exists
+// because the previous guard checked too little.
+//
+// The defect: both "mark business" buttons submitted the same hidden form, that form carried
+// a hidden `<input name="business" value="no">`, and a browser serialises a form's own controls
+// in document order with the pressed button appended last — so pressing the *business* button
+// sent `business=no&business=yes` and the handler, reading FormValue (first value wins), did
+// the opposite of the label. The old test asserted each button's action URL and never the
+// name/value it contributes, so deleting the hidden input — which fixes the bug — left it
+// green.
+//
+// This asserts what a browser will actually submit: every submit button's own name/value pair,
+// and that no other control in the same form shadows it. One name per form is the invariant;
+// two is the bug.
+func TestBulkClassificationSubmitsTheButtonItNames(t *testing.T) {
+	env, cookies, acct := loggedInEnv(t)
+	ctx := context.Background()
+
+	// One debit (renders in "everything else") and one credit (renders in "business lines"),
+	// so both bulk forms are exercised.
+	rows := []store.BankTransactionInput{
+		{Seq: 1, Date: time.Date(2026, time.October, 1, 0, 0, 0, 0, time.UTC),
+			Description: "EFTPOS BUNNINGS 4021 PENRITH", Amount: money.FromDollars(-126),
+			Balance: money.FromDollars(-126), HasBalance: true},
+		{Seq: 2, Date: time.Date(2026, time.October, 2, 0, 0, 0, 0, time.UTC),
+			Description: "TRANSFER IN", Amount: money.FromDollars(500),
+			Balance: money.FromDollars(374), HasBalance: true},
+	}
+	if _, err := store.ImportStatement(ctx, env.store.DB(), store.StatementImport{
+		BankAccountID: acct, Format: banking.FormatPDF, BalancesSource: banking.BalancesPrinted,
+		PeriodStart: time.Date(2026, time.October, 1, 0, 0, 0, 0, time.UTC),
+		PeriodEnd:   time.Date(2026, time.October, 31, 0, 0, 0, 0, time.UTC),
+		Opening:     money.Cents(0), Closing: money.FromDollars(374),
+		SourceFileName: "oct.pdf", Rows: rows,
+	}); err != nil {
+		t.Fatalf("ImportStatement() error = %v", err)
+	}
+
+	rec := env.do(http.MethodGet, "/statements/match", nil, cookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	root := parseHTML(t, rec.Body.String())
+
+	// Collect every control that contributes a `business` value, grouped by the form it
+	// joins, in document order — which is the order a browser serialises.
+	type contribution struct {
+		label string
+		value string
+		isBtn bool
+	}
+	byForm := map[string][]contribution{}
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && attr(n, "name") == "business" {
+			owner := attr(n, "form")
+			c := contribution{value: attr(n, "value")}
+			if n.Data == "button" {
+				c.label, c.isBtn = strings.TrimSpace(textOf(n)), true
+			} else {
+				c.label = "(hidden input)"
+			}
+			byForm[owner] = append(byForm[owner], c)
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(root)
+
+	if len(byForm) == 0 {
+		t.Fatal("no control submits a business value; the fixture did not render the bulk forms")
+	}
+	actions := formActions(root)
+	for formID, controls := range byForm {
+		if actions[formID] != "/statements/match/business" {
+			t.Errorf("form %q submits to %q, want /statements/match/business", formID, actions[formID])
+		}
+		var buttons []contribution
+		for _, c := range controls {
+			if c.isBtn {
+				buttons = append(buttons, c)
+			}
+		}
+		if len(buttons) == 0 {
+			t.Errorf("form %q supplies a business value but has no submit button", formID)
+			continue
+		}
+		// The invariant, and the whole point of this test: no NON-button control supplies the
+		// name. Several buttons are fine — a browser submits only the one you pressed — but a
+		// hidden input is always submitted, and it serialises before the pressed button, so
+		// the first value wins and the label lies. That is exactly how the business button
+		// came to mark not-business while reading correctly in the source.
+		for _, c := range controls {
+			if !c.isBtn {
+				t.Errorf("form %q carries a hidden \"business\" control (value %q). A browser "+
+					"submits it before the pressed button, and r.FormValue reads the first value, "+
+					"so every button in this form submits %q whatever its label says",
+					formID, c.value, c.value)
+			}
+		}
+		if len(buttons) > 2 {
+			t.Errorf("form %q has %d business buttons; that is more than this screen offers",
+				formID, len(buttons))
+		}
+		for _, btn := range buttons {
+			wantValue := "yes"
+			if strings.Contains(btn.label, "Not business") {
+				wantValue = "no"
+			}
+			if btn.value != wantValue {
+				t.Errorf("button %q submits business=%q, want %q: label and value disagree",
+					btn.label, btn.value, wantValue)
+			}
+		}
+	}
+}
+
+// TestClaimingALineAsBusinessActuallyMarksIt drives the real POST rather than parsing the
+// page, because the A-F1 defect was invisible in the template and only appeared in the
+// serialised request. It is the behaviour assertion the structure test cannot make.
+func TestClaimingALineAsBusinessActuallyMarksIt(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"This is business", "yes", true},
+		{"Not business", "no", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, cookies, acct := loggedInEnv(t)
+			ctx := context.Background()
+			if _, err := store.ImportStatement(ctx, env.store.DB(), store.StatementImport{
+				BankAccountID: acct, Format: banking.FormatPDF, BalancesSource: banking.BalancesPrinted,
+				PeriodStart: time.Date(2026, time.October, 1, 0, 0, 0, 0, time.UTC),
+				PeriodEnd:   time.Date(2026, time.October, 31, 0, 0, 0, 0, time.UTC),
+				Opening:     money.Cents(0), Closing: money.FromDollars(-126),
+				SourceFileName: "oct.pdf",
+				Rows: []store.BankTransactionInput{{
+					Seq: 1, Date: time.Date(2026, time.October, 1, 0, 0, 0, 0, time.UTC),
+					Description: "EFTPOS BUNNINGS 4021 PENRITH", Amount: money.FromDollars(-126),
+					Balance: money.FromDollars(-126), HasBalance: true,
+				}},
+			}); err != nil {
+				t.Fatalf("ImportStatement() error = %v", err)
+			}
+			lines, err := store.ListBankTransactions(ctx, env.store.DB(),
+				store.ListTransactionsOptions{AccountID: acct})
+			if err != nil || len(lines) == 0 {
+				t.Fatalf("ListBankTransactions() error = %v (%d lines)", err, len(lines))
+			}
+
+			rec := env.do(http.MethodPost, "/statements/match/business", url.Values{
+				"csrf_token": {env.csrfToken(cookies)},
+				"lines":      {strconv.FormatInt(lines[0].ID, 10)},
+				"business":   {tc.value},
+			}, cookies)
+			if rec.Code != http.StatusSeeOther {
+				t.Fatalf("status = %d, want 303 (body: %s)", rec.Code, rec.Body.String())
+			}
+
+			got, err := store.ListBankTransactions(ctx, env.store.DB(),
+				store.ListTransactionsOptions{AccountID: acct})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got[0].Business == nil {
+				t.Fatalf("%q left the line unclassified", tc.name)
+			}
+			if *got[0].Business != tc.want {
+				t.Fatalf("%q marked business=%v, want %v: the label and the outcome disagree",
+					tc.name, *got[0].Business, tc.want)
+			}
+		})
 	}
 }
 

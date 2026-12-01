@@ -376,8 +376,15 @@ reconciliation of the account. Explicitly in scope:
 - **F7.6.2** Create an **expense** directly from a bank **debit** in a single action,
   pre-filled with date, amount and description.
 - **F7.6.3** Mark any line (credit or debit) as **business** or **not business**, in bulk.
-  Marking as not-business is the normal case for most lines and must take one keystroke,
-  not a form.
+  **The flow is claim-only (owner decision, 2026-12-02): the owner ticks the business lines
+  and leaves everything else alone.** Nothing must ever ask them to classify a personal line,
+  and no line needs a decision before the screen is "done" — consistent with the no-task
+  framing below (ADR-010). "Not business" remains available, because withdrawing a mistaken
+  claim has to be possible, but it is the exception, not a step in the workflow.
+  - A bulk classification must act on the value of **the button that was pressed**. A hidden
+    field of the same name is a defect: a browser serialises a form's own controls in document
+    order and appends the pressed button last, so `r.FormValue` would read the hidden value
+    and every button in that form would silently submit it (M14 review, A-F1).
 
 Explicitly out of scope, and the UI must not ask for them:
 
