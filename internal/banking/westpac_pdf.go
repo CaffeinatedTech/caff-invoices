@@ -535,11 +535,25 @@ const maxPDFPageTreeDepth = 10
 // ponytail: the goroutine below cannot be cancelled — the library's lexer loop has no
 // cancellation point and no way to be stopped from outside — so on a timeout it is
 // abandoned and keeps consuming CPU until the process exits. The time bound makes the
-// *handler* return; it does not kill the loop. This is a real, still-open residual: a
-// document that defeats all three structural checks leaks one spinning goroutine per
-// attempt, and a repeated attack can exhaust the CPU. It is narrower than it was — a
-// truncated stream, an unbalanced one and a non-stream /Contents are all refused in
-// milliseconds now — but it is not empty, and it is not claimed to be. Closing it fully
+// *handler* return; it does not kill the loop.
+//
+// This is a real, still-open residual, and the honest statement of it is: **every stream the
+// library interprets is a leak point unless it passes the same checks**, one spinning
+// goroutine per stream per attempt. Today that set is exactly two things — each page's
+// /Contents (guarded by contentStreams) and each font's /ToUnicode (guarded by
+// guardFontStreams) — and both go through pageStreamGuard.check, so a stream of either kind
+// that truncates, fails its filter or leaves a delimiter open is refused in milliseconds.
+// The list is written out in the comment above pageStreamGuard for that reason: round 1 of
+// docs/reviews/M14-review.md found /Contents, round 2 found the font's /ToUnicode hanging an
+// 801-byte upload for 5 s, and each time the note here had claimed the class was closed. It
+// is not closed; it is enumerated. A future stream device — anything this library starts
+// handing to Interpret, or any new call into it — must be added to that list and routed
+// through the same check, or this residual grows again silently.
+//
+// Two narrower truths worth keeping: an inline image's data is not lexed as a content stream
+// (page.readContent ignores `Do`), but the library *does* tokenise the payload bytes, so an
+// unbalanced `(` or `<<` inside an image is a third way in and is refused by name
+// (unreadableInlineImage) rather than left to the deadline. And closing this residual fully
 // means not calling the library's Content() at all: see the ponytail note on
 // unbalancedDelimiter for that path.
 func (d *pdfDocument) pages() ([]pdfPage, error) {

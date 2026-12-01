@@ -524,7 +524,7 @@ func TestTheCommittedFixtureStillPassesEveryGuard(t *testing.T) {
 			}
 			total := 0
 			for i, s := range streams {
-				decoded, err := decodedContent(s, n)
+				decoded, err := decodedContent(s, n, contentStream)
 				if err != nil {
 					t.Fatalf("%s: page %d stream %d was refused by the decode guard: %v", f.name, n, i, err)
 				}
@@ -978,5 +978,453 @@ func TestBalancedButUnusualOperatorsStillParse(t *testing.T) {
 				t.Errorf("reading %q took %v", tc.ops, elapsed)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------- round 2: F1, F2, F3
+
+// toUnicodeStatementPDF builds a one-page statement whose /F2 is a subset font carrying a
+// /ToUnicode CMap — the normal shape of any document that has been re-saved or "printed to
+// PDF", and the shape docs/reviews/M14-review.md round 2 F1 used.
+//
+// cmap is the whole CMap stream object (dictionary plus `stream … endstream`), so a caller
+// can lie about its /Length, deflate it, or attach a filter. The content stream is a real
+// statement page, so the document parses to one row when the CMap is sound: that is the
+// positive control which proves the guard is not simply refusing every font.
+//
+// The content stream ends with `BT /F2 8 Tf ET`. That select is the whole fixture: the
+// library resolves a font's encoder in the `Tf` handler, so this is what makes Content()
+// reach readCmap and lex the /ToUnicode. Without it the CMap is never touched and a
+// truncated one is not a repro — verified by reverting the guard, which then parsed the
+// document normally instead of hanging. Nothing is drawn with the font, so the page still
+// produces exactly the one row its operators describe.
+func toUnicodeStatementPDF(cmapObj string) []byte {
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+		"<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Helvetica /Encoding /Identity-H /ToUnicode 6 0 R >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 7 0 R /F2 3 0 R >> >> /Contents 5 0 R >>",
+		contentStreamObject(statementPageOperators() + "\nBT /F2 8 Tf ET\n"),
+		cmapObj,
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar " +
+			itoa(31+len(helveticaWidths)) + " /Widths " + helveticaWidthArray() + " >>",
+	}
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objs)+1)
+	for i, o := range objs {
+		offsets[i+1] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n", len(objs)+1)
+	b.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objs); i++ {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	return b.Bytes()
+}
+
+// standardCMapOperators is a minimal but real /ToUnicode program: the operators readCmap
+// interprets, in the order a subset font writes them.
+const standardCMapOperators = `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CMapName /AAAAAA+Helvetica def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+2 beginbfchar
+<0041> <0041>
+<0042> <0042>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end`
+
+// TestATruncatedToUnicodeIsRefusedFast is the F1 regression test and the reason the guard
+// was extracted.
+//
+// Before the fix, glyphRows gated /Contents on contentStreams and then called
+// page.Content(), which reaches charmapEncoding -> readCmap -> Interpret for every font
+// with a /ToUnicode. That is the same lexer, so a /ToUnicode whose /Length is one byte short
+// strands it exactly as a truncated /Contents did: measured at f7fccae on an 801-byte
+// document, no return in 5.0 s, 1337 MB allocated, and a spinning goroutine abandoned by the
+// page-walk deadline. The honest /Length control parsed normally.
+//
+// Both are asserted here: the truncated document must be refused by the *guard*, so it
+// fails fast with a page-naming sentence, and the honest one must still parse to its rows.
+func TestATruncatedToUnicodeIsRefusedFast(t *testing.T) {
+	cmap := deflate(t, standardCMapOperators)
+	truncated := cmap[:len(cmap)-1]
+	flipped := append([]byte(nil), cmap...)
+	flipped[len(flipped)/2] ^= 0xff
+
+	for _, tc := range []struct {
+		name       string
+		cmapObj    string
+		wantDetail string
+	}{
+		{
+			name:       "/Length one byte short",
+			cmapObj:    filteredStreamObject("/FlateDecode", len(truncated), truncated),
+			wantDetail: "damaged",
+		},
+		{
+			name:       "one byte flipped in the deflate stream",
+			cmapObj:    filteredStreamObject("/FlateDecode", len(flipped), flipped),
+			wantDetail: "damaged",
+		},
+		{
+			// An array opened in a CMap and never closed. readCmap lexes with the same
+			// lexer, so this strands it exactly as the same shape in /Contents does.
+			name:       "an unclosed array in the CMap",
+			cmapObj:    contentStreamObject("begincmap /K [1 2"),
+			wantDetail: "malformed",
+		},
+		{
+			name:       "an unsupported filter on the CMap",
+			cmapObj:    filteredStreamObject("/LZWDecode", 10, []byte("uuuuuuuuuu")),
+			wantDetail: "does not read",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := toUnicodeStatementPDF(tc.cmapObj)
+			if len(raw) > 4096 {
+				t.Fatalf("the fixture grew to %d bytes; it is meant to be a small upload", len(raw))
+			}
+
+			before := runtime.NumGoroutine()
+			st, err, elapsed := parseWithDeadline(t, raw)
+			time.Sleep(20 * time.Millisecond)
+			after := runtime.NumGoroutine()
+
+			if st != nil || err == nil {
+				t.Fatalf("Parse() = (%v, %v), want a refusal for a bad /ToUnicode", st, err)
+			}
+			var ie *IntegrityError
+			if !errors.As(err, &ie) || !ie.Has(ProblemUnreadable) {
+				t.Fatalf("Parse() error = %v, want an IntegrityError with code %q", err, ProblemUnreadable)
+			}
+			if !strings.Contains(err.Error(), "Page 1") {
+				t.Errorf("the refusal does not name the page: %v", err)
+			}
+			if !strings.Contains(err.Error(), "font character map") {
+				t.Errorf("the refusal does not say which stream failed: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantDetail) {
+				t.Errorf("the refusal does not say what is wrong (%q): %v", tc.wantDetail, err)
+			}
+			if elapsed > 250*time.Millisecond {
+				t.Errorf("refusing the %d-byte document took %v; it must be refused before the library lexes it", len(raw), elapsed)
+			}
+			if after > before {
+				t.Errorf("goroutines went %d -> %d: a refused /ToUnicode left a goroutine behind", before, after)
+			}
+			t.Logf("refused in %v on %d bytes, goroutines %d -> %d: %v", elapsed, len(raw), before, after, err)
+		})
+	}
+}
+
+// TestASoundToUnicodeStillParses is the positive control for F1: the guard is useless if it
+// refuses the documents it exists to protect. A statement with a real /ToUnicode — plain,
+// deflated, and with a /Length declared a few bytes long — must parse to the same rows as
+// the same page without a subset font at all.
+func TestASoundToUnicodeStillParses(t *testing.T) {
+	deflated := deflate(t, standardCMapOperators)
+
+	for _, tc := range []struct {
+		name    string
+		cmapObj string
+	}{
+		{name: "plain CMap", cmapObj: contentStreamObject(standardCMapOperators)},
+		{name: "deflated CMap", cmapObj: filteredStreamObject("/FlateDecode", len(deflated), deflated)},
+		{name: "deflated CMap, /Length 8 bytes long", cmapObj: filteredStreamObject("/FlateDecode", len(deflated)+8, deflated)},
+		{name: "plain CMap, /Length 4 bytes long", cmapObj: contentStreamObject(standardCMapOperators)[:4] + itoa(len(standardCMapOperators)+4) + contentStreamObject(standardCMapOperators)[strings.Index(contentStreamObject(standardCMapOperators), " >>"):]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := toUnicodeStatementPDF(tc.cmapObj)
+			st, err, elapsed := parseWithDeadline(t, raw)
+			if err != nil {
+				t.Fatalf("Parse() refused a document with a sound /ToUnicode: %v", err)
+			}
+			if len(st.Rows) != 1 {
+				t.Fatalf("parsed %d rows, want 1: %+v", len(st.Rows), st.Rows)
+			}
+			if got := st.Rows[0].Description; !strings.Contains(got, "EFTPOS BUNNINGS 4021 PENRITH") {
+				t.Errorf("row reads %q", got)
+			}
+			if elapsed > 250*time.Millisecond {
+				t.Errorf("parsing the %d-byte document took %v", len(raw), elapsed)
+			}
+		})
+	}
+}
+
+// decodeParmsPDF builds a document whose content stream declares the given /DecodeParms.
+func decodeParmsPDF(parms string, payload []byte) []byte {
+	stream := fmt.Sprintf("<< /Filter /FlateDecode /DecodeParms %s /Length %d >>\nstream\n%s\nendstream",
+		parms, len(payload), payload)
+	return selfReferentialContentsPDF("5 0 R", stream)
+}
+
+// TestAHugeDecodeParmsColumnsIsRefusedWithBoundedAllocation is the F3 regression test.
+//
+// The PNG predictor's row buffers are allocated from an uploader-written integer inside the
+// library's filter, before io.LimitReader can bound anything: read.go does
+// `make([]byte, 1+columns)` twice. Measured at f7fccae, `Columns 8589934592` on a 519-byte
+// upload allocated 16387 MB in 11 ms — sixteen gigabytes of allocation out of half a
+// kilobyte, which is an out-of-memory on any small container. The same document at
+// `Columns 1000` allocated 0.1 MB.
+//
+// The assertion is therefore on allocation, not merely on the error: a guard that refused
+// *after* the allocation would pass an err != nil test and still take the process down.
+// The 16 MiB ceiling is deliberately generous — a refused parse should cost a fraction of
+// the upload plus one capped inflate — and the unfixed path exceeds it by three orders of
+// magnitude.
+func TestAHugeDecodeParmsColumnsIsRefusedWithBoundedAllocation(t *testing.T) {
+	const maxAlloc = 16 << 20
+	payload := deflate(t, "not really png rows at all")
+
+	for _, tc := range []struct {
+		name  string
+		parms string
+	}{
+		{name: "Columns 8589934592", parms: "<< /Predictor 12 /Columns 8589934592 >>"},
+		{name: "Columns 1073741824", parms: "<< /Predictor 12 /Columns 1073741824 >>"},
+		{name: "prediction rule 15", parms: "<< /Predictor 15 /Columns 32 >>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := decodeParmsPDF(tc.parms, payload)
+			if len(raw) > 2048 {
+				t.Fatalf("the fixture is %d bytes; it is meant to be tiny", len(raw))
+			}
+
+			err, cost := measureParse(t, raw)
+			if err == nil {
+				t.Fatalf("Parse() accepted %s", tc.parms)
+			}
+			var ie *IntegrityError
+			if !errors.As(err, &ie) || !ie.Has(ProblemUnreadable) {
+				t.Fatalf("Parse() error = %v, want an IntegrityError with code %q", err, ProblemUnreadable)
+			}
+			if !strings.Contains(err.Error(), "Page 1") {
+				t.Errorf("the refusal does not name the page: %v", err)
+			}
+			if cost.elapsed > 250*time.Millisecond {
+				t.Errorf("refusing %s took %v", tc.parms, cost.elapsed)
+			}
+			if cost.alloc > maxAlloc {
+				t.Errorf("refusing %s allocated %d MiB; the ceiling is %d MiB (the unfixed path cost 16387 MiB)",
+					tc.parms, cost.alloc>>20, maxAlloc>>20)
+			}
+			t.Logf("refused in %v, allocating %d KiB, from a %d-byte upload: %v",
+				cost.elapsed, cost.alloc>>10, cost.upload, err)
+		})
+	}
+}
+
+// TestABoundedDecodeParmsStillParses is the positive control for F3: a document that
+// declares a small, ordinary PNG-Up predictor must still be read rather than refused. This
+// is the shape a re-saved PDF can produce, and refusing it would be a false refusal.
+func TestABoundedDecodeParmsStillParses(t *testing.T) {
+	// The predictor is applied to the deflated bytes by the library, so the payload is not a
+	// real statement page: this asserts only that the *guard* lets it through, i.e. that the
+	// refusal is the parser's usual "no transactions found" rather than a structural one.
+	raw := decodeParmsPDF("<< /Predictor 12 /Columns 64 >>", deflate(t, strings.Repeat("\x02hello", 8)))
+	_, err, elapsed := parseWithDeadline(t, raw)
+	var ie *IntegrityError
+	if errors.As(err, &ie) && strings.Contains(err.Error(), "prediction rule") {
+		t.Fatalf("the guard refused an ordinary PNG-Up predictor: %v", err)
+	}
+	if errors.As(err, &ie) && strings.Contains(err.Error(), "-column rows") {
+		t.Fatalf("the guard refused an ordinary column count: %v", err)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Errorf("reading the document took %v", elapsed)
+	}
+}
+
+// inlineImageOperators returns a statement page followed by an inline image whose payload is
+// raw binary — the construct F2 is about. The image is drawn inside a `q … Q` so it is
+// exactly what a PDF writer emits for a small logo.
+func inlineImageOperators(payload string) string {
+	return statementPageOperators() + "\nq 10 0 0 10 400 700 cm BI /W 2 /H 2 /BPC 8 /CS /G ID " +
+		payload + " EI Q\n"
+}
+
+// TestAnInlineImageWithBinaryDataStillParses is the F2 regression test.
+//
+// The delimiter scan ran over the whole decoded stream, including an inline image's binary
+// data. A payload byte 0x28, 0x5b or 0x3c was read as an unclosed delimiter, so the page was
+// refused with "part of its content is opened and never closed". Measured before the fix:
+// 90% of 1 KiB high-entropy payloads were refused and 94% of 4 KiB ones.
+//
+// The fix is to skip the data between the ID keyword and the EI terminator, so every one of
+// these payloads must now parse to exactly the rows the same page produces without an image.
+// Balanced payloads are the regression half (they parsed at the revision before the
+// delimiter guard); the unbalanced ones are the half that used to hang the library, and both
+// must now be read.
+func TestAnInlineImageWithBinaryDataStillParses(t *testing.T) {
+	// want is what the page without any inline image produces.
+	st, err := Parse(selfReferentialContentsPDF("5 0 R", contentStreamObject(statementPageOperators())))
+	if err != nil {
+		t.Fatalf("the control page did not parse: %v", err)
+	}
+	if len(st.Rows) != 1 {
+		t.Fatalf("the control page produced %d rows, want 1", len(st.Rows))
+	}
+	want := st.Rows[0]
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "balanced ( ) payload", payload: "(ab)"},
+		{name: "PNG-ish payload with [ and <", payload: "\x89PNG\x0d\x0a\x1a\x0a\x5b\x01\x3c\x02"},
+		{name: "payload containing an unbalanced [", payload: "\x5b\x01\x02\x03"},
+		{name: "payload containing an unbalanced <", payload: "\x3c\x01\x02\x03"},
+		{name: "payload of only [ [", payload: "\x5b\x5b"},
+		// "EI" bytes inside the data, not preceded by whitespace, so they cannot be
+		// mistaken for the terminator. A whitespace-preceded EI *is* the terminator —
+		// that ambiguity is in the format, not in this scanner, and no reader resolves it.
+		{name: "payload with EI-like bytes mid-stream", payload: "\x45\x49\x5b\x45\x49"},
+		{name: "payload with a lone [ among text", payload: "\x01\x5b\x01\x3c\x01"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := selfReferentialContentsPDF("5 0 R", contentStreamObject(inlineImageOperators(tc.payload)))
+
+			got, err, elapsed := parseWithDeadline(t, raw)
+			if err != nil {
+				t.Fatalf("Parse() refused a statement with an inline image: %v", err)
+			}
+			if val := elapsed; val > 250*time.Millisecond {
+				t.Errorf("parsing the document took %v", val)
+			}
+			if len(got.Rows) != 1 {
+				t.Fatalf("parsed %d rows, want 1: %+v", len(got.Rows), got.Rows)
+			}
+			if got.Rows[0] != want {
+				t.Errorf("row with an image = %+v, want the same row as without one: %+v", got.Rows[0], want)
+			}
+		})
+	}
+}
+
+// TestAnInlineImageWithoutAnEITerminatorFallsThroughToTheDeadline pins the fail-open half of
+// the inline-image rule: when the EI terminator never appears the scanner declines to judge
+// the stream, so the document reaches the deadline net rather than a refusal on a guess. The
+// assertion is only that the refusal is not the delimiter one — anything else (here, a parse
+// that finds no transactions, because the payload swallowed the operators) is acceptable.
+func TestAnInlineImageWithoutAnEITerminatorFallsThroughToTheDeadline(t *testing.T) {
+	// ID at the very end of the stream, so no whitespace-EI sequence can follow it. The
+	// scanner therefore declines to judge the stream. What must NOT happen is a refusal of
+	// the delimiter kind: that would be a refusal on a guess. Whether the document then
+	// parses (here it does, because the image draws nothing the geometry layer wants) or is
+	// refused for having no transactions is not this test's business.
+	ops := statementPageOperators() + "\nq BI /W 2 /H 2 /BPC 8 /CS /G ID"
+	raw := selfReferentialContentsPDF("5 0 R", contentStreamObject(ops))
+
+	_, err, elapsed := parseWithDeadline(t, raw)
+	if err != nil && strings.Contains(err.Error(), "opened and never closed") {
+		t.Fatalf("the scanner refused a stream it could not delimit, instead of failing open: %v", err)
+	}
+	if err != nil && strings.Contains(err.Error(), "embedded image") {
+		t.Fatalf("the scanner refused an undelimited image instead of failing open: %v", err)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Errorf("reading the document took %v", elapsed)
+	}
+}
+
+// TestUnbalancedDelimiterSkipsInlineImageData pins the scanner directly, so a future change
+// reports which construct it mis-read rather than only failing a parse. The test is on the
+// predicate because that is where the inline-image rule lives; the parse-level tests above
+// are the end-to-end claim.
+func TestUnbalancedDelimiterSkipsInlineImageData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ops  string
+		want bool
+	}{
+		{name: "unbalanced [ before any image", ops: "BT [1 2", want: true},
+		{name: "unbalanced ( after a well-formed image", ops: "BI ID \x5b EI (abc", want: true},
+		{name: "unbalanced [ inside image data", ops: "BI /W 1 /H 1 ID \x5b\x01 EI", want: false},
+		{name: "unbalanced ( inside image data", ops: "BI /W 1 /H 1 ID \x28\x01 EI", want: false},
+		{name: "image data containing EI bytes", ops: "BI ID \x45\x49\x5b EI", want: false},
+		{name: "image data at end of stream, no EI", ops: "BI ID \x5b", want: false},
+		{name: "two images, second payload unbalanced", ops: "BI ID \x5b EI BI ID \x3c EI", want: false},
+		{name: "array opened after two images", ops: "BI ID \x5b EI BI ID \x3c EI [", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := unbalancedDelimiter([]byte(tc.ops)); got != tc.want {
+				t.Errorf("unbalancedDelimiter(%q) = %v, want %v", tc.ops, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAPlainStreamWithALongLengthIsJudgedByItsBytes records F4: /Length declared longer than
+// the bytes is harmless for a deflate stream (zlib stops at the end marker), but for a plain
+// stream it decides how many bytes the library reads, so an overrun scoops in `endstream`
+// and whatever follows. Measured: +1, +2, +11 and +12 bytes on the fixture's own operators
+// all still parse (the overrun is only `endstream`, which is not an operator); +2000 loses the
+// whole stream and is refused as damaged. Both directions are asserted so a future change
+// cannot quietly tighten this into a false refusal of a document that declares a pessimistic
+// length.
+func TestAPlainStreamWithALongLengthIsJudgedByItsBytes(t *testing.T) {
+	ops := statementPageOperators()
+
+	for _, over := range []int{0, 1, 11, 12} {
+		raw := selfReferentialContentsPDF("5 0 R",
+			fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(ops)+over, ops))
+		st, err, elapsed := parseWithDeadline(t, raw)
+		if err != nil {
+			t.Fatalf("/Length +%d was refused: %v", over, err)
+		}
+		if len(st.Rows) != 1 {
+			t.Fatalf("/Length +%d parsed %d rows, want 1", over, len(st.Rows))
+		}
+		if elapsed > 250*time.Millisecond {
+			t.Errorf("/Length +%d took %v", over, elapsed)
+		}
+	}
+
+	// A large overrun consumes the whole document tail, so the decode fails and the stream
+	// is refused as damaged. That is the hang→refusal direction, not a false refusal: the
+	// library would read bytes that are not the stream.
+	raw := selfReferentialContentsPDF("5 0 R",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(ops)+2000, ops))
+	_, err, _ := parseWithDeadline(t, raw)
+	if err == nil {
+		t.Fatal("a plain stream whose /Length swallows the whole document was accepted")
+	}
+	if !strings.Contains(err.Error(), "damaged") {
+		t.Errorf("refused for the wrong reason: %v", err)
+	}
+}
+
+// TestAContentsStringSpanningTwoStreamsIsRefused records F5's finding as a comment rather
+// than a change: the library calls Interpret once per /Contents stream, so a string opened in
+// one stream and closed in the next is two streams each holding an unterminated string. Each
+// one strands the lexer on its own, so refusing is correct and the per-stream scan is the
+// right shape. Concatenating the streams before judging them would accept a document the
+// library cannot read.
+func TestAContentsStringSpanningTwoStreamsIsRefused(t *testing.T) {
+	raw := selfReferentialContentsPDF("[5 0 R 6 0 R]",
+		contentStreamObject("BT (half a str"),
+		contentStreamObject("ing) Tj ET"),
+	)
+	_, err, elapsed := parseWithDeadline(t, raw)
+	if err == nil {
+		t.Fatal("a string split across two /Contents streams was accepted; the library never joins them")
+	}
+	if !strings.Contains(err.Error(), "malformed") {
+		t.Errorf("refused for the wrong reason: %v", err)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Errorf("refusing the document took %v", elapsed)
 	}
 }
