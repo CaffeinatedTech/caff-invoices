@@ -37,6 +37,7 @@ package banking
 // internal/banking/pdfdoc.go).
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -82,10 +83,7 @@ var summaryLabels = []string{"opening balance", "total credits", "total debits",
 func (westpacPDF) Parse(raw []byte) (st *Statement, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			st, err = nil, &IntegrityError{Institution: "westpac", Problems: []Problem{{
-				Code:   ProblemUnreadable,
-				Detail: "This PDF could not be read: part of it uses a format this parser does not support.",
-			}}}
+			st, err = nil, unreadableRefusal()
 		}
 	}()
 	doc, err := openPDF(raw)
@@ -94,6 +92,12 @@ func (westpacPDF) Parse(raw []byte) (st *Statement, err error) {
 	}
 	pages, err := doc.pages()
 	if err != nil {
+		// A page the parser refused on purpose already says which page and why; wrapping
+		// it would bury the sentence the owner reads under "read the Westpac PDF text".
+		var ie *IntegrityError
+		if errors.As(err, &ie) {
+			return nil, ie
+		}
 		return nil, fmt.Errorf("banking: read the Westpac PDF text: %w", err)
 	}
 
@@ -499,24 +503,75 @@ type pdfDocument struct{ r *pdf.Reader }
 // below a size that costs noticeable work.
 const maxPDFPages = 200
 
+// maxParseTime bounds the whole page walk. A real statement parses in well under 200 ms
+// (measured: 40 pages / 800 rows in 131 ms for parse and geometry together), so five
+// seconds is twenty-five times the slowest legitimate document and small enough that a
+// wedged parse is a refusal the owner sees rather than a request that never returns.
+const maxParseTime = 5 * time.Second
+
 // maxPDFPageTreeDepth bounds the page-tree walk's recursion. A real document nests
 // two levels (/Pages → /Page); ten is generous and makes an adversarial (or circular)
 // tree terminate rather than recurse.
 const maxPDFPageTreeDepth = 10
 
-// pages returns every page's geometry-clustered rows.
+// pages returns every page's geometry-clustered rows, bounded in *time* as well as in
+// size, and never by the /Count claim.
 //
-// The walk is driven by the number of real page leaves in the object tree, never by
-// `Pages /Count`. That distinction is the whole fix for
-// docs/reviews/M9-statements.md F1: `/Count` is an uploader-written integer the
-// library returns verbatim, so a 618-byte upload can ask for a million pages (4.1 s
-// at 1 000, unfinished at 300 s at 1 000 000). Worse, `pdf.Reader.Page` does not
-// even report the overflow honestly — measured, asking a one-page document for page
-// 5 returns a *copy of page 1* rather than a null, so an IsNull guard would have
-// silently parsed the same page five times and reported five pages of transactions.
-// Counting leaves is what makes both the work and the answer bounded by the document
-// rather than by the claim.
+// The walk is driven by the number of real page leaves in the object tree (see
+// pageLeaves), so neither the work nor the answer can be inflated by an uploader-written
+// integer: `/Count` is returned verbatim by the library (dslipak pdf v0.0.2, page.go:58)
+// with no cross-check against `/Kids`, and a measured 618-byte upload declaring
+// `Count 1000000` did not finish in 300 s (docs/reviews/M9-statements.md F1).
+//
+// The time bound is defence in depth and it is deliberately the *second* line. The first
+// is contentStreams in pdfdoc.go, which refuses a page whose /Contents is not a readable
+// stream before the library gets to inflate or interpret it; that is what stops the
+// endless /Contents loop in docs/reviews/M14-review.md P-F1, and it is a refusal rather
+// than a timeout. This wrapper exists because that review also proved the library has at
+// least one loop no structural check anticipates, so a page walk that cannot outlive a
+// bounded time is the difference between one wedged request and a wedged process.
+//
+// ponytail: the goroutine below cannot be cancelled — the library's lexer loop has no
+// cancellation point and no way to be stopped from outside — so on a timeout it is
+// abandoned and keeps consuming CPU until the process exits. The time bound makes the
+// *handler* return; it does not kill the loop. Consequence, stated plainly: a repeated
+// attack leaks one spinning goroutine per hung parse and can still exhaust the CPU. That
+// is why the structural refusal upstream is the fix and this is only the net under it.
 func (d *pdfDocument) pages() ([]pdfPage, error) {
+	type walk struct {
+		pages []pdfPage
+		err   error
+	}
+	// Buffered so an abandoned goroutine can finish its send (if it ever does) without
+	// blocking for ever on a reader that has gone away.
+	done := make(chan walk, 1)
+	go func() {
+		// The recover has to live in this goroutine: Parse's own recover covers the
+		// caller's stack, and a panic on this one would take the whole process down
+		// instead of refusing the document.
+		defer func() {
+			if r := recover(); r != nil {
+				done <- walk{err: unreadableRefusal()}
+			}
+		}()
+		pages, err := d.readPages()
+		done <- walk{pages: pages, err: err}
+	}()
+	timer := time.NewTimer(maxParseTime)
+	defer timer.Stop()
+	select {
+	case w := <-done:
+		return w.pages, w.err
+	case <-timer.C:
+		return nil, &IntegrityError{Institution: "westpac", Problems: []Problem{{
+			Code:   ProblemUnreadable,
+			Detail: fmt.Sprintf("This PDF could not be read within %s, so it was not imported. Parts of it may be malformed.", maxParseTime),
+		}}}
+	}
+}
+
+// readPages is the walk itself, run under pages's deadline.
+func (d *pdfDocument) readPages() ([]pdfPage, error) {
 	leaves, err := d.pageLeaves()
 	if err != nil {
 		return nil, err
@@ -531,7 +586,7 @@ func (d *pdfDocument) pages() ([]pdfPage, error) {
 		if page.V.IsNull() {
 			return nil, fmt.Errorf("banking: page %d of the PDF could not be read", n)
 		}
-		rows, err := glyphRows(page)
+		rows, err := glyphRows(page, n)
 		if err != nil {
 			return nil, err
 		}
@@ -541,6 +596,16 @@ func (d *pdfDocument) pages() ([]pdfPage, error) {
 		return nil, fmt.Errorf("banking: the PDF has no readable pages")
 	}
 	return out, nil
+}
+
+// unreadableRefusal is the single refusal for a document the PDF library could not read
+// at all. It is used by Parse's recover and by the recover inside the page walk's
+// goroutine, so both paths speak the same vocabulary.
+func unreadableRefusal() *IntegrityError {
+	return &IntegrityError{Institution: "westpac", Problems: []Problem{{
+		Code:   ProblemUnreadable,
+		Detail: "This PDF could not be read: part of it uses a format this parser does not support.",
+	}}}
 }
 
 // pageLeaves walks the /Pages tree and returns the 1-based index of each real page.
