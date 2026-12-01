@@ -26,6 +26,8 @@ package banking
 
 import (
 	"fmt"
+	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -42,6 +44,21 @@ const (
 	// kilobytes of text; 256 KiB is generous for a dense A4 table and refuses the sizes a
 	// decompression bomb produces.
 	maxPageTextBytes = 256 << 10
+	// maxPageContentBytes bounds a page's content stream as *decoded* — the bytes the PDF
+	// library inflates, lexes and interprets before a single glyph exists. The two bounds
+	// above are applied to the result of that work, so they cannot stop it: measured in
+	// docs/reviews/M14-review.md P-F2, an 8,859-byte upload whose stream inflated to
+	// 3.4 MB cost 93 MiB of allocation before maxPageGlyphs fired, a 2.6 MB upload cost
+	// 15.7 GB and 68 s, and the 8 MiB upload cap is no help because the deflate ratio, not
+	// the wire size, is the amplifier.
+	//
+	// 1 MiB cannot refuse a real statement page. The committed synthetic statement's three
+	// content streams are 3,954, 2,396 and 5,510 bytes *undecoded*; the real eStatement is
+	// the same order; and a page dense enough to reach maxPageGlyphs (10,000 text runs)
+	// needs roughly 30 bytes of operators per run, about 300 KiB. A page whose content
+	// exceeds 1 MiB therefore cannot be inside the glyph bound, so refusing it here costs
+	// nothing legitimate and the two bounds agree instead of disagreeing.
+	maxPageContentBytes = 1 << 20
 )
 
 // glyph is one drawn text run, in the page's own coordinate space. Y grows
@@ -99,7 +116,26 @@ type pdfPage struct {
 // positioned glyphs, while a word space is a quarter of an em or more. Explicit
 // space glyphs are dropped and act as separators, so both ways of drawing a space
 // produce the same word boundaries.
-func glyphRows(page pdf.Page) ([]textRow, error) {
+func glyphRows(page pdf.Page, number int) ([]textRow, error) {
+	// The content streams are checked *before* page.Content() is called, because
+	// Content() is where the library inflates the stream, lexes it and materialises every
+	// glyph. Everything below this point — the glyph bound, the text bound, the geometry —
+	// only ever sees the result of that work, which is why none of them can stop it.
+	//
+	// glyphRows is the only function that calls Content(), so this is the one gate that
+	// every page has to pass; a future caller cannot reach the library without it.
+	streams, err := contentStreams(page, number)
+	if err != nil {
+		return nil, err
+	}
+	if len(streams) == 0 {
+		// A page with no content carries no rows. It must not fall through to Content(),
+		// which loops for ever on a null /Contents: the library's lexer asks its reader
+		// for a byte, gets a non-EOF error, and treats it as a newline — so it fills a
+		// page with text that never ends.
+		return nil, nil
+	}
+
 	texts := page.Content().Text
 	if len(texts) == 0 {
 		return nil, nil
@@ -176,6 +212,159 @@ func glyphRows(page pdf.Page) ([]textRow, error) {
 	}
 	flush()
 	return rows, nil
+}
+
+// contentStreams returns the streams a page's /Contents names, having refused anything
+// the geometry layer cannot read safely.
+//
+// A statement page names one stream, or an array of streams, and nothing else. Every
+// other shape is untrusted structure rather than a document, and the library mishandles
+// all of them: page.go:760 acknowledges one endless-loop variant of /Contents (an array
+// of references) and fixes only that one. Measured here: /Contents naming the page
+// itself, the catalog, the pages node, a dictionary, a name, an integer or an empty
+// array each made Content() spin for ever on a 435-byte upload, because readContent gets
+// a reader that fails with "stream not present" and the lexer re-reads a fabricated
+// newline without ever seeing EOF. Nothing panics, so Parse's recover cannot help.
+//
+// The refusal names the page, because the owner sees this sentence in place of an
+// import: "page 2 could not be read" is actionable, a stack trace is not.
+//
+// A blank page returns no streams rather than an error: a cover sheet or a separator page
+// is a legitimate document, and the movement and total checks are what catch a statement
+// whose real rows went missing. A page that names /Contents as null, or as an empty
+// array, is not blank — it is malformed — and both are refused.
+func contentStreams(page pdf.Page, number int) ([]pdf.Value, error) {
+	contents := page.V.Key("Contents")
+	var streams []pdf.Value
+	switch contents.Kind() {
+	case pdf.Null:
+		// A page that does not name /Contents at all is blank, and a blank page is a
+		// legitimate document (a cover sheet), so it carries no rows rather than
+		// failing. A page that names it as null is malformed, not blank: the two are
+		// indistinguishable through Key() — both read as a null Value — so the key list
+		// is what tells them apart.
+		if slices.Contains(page.V.Keys(), "Contents") {
+			return nil, notATextStream(number)
+		}
+		return nil, nil
+	case pdf.Stream:
+		streams = []pdf.Value{contents}
+	case pdf.Array:
+		if contents.Len() == 0 {
+			// An array that names no stream is not a blank page — a blank page omits the
+			// key — it is a page claiming content it does not have, and it is the empty
+			// array the library loops on. Refuse it rather than treating it as blank.
+			return nil, notATextStream(number)
+		}
+		streams = make([]pdf.Value, 0, contents.Len())
+		for i := 0; i < contents.Len(); i++ {
+			streams = append(streams, contents.Index(i))
+		}
+	default:
+		return nil, notATextStream(number)
+	}
+
+	// A page's decoded content is bounded before the library sees it, by decoding it here
+	// under a cap rather than by trusting the stream's /Length.
+	//
+	// /Length is the *compressed* size, so it is a lower bound on the work: a bomb declares
+	// a few hundred bytes and inflates to gigabytes, and a declared length is also
+	// uploader-written and therefore not evidence of anything. Counting the decoded bytes
+	// ourselves is what converts the bound from a claim into a measurement — the cost is
+	// one capped inflate per stream (io.LimitReader stops at the cap), and the library's
+	// own later inflate then works on something already known to be small.
+	//
+	// The alternative, refusing on the declared /Length, would refuse nothing that matters
+	// (a bomb declares a small length) and would refuse real pages whose /Length is written
+	// a few bytes short, which the library itself tolerates.
+	total := 0
+	for _, s := range streams {
+		if s.Kind() != pdf.Stream {
+			return nil, notATextStream(number)
+		}
+		if err := checkContentFilter(s, number); err != nil {
+			return nil, err
+		}
+		total += decodedContentBytes(s)
+		if total > maxPageContentBytes {
+			return nil, contentTooLarge(number)
+		}
+	}
+	return streams, nil
+}
+
+// decodedContentBytes counts a content stream's decoded bytes, stopping at
+// maxPageContentBytes+1 so a bomb costs one capped inflate instead of an unbounded one.
+//
+// Read errors are ignored on purpose: this is a measurement, and the decode that matters
+// happens in the library immediately afterwards, where a broken stream is either a
+// refusal (a recovered panic) or simply produces no text. Failing here would refuse a
+// page whose /Length is a few bytes pessimistic, which real documents are.
+func decodedContentBytes(s pdf.Value) int {
+	r := s.Reader()
+	defer r.Close()
+	n, _ := io.Copy(io.Discard, io.LimitReader(r, maxPageContentBytes+1))
+	return int(n)
+}
+
+// checkContentFilter refuses a content stream the library would panic on.
+//
+// read.go's applyFilter panics on any name it does not implement ("unknown filter") and
+// prints before panicking on an unknown predictor. Parse recovers those, so they are a
+// refusal rather than a crash, but a page-naming refusal is what the owner can act on.
+func checkContentFilter(s pdf.Value, number int) error {
+	filter := s.Key("Filter")
+	switch filter.Kind() {
+	case pdf.Null:
+		return nil
+	case pdf.Name:
+		return checkFilterName(filter.Name(), number)
+	case pdf.Array:
+		for i := 0; i < filter.Len(); i++ {
+			name := filter.Index(i)
+			if name.Kind() != pdf.Name {
+				return unsupportedContentFilter(number, name.String())
+			}
+			if err := checkFilterName(name.Name(), number); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return unsupportedContentFilter(number, filter.String())
+	}
+}
+
+// checkFilterName accepts the two filters a statement page uses. A bank's content stream
+// is FlateDecode; ASCII85Decode is the other one the library implements.
+func checkFilterName(name string, number int) error {
+	switch name {
+	case "FlateDecode", "ASCII85Decode":
+		return nil
+	}
+	return unsupportedContentFilter(number, "/"+name)
+}
+
+// The three refusals below are the whole vocabulary a page's structure can produce.
+func notATextStream(number int) *IntegrityError {
+	return &IntegrityError{Institution: "westpac", Problems: []Problem{{
+		Code:   ProblemUnreadable,
+		Detail: fmt.Sprintf("Page %d of the PDF has a content entry that is not a text stream, so its transactions cannot be read.", number),
+	}}}
+}
+
+func contentTooLarge(number int) *IntegrityError {
+	return &IntegrityError{Institution: "westpac", Problems: []Problem{{
+		Code:   ProblemUnreadable,
+		Detail: fmt.Sprintf("Page %d of the PDF has more content than a statement page can hold (over %d bytes), so it was not read.", number, maxPageContentBytes),
+	}}}
+}
+
+func unsupportedContentFilter(number int, filter string) *IntegrityError {
+	return &IntegrityError{Institution: "westpac", Problems: []Problem{{
+		Code:   ProblemUnreadable,
+		Detail: fmt.Sprintf("Page %d of the PDF compresses its content with %s, which this parser does not read.", number, filter),
+	}}}
 }
 
 // buildRow clusters one baseline's glyphs into words, left to right.

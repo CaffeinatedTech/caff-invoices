@@ -41,10 +41,15 @@ import (
 )
 
 // Statement upload limits. A statement is a few hundred kilobytes; 8 MiB is generous
-// for a multi-page PDF and small enough that a decompression bomb cannot be uploaded at
-// all. That bound covers bytes only: the page walk is bounded separately in
-// internal/banking (maxPDFPages), because `Pages /Count` is an uploader-chosen integer
-// and a 618-byte file can demand a million pages — see docs/reviews/M9-statements.md F1.
+// for a multi-page PDF. That bound covers bytes on the wire and *nothing else* — a
+// decompression bomb is not blocked by it, because the deflate ratio, not the upload
+// size, is the amplifier: measured in docs/reviews/M14-review.md P-F2, a 2.6 MB upload
+// inflated to 1 GiB and cost 15.7 GB before the old bound fired. The work per document
+// is bounded inside internal/banking instead: maxPageContentBytes refuses a page whose
+// decoded content is larger than a statement page can hold (before the library inflates
+// it), maxPageGlyphs and maxPageTextBytes bound what a page may produce, and maxPDFPages
+// / maxParseTime bound the walk. `Pages /Count` is an uploader-chosen integer, so the
+// page walk is driven by the real leaves — see docs/reviews/M9-statements.md F1.
 const (
 	maxStatementBytes = 8 << 20
 )

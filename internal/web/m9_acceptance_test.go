@@ -10,6 +10,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CaffeinatedTech/caff-invoices/internal/banking"
 	"github.com/CaffeinatedTech/caff-invoices/internal/store"
@@ -326,4 +328,74 @@ func countBankTransactions(t *testing.T, env *testEnv, accountID int64) int {
 		t.Fatalf("count transactions: %v", err)
 	}
 	return n
+}
+
+// TestACyclicContentsUploadIsRefusedFast is P-F1 at the HTTP boundary, which is where the
+// defect was reachable: an authenticated POST naming a 437-byte document whose
+// /Contents is the page itself used to pin a goroutine for the life of the process.
+//
+// It asserts the three things the review measured as broken. The response arrives (a
+// 422, not a hung connection); it arrives quickly; and nothing was written or kept. The
+// parse is what the handler calls before any store work, so a bounded parse is a bounded
+// request — but the assertion is on the request, because that is the surface an attacker
+// touches.
+func TestACyclicContentsUploadIsRefusedFast(t *testing.T) {
+	env, cookies, acct := loggedInEnv(t)
+	env.cfg.DataDir = t.TempDir()
+
+	// The review's exact shape: a page whose /Contents names the page.
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>",
+	}
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objs)+1)
+	for i, o := range objs {
+		offsets[i+1] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n", len(objs)+1)
+	b.WriteString("0000000000 65535 f \n")
+	for i := 1; i <= len(objs); i++ {
+		fmt.Fprintf(&b, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	raw := b.Bytes()
+	if len(raw) > 700 {
+		t.Fatalf("the fixture grew to %d bytes; it is meant to be a tiny upload", len(raw))
+	}
+
+	type result struct{ rec *httptest.ResponseRecorder }
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		done <- result{rec: env.uploadStatement(cookies, "cyclic.pdf", raw,
+			map[string]string{"account": strconv.FormatInt(acct, 10)})}
+	}()
+
+	var rec *httptest.ResponseRecorder
+	select {
+	case r := <-done:
+		rec = r.rec
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the upload handler was still running after 10s on a %d-byte document: the P-F1 defect is back", len(raw))
+	}
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 for a document whose /Contents is the page (body: %s)", rec.Code, rec.Body.String())
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("refusing the cyclic upload took %v", elapsed)
+	}
+	if n := countBankTransactions(t, env, acct); n != 0 {
+		t.Fatalf("%d transactions written by a refused import; want 0", n)
+	}
+	if rows := env.listQuarantine(); len(rows) != 0 {
+		t.Errorf("a structurally malformed PDF was quarantined (%d files); it is not a statement to re-read", len(rows))
+	}
 }
