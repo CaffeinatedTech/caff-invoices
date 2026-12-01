@@ -11,13 +11,17 @@ Status legend: `[ ]` not started · `[~]` in progress · `[x]` done and verified
 
 - **Completed:** M0–M13. All fourteen milestones. The last handover entry is at the end
   of `PROGRESS.md`.
-- **In progress: Milestone 14 — Review defects, catch-up, and reachability.** Every
-  deliverable is implemented and demonstrated (see the M14 entry in `PROGRESS.md`), and the
-  **adversarial review is now done**: `docs/reviews/M14-review.md`, three fresh sessions in
-  disposable worktrees, **verdict BLOCKED**. The **next task is resolving its findings**
-  under M14 — four blockers and nine should-fix, each with a reproduction and each to be
-  closed with a test that fails when the fix is reverted (not an assertion). The review is
-  committed unedited; resolution is appended to it in writing.
+- **Milestone 14 — Review defects, catch-up, and reachability: the blockers are closed.**
+  The adversarial review (`docs/reviews/M14-review.md`) returned **BLOCKED** on four blockers;
+  all four are now fixed, each verified by re-running the review's own reproduction against the
+  merged tree, and the resolution table is appended to that report. Two further review rounds
+  (`M14-review-round2.md` and the round-3 pass) found defects *in the fixes*, which are also
+  fixed and recorded — the parser took three rounds, and the honest claim is "every stream this
+  parser reaches is bounded", not "unbounded work is impossible".
+  **Still open, not blockers:** the round-1 should-fix and note findings (A-F1 "Mark selected
+  business" marks not-business, A-F2 the duplicate warning on a successful save, and the
+  M-F3…M-F8/P-F3…P-F8 items). They are listed in the resolution table; none is a money or
+  data-integrity defect. That is the next task under M14.
 - **Also completed: Milestone 15 — item codes (owner feedback, 2026-11-29).** Asked for
   during manual testing; planned in [`docs/plan-line-items-m15.md`](docs/plan-line-items-m15.md)
   and built. The catalogue (`/items`), the code on a line, the picker, the add-from-the-editor

@@ -3975,3 +3975,75 @@ is the "test that passes for the wrong reason" M14's own origin note warned abou
 resolution table to `docs/reviews/M14-review.md` (never deleting a finding). The parser
 blockers come first: they are reachable by one authenticated POST and they take the whole
 container down, which is worse than the backup permission window.
+
+## 2026-12-02 — the four M14 blockers are fixed, and the parser took three rounds
+
+Milestone: M14 (review defects, catch-up, and reachability)   Status: **blockers closed;
+should-fix findings remain open**
+
+The four blockers the adversarial review raised are fixed, each verified by re-running the
+review's own reproduction rather than trusting the fix's tests. The resolution table is
+appended to `docs/reviews/M14-review.md` and nothing was deleted from any report.
+
+**What was fixed**
+
+- **M-F1 backup mode.** `syscall.Umask(0o600 &^ 0o777 & 0o777)` is `Umask(0)`, which *clears*
+  the umask, so the vacuum's temp copy was `0666` for its whole life. Now `0o777 &^ 0o600`.
+  The guard test polled literals it computed itself and could not see the bug; it now polls the
+  real temp file during a real backup and fails if it never observes it.
+- **M-F2 allocator release.** The production code was right; the test proved nothing, because
+  it provoked the rollback with a cancelled context, which fails before the number is drawn.
+  It now forces the failure *after* the draw and asserts the allocator holds no claim.
+- **P-F1 the parser loop.** Took three rounds. Round 1 fixed the shapes the review tried;
+  round 1.5 found truncated streams still hung; round 2 found a truncated `/ToUnicode` CMap
+  bypassed everything. Final shape: one shared stream guard over `/Contents` and every font's
+  `/ToUnicode`, a decode-error refusal, a delimiter-balance scan that fails open on anything it
+  does not understand, and a 5 s deadline net that is now genuinely a net.
+- **P-F2 decompression bound.** Applied after inflation, so an 8.8 KB upload cost 93 MiB before
+  refusal. Now refused before the work, with the read capped by what the document has left.
+
+**The finding I made myself, and the one that nearly went wrong**
+
+Running the final battery I found a **per-page** budget where a document budget was needed: a
+61 KB upload declaring 200 pages × 16 fonts decoded 165 MiB and allocated 1065 MB in 2.0 s,
+with every page individually inside its own 1 MiB bound. Fixed in `80b0738`.
+
+The instructive part: my first attempt at that fix chose a 16 MB document cap having reasoned
+only that "a real page is ~5 KB". That reasoning was right about the ordinary case and I had not
+measured the largest legitimate one. Measuring showed a 200-page statement decodes to 953,000
+bytes — 5.7% of the allowance — so 16 MB is safe with ~17× headroom. Had I picked from intuition
+instead of measurement I could have shipped a cap that refused real 200-page statements, which
+is the "false refusal blocks a real import" failure the review had already warned about. There
+is now a positive-control test that fails if the cap is ever tightened below what a real
+200-page document needs.
+
+The money package's float scanner also rejected my first version of the cost assertions. That
+is the guard doing exactly its job, on test code.
+
+**Evidence**
+
+- 47 constructed documents across every hang class found in three rounds: **0 hangs, 0 leaked
+  goroutines, worst case 144 ms / 6 MB**. The battery includes cyclic and non-stream
+  `/Contents`, truncated and corrupt streams, eight unbalanced-delimiter shapes, deflate bombs,
+  `/DecodeParms` amplification, truncated/unbalanced/filter-bombed `/ToUnicode`, inline images
+  with each risky payload byte, and both per-page and per-document font amplification.
+- Legitimate documents unaffected: committed fixtures, a 200-page dense statement (1.07 s, which
+  is the library's glyph work), and every balanced control parse to identical rows.
+- `go build`, `go vet`, `gofmt -l .` clean; `go test ./...` green, all 12 packages, offline.
+
+**Process notes, because they cost time and will again**
+
+- The terminal running pi was killed three times mid-review, taking the child runners with it.
+  Not OOM (no kernel OOM events, 24 GB free, systemd-oomd idle), not the subagent: the
+  `undici.install` line in the stderr logs appears on completed runs too and is harmless. It is
+  the process tree being hung up. Running pi under tmux/abduco is the fix; the round-3 review was
+  therefore completed by the orchestrator inline.
+- Two builder sessions burned their 30-minute wall on measurement before writing code. The
+  measurement was valuable (it is where the 17–98 B/run figures came from) but the split should
+  have been explicit: measure in one session, implement in the next.
+
+**Open, not blockers** — the next task under M14: A-F1 ("Mark selected business" marks lines
+*not* business, because a hidden `business=no` input serialises before the pressed button), A-F2
+(the F2.5 duplicate warning never renders on a successful duplicate save), and the remaining
+should-fix and note findings from round 1. None is a money or data-integrity defect; all are
+listed in the resolution table with their reproductions.
