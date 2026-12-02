@@ -569,7 +569,7 @@ func scanStatement(row rowScanner) (Statement, error) {
 // find them: measured, it removes nothing and leaves the personal financial document
 // on the volume forever. The real sweep lives with the files it owns, in
 // internal/web (web.SweepQuarantine), and cmd/caff-invoices/serve.go calls it at
-// startup. See docs/reviews/M9-statements.md F3.
+// startup.
 
 // ------------------------------------------------------------- bank transactions
 
@@ -857,7 +857,7 @@ func requireDebitLine(ctx context.Context, ex execer, id int64) error {
 // cannot be claimed by two different credits — is requireUnallocatedPayment, and it
 // had to be added because this function alone let a $500 deposit be matched to the
 // same $500 payment from two different credits, i.e. $1000 of "matched income"
-// against one real receipt (docs/reviews/M9-statements.md F5).
+// against one real receipt.
 func requireUnusedAmount(ctx context.Context, ex execer, transactionID int64, amount money.Cents, excludeMatchID int64) error {
 	t, err := getTransactionInTx(ctx, ex, transactionID)
 	if err != nil {
@@ -887,8 +887,8 @@ func requireUnusedAmount(ctx context.Context, ex execer, transactionID int64, am
 // attached to the *same* line twice. It does not stop one payment being attached to two
 // different lines, which is the real defect: two credits of $500 each matched to one
 // $500 payment count $1,000 of income against a single deposit, and the M8 guard on
-// deleting a matched payment then holds that payment hostage (docs/reviews/M9-statements.md
-// F5). The cap is the payment's own amount, on the same reasoning as the line cap.
+// deleting a matched payment then holds that payment hostage. The cap is the payment's
+// own amount, on the same reasoning as the line cap.
 func requireUnallocatedPayment(ctx context.Context, ex execer, paymentID int64, amount money.Cents) error {
 	var paymentCents int64
 	err := ex.QueryRowContext(ctx,

@@ -11,4 +11,4 @@ fixtures/*.ofx
 fixtures/*.qif
 fixtures/*.xlsx
 *.csv
-!../docs/reviews/fixtures/*.csv
+!../**/testdata/*.csv

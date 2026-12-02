@@ -1,6 +1,6 @@
 package web
 
-// M6 acceptance criteria (PLAN.md) as requests against the real handler chain.
+// M6 acceptance criteria (docs/requirements.md §9) as requests against the real handler chain.
 //
 // internal/pdf proves the document; this proves the app produces one, stores it,
 // serves the stored bytes, and cannot be made to serve a document that is not the

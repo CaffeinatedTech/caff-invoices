@@ -368,7 +368,7 @@ func TestAmountsAreIntegerCents(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Untrusted-structure guards (docs/reviews/M9-statements.md F1, F2).
+// Untrusted-structure guards.
 //
 // The two properties here are about the *shape* of the document rather than its
 // numbers, because the numbers are only reached after the page walk. Both were

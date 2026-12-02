@@ -341,8 +341,7 @@ func (s *Server) handleExpenseCreate(w http.ResponseWriter, r *http.Request) {
 	// Cap the body before anything reads it. ParseMultipartForm's argument is *memory*,
 	// not total bytes: without this, a 40 MB body is fully read and spooled to $TMPDIR
 	// before the store's 10 MiB check can refuse it, which on a read-only-root container
-	// with only /data mounted is a way to fill the filesystem
-	// (docs/reviews/M10-expenses.md F1).
+	// with only /data mounted is a way to fill the filesystem.
 	if err := parseExpenseForm(r); err != nil {
 		s.renderExpenseFormError(w, r, 0, expenseForm{}, "That upload could not be read. A receipt must be 10 MB or smaller.")
 		return
@@ -525,8 +524,8 @@ func receiptFromMultipart(r *http.Request) (*store.ReceiptUpload, error) {
 	if len(data) == 0 {
 		// An empty file is a refusal, not "no attachment". Returning nil here made the
 		// expense save without the receipt and say nothing, so an owner who believed they
-		// had attached it lost it silently — the one failure they would never notice
-		// (docs/reviews/M10-expenses.md N-7). A chosen-but-empty file is a mistake to
+		// had attached it lost it silently — the one failure they would never notice.
+		// A chosen-but-empty file is a mistake to
 		// report, and a request with no file at all never reaches here.
 		return nil, errors.New("That receipt file is empty.")
 	}
@@ -601,8 +600,7 @@ func (s *Server) handleExpenseReceipt(w http.ResponseWriter, r *http.Request) {
 	}
 	// ReadVerified, not Read: the recorded checksum is the whole reason a receipt is a
 	// five-year record rather than a file. A mismatch is reported as a 500 with the
-	// hashes logged, never served as if it were the attachment the owner kept
-	// (docs/reviews/M10-expenses.md F2).
+	// hashes logged, never served as if it were the attachment the owner kept.
 	data, _, err := blobs.ReadVerified(r.Context(), s.st.DB(), key)
 	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
@@ -652,8 +650,7 @@ func receiptDownloadName(key, contentType string) string {
 // The bank-line context is re-established from the request, because losing it here was a
 // real defect: after a refusal the re-shown form had no `match_transaction` field and a
 // "Record the expense" label, so a retry recorded an UNMATCHED expense with no warning —
-// the one-action promise of F7.6.2 silently degraded to a two-step that looked like one
-// (docs/reviews/M10-expenses.md F3).
+// the one-action promise of F7.6.2 silently degraded to a two-step that looked like one.
 func (s *Server) renderExpenseFormError(w http.ResponseWriter, r *http.Request, id int64, form expenseForm, msg string) {
 	model := expenseFormPage{
 		page:          s.shell(r, "Record an expense"),

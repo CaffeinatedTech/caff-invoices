@@ -74,7 +74,7 @@ func (s statementFixture) build() []byte {
 	header := func(pageNo, total int) {
 		pdf.text(colDate, y, 11, "Westpac Banking Corporation")
 		y -= 14
-		pdf.text(colDate, y, 7, "ABN 33 007 457 141")
+		pdf.text(colDate, y, 7, "ABN 00 000 000 000")
 		pdf.textRight(colBalance+s.offset.balance, y, 7, fmt.Sprintf("Page %d of %d", pageNo, total))
 		y -= 4
 		y -= leading

@@ -184,9 +184,8 @@ func (b *BlobStore) Put(data []byte, contentType, originalName string) (StoredBl
 
 // Read returns a stored receipt's bytes.
 //
-// It does **not** verify the recorded checksum, and the comment here used to say it did
-// (docs/reviews/M10-expenses.md F2 verified a tampered file downloading byte-for-byte
-// while two comments and a migration claimed a check existed). The verification lives in
+// It does **not** verify the recorded checksum, though a comment here once claimed it did
+// while two other comments and a migration claimed a check existed. The verification lives in
 // ReadVerified, which is what the download path and the store's own metadata writer use;
 // keeping the plain read is deliberate, because Discard and the orphan-cleanup path need
 // to touch a file's existence without paying for a hash they will ignore.
@@ -261,7 +260,7 @@ func newBlobKey() (string, error) {
 // The hash and size come from the StoredBlob that Put returned — the bytes that were
 // uploaded — not from re-reading the file. Re-reading made the recorded value "whatever
 // was on disk a moment after the write", which is precisely the claim an integrity check
-// must not make (docs/reviews/M10-expenses.md F2).
+// must not make.
 func recordBlobMeta(ctx context.Context, ex execer, stored StoredBlob) error {
 	_, err := ex.ExecContext(ctx,
 		`INSERT INTO receipt_blobs (key, original_name, content_type, byte_size, content_hash, created_at)

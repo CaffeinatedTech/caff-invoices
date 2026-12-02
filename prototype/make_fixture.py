@@ -68,7 +68,7 @@ class Page:
 def header_block(p, page_no, total):
     p.text(COL["date"], "Westpac Banking Corporation", font="Helvetica-Bold", size=11)
     p.y -= 14
-    p.left("ABN 33 007 457 141", size=7)
+    p.left("ABN 00 000 000 000", size=7)
     p.text(COL["balance"], f"Page {page_no} of {total}", size=7, right=True)
     p.y -= 4
     p.gap()

@@ -1,6 +1,6 @@
 package web
 
-// M5 acceptance criteria (PLAN.md) as requests against the real handler chain.
+// M5 acceptance criteria (docs/requirements.md §9) as requests against the real handler chain.
 //
 // These exist for the same reason M4's do: the store tests prove the invariants,
 // and these prove that the *screens* cannot be used to get around them — a forged

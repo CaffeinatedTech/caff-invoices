@@ -100,7 +100,7 @@ func TestRunBadFlagExitsTwo(t *testing.T) {
 	}
 }
 
-// TestRunHealthcheckFailsWithoutDatabase is the M0 contract from PLAN.md: no
+// TestRunHealthcheckFailsWithoutDatabase is the M0 contract from the M0 contract: no
 // database means a non-zero exit, with the reason stated.
 func TestRunHealthcheckFailsWithoutDatabase(t *testing.T) {
 	requiredEnv(t)

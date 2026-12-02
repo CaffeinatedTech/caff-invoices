@@ -13,7 +13,9 @@
 # Real bank statements and receipts contain personal data
 prototype/fixtures/*.pdf
 prototype/*.pdf
-!docs/reviews/fixtures/
+# Committed test fixtures (the PDF determinism sample) live under testdata/,
+# which is a Go convention and is not bank data. Everything else .pdf stays out.
+!**/testdata/*.pdf
 *.pdf.tmp
 
 # Secrets

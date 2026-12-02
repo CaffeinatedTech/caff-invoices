@@ -48,7 +48,7 @@ const (
 	// maxPageContentBytes bounds a page's content stream as *decoded* — the bytes the PDF
 	// library inflates, lexes and interprets before a single glyph exists. The two bounds
 	// above are applied to the result of that work, so they cannot stop it: measured in
-	// docs/reviews/M14-review.md P-F2, an 8,859-byte upload whose stream inflated to
+	// during review, an 8,859-byte upload whose stream inflated to
 	// 3.4 MB cost 93 MiB of allocation before maxPageGlyphs fired, a 2.6 MB upload cost
 	// 15.7 GB and 68 s, and the 8 MiB upload cap is no help because the deflate ratio, not
 	// the wire size, is the amplifier.
@@ -65,16 +65,15 @@ const (
 	// fine, and it is why the constant does not change: a real statement page is 2.4–5.5 KB
 	// of content, so 1 MiB is 190–400× headroom, and a page that exceeds it is not a
 	// statement whatever its run count. Refusing it here costs nothing legitimate.
-	// (docs/reviews/M14-review.md F3, and round 2's F6: earlier versions of this comment
-	// claimed the bounds agree at ~300 KiB, or that the minimal run is 53 B, and both were
-	// wrong by the measurements above.)
+	//
+	// An earlier version of this comment claimed the bounds agree at ~300 KiB and that the
+	// minimal run is 53 B. Both were wrong by the measurements above.
 	maxPageContentBytes = 1 << 20
 	// maxStreamColumns bounds a /DecodeParms /Columns value. The PNG predictor's row
 	// buffers are the one place a *filter parameter* — a number the uploader writes — is
 	// turned into an allocation inside the library, before any bound of ours can see the
 	// bytes: read.go's applyFilter does `make([]byte, 1+columns)` twice, so a 519-byte
-	// upload declaring Columns 8589934592 allocated 16 GiB (docs/reviews/M14-review.md
-	// round 2, F3).
+	// upload declaring Columns 8589934592 allocated 16 GiB.
 	//
 	// 64 KiB is generous rather than tight, because the legitimate use of a predictor is an
 	// image, and an image is not something this parser reads. A statement's *content* stream
@@ -151,8 +150,8 @@ func glyphRows(page pdf.Page, number int, budget *decodeBudget) ([]textRow, erro
 	//
 	// budget is the *document's* decode allowance, not this page's. Charging per page alone
 	// let a 61 KB upload declare 200 pages of 16 fonts at ~0.8 MiB each — 165 MiB of decode
-	// and 1065 MB allocated in 2 s, every page individually inside its own 1 MiB bound
-	// (docs/reviews/M14-review-round3.md, measured). The allowance is therefore shared by
+	// and 1065 MB allocated in 2 s, every page individually inside its own 1 MiB bound.
+	// The allowance is therefore shared by
 	// every page, so the cost of a document is bounded by the document, exactly like the
 	// page walk and the glyph count are.
 	streams, err := contentStreams(page, number, budget)
@@ -432,7 +431,7 @@ func (g *pageStreamGuard) check(s pdf.Value, what streamSubject) error {
 // guardFontStreams runs every font's /ToUnicode stream that Content() will interpret
 // through the same gate as /Contents.
 //
-// This is the blocker docs/reviews/M14-review.md round 2 F1 reproduced: /Contents was
+// This is the blocker the second review round reproduced: /Contents was
 // guarded, /ToUnicode was not, and the library lexes it with the same lexer from the same
 // Content() call. A truncated /ToUnicode therefore hung exactly as a truncated /Contents
 // did — measured at f7fccae on an 801-byte document: 5.0 s, 1337 MB allocated, one spinning
@@ -474,7 +473,7 @@ func guardFontStreams(page pdf.Page, number int, budget *decodeBudget) error {
 // and refuses the stream if it does not decode.
 //
 // A decode error has three possible consequences in the library, not two, and the third
-// is why this returned no error before (docs/reviews/M14-review.md P-F1 residual):
+// is why an earlier version of this function returned no error:
 //
 //  1. a panic, which Parse recovers into a refusal — the shape checkContentFilter relies
 //     on;
@@ -785,7 +784,7 @@ func isPDFSpace(c byte) bool {
 // (`pngUpReader{r: zr, hist: make([]byte, 1+columns), tmp: make([]byte, 1+columns)}`), so
 // the allocation happens before io.LimitReader can bound anything downstream. Measured at
 // f7fccae: a 519-byte upload declaring `/Columns 8589934592` allocated 16387 MB; the same
-// document at `/Columns 1000` allocated 0.1 MB. docs/reviews/M14-review.md round 2, F3.
+// document at `/Columns 1000` allocated 0.1 MB.
 func checkStreamFilter(s pdf.Value, number int, what streamSubject) error {
 	filter := s.Key("Filter")
 	parms := s.Key("DecodeParms")

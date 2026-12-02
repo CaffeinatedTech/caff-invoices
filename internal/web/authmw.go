@@ -138,8 +138,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			// and reading the form parses (and spools) the whole body with Go's 32 MB
 			// default. A handler-level MaxBytesReader is too late: measured, the
 			// middleware had already read the full 25 MB body by the time the handler
-			// installed its own cap (docs/reviews/M10-expenses.md F1, which landed the
-			// handler cap and left this path open).
+			// installed its own cap.
 			//
 			// The largest body any route accepts is a receipt (10 MiB) or a statement
 			// (8 MiB), so one constant covers every route with room for framing. A route

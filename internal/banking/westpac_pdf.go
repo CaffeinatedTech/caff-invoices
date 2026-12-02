@@ -77,7 +77,7 @@ var summaryLabels = []string{"opening balance", "total credits", "total debits",
 // an unsupported filter (`panic("unknown filter " + name)` in read.go), which
 // would otherwise surface as a 500 from the request's panic middleware instead of
 // the 422 "cannot be proven complete" the screen promises, and would take the
-// goroutine with it (docs/reviews/M9-statements.md F2). Recovering here keeps the
+// goroutine with it. Recovering here keeps the
 // refusal vocabulary — an *IntegrityError with a problem code — the only way a bad
 // document can come out.
 func (westpacPDF) Parse(raw []byte) (st *Statement, err error) {
@@ -497,7 +497,7 @@ type pdfDocument struct{ r *pdf.Reader }
 // 618-byte upload declaring `Count 1000` cost 4.1 s, and `Count 1000000` did not
 // finish in 300 s — one authenticated POST pinning a goroutine for as long as the
 // uploader likes. The 8 MiB upload cap bounds bytes, not work, so it cannot catch
-// this (docs/reviews/M9-statements.md F1).
+// this.
 //
 // 200 is far above any real statement (the Westpac eStatement is 3 pages) and far
 // below a size that costs noticeable work.
@@ -521,13 +521,13 @@ const maxPDFPageTreeDepth = 10
 // pageLeaves), so neither the work nor the answer can be inflated by an uploader-written
 // integer: `/Count` is returned verbatim by the library (dslipak pdf v0.0.2, page.go:58)
 // with no cross-check against `/Kids`, and a measured 618-byte upload declaring
-// `Count 1000000` did not finish in 300 s (docs/reviews/M9-statements.md F1).
+// `Count 1000000` did not finish in 300 s.
 //
 // The time bound is defence in depth and it is deliberately the *last* of four lines. The
 // first three are contentStreams in pdfdoc.go, and each refuses a shape before the library
 // gets to inflate or interpret it: the structural shape of /Contents, the filter, and the
 // stream's own bytes (does it decode, does it leave a delimiter open). That is what stops
-// the endless /Contents loop in docs/reviews/M14-review.md P-F1, and it is a refusal rather
+// the endless /Contents loop the review reproduced, and it is a refusal rather
 // than a timeout. This wrapper exists because a structural check can only refuse the shapes
 // someone thought of, so a page walk that cannot outlive a bounded time is the difference
 // between one wedged request and a wedged process.
@@ -543,8 +543,8 @@ const maxPDFPageTreeDepth = 10
 // /Contents (guarded by contentStreams) and each font's /ToUnicode (guarded by
 // guardFontStreams) — and both go through pageStreamGuard.check, so a stream of either kind
 // that truncates, fails its filter or leaves a delimiter open is refused in milliseconds.
-// The list is written out in the comment above pageStreamGuard for that reason: round 1 of
-// docs/reviews/M14-review.md found /Contents, round 2 found the font's /ToUnicode hanging an
+// The list is written out in the comment above pageStreamGuard for that reason: the first
+// review round found /Contents, the second found the font's /ToUnicode hanging an
 // 801-byte upload for 5 s, and each time the note here had claimed the class was closed. It
 // is not closed; it is enumerated. A future stream device — anything this library starts
 // handing to Interpret, or any new call into it — must be added to that list and routed

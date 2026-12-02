@@ -8,7 +8,7 @@ package web
 // file is named by a generated opaque key in `<data>/statements/`, deliberately, so an
 // attacker-controlled name never forms a path. The mismatch meant `os.Remove` was always
 // an ErrNotExist, which was swallowed, so a refused import's personal financial document
-// sat on the volume indefinitely. See docs/reviews/M9-statements.md F3.
+// sat on the volume indefinitely.
 
 import (
 	"os"

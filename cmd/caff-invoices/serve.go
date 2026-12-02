@@ -65,7 +65,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	//
 	// The sweep lives in internal/web because it owns the files: a quarantined
 	// statement is named by a generated opaque key, not by the uploaded filename the
-	// statement row records (docs/reviews/M9-statements.md F3).
+	// statement row records.
 	if dir, derr := statementsDir(cfg.DataDir); derr != nil {
 		logger.Warn("locate the statement quarantine directory", "err", derr)
 	} else if removed, serr := web.SweepQuarantine(dir, cfg.StatementGrace, time.Now()); serr != nil {

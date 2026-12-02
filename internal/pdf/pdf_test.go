@@ -483,7 +483,7 @@ func TestPDFPassesAValidityCheck(t *testing.T) {
 }
 
 // TestSampleIsCommittedUnderFixtures writes the acceptance sample to
-// docs/reviews/fixtures when UPDATE_FIXTURES is set, and otherwise asserts the
+// testdata/ when UPDATE_FIXTURES is set, and otherwise asserts the
 // committed one still renders byte-identically. That is what makes the fixture a
 // regression test rather than a screenshot.
 func TestSampleIsCommittedUnderFixtures(t *testing.T) {
@@ -491,10 +491,10 @@ func TestSampleIsCommittedUnderFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render() error = %v", err)
 	}
-	const path = "../../docs/reviews/fixtures/invoice-sample.pdf"
+	const path = "testdata/invoice-sample.pdf"
 
 	if os.Getenv("UPDATE_FIXTURES") != "" {
-		if err := os.MkdirAll("../../docs/reviews/fixtures", 0o755); err != nil {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
 			t.Fatalf("mkdir fixtures: %v", err)
 		}
 		if err := os.WriteFile(path, out, 0o644); err != nil {

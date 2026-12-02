@@ -1,7 +1,7 @@
 # Real bank statements and exports contain personal data (names, BSBs, account
 # numbers, spending). Nothing in this directory is committed except this file
-# and README.md. Committed fixtures belong in docs/reviews/fixtures/ and must be
-# fully synthetic.
+# and README.md. A fixture that must be committed goes in a Go package's
+# testdata/ directory and must be fully synthetic.
 *
 !.gitignore
 !README.md

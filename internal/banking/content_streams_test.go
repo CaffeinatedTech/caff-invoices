@@ -4,7 +4,7 @@ package banking
 // interpret a page's content stream: the shape of /Contents, the size of what it
 // decodes to, and the deadline around the whole walk.
 //
-// These are the two blockers in docs/reviews/M14-review.md, P-F1 and P-F2, and they
+// These are the two blockers the parser review found, P-F1 and P-F2, and they
 // share one root cause: every other bound in this package (maxPageGlyphs,
 // maxPageTextBytes, maxPDFPages) is applied to the *result* of the library's work, so
 // none of them can stop the work itself. The tests below therefore assert on cost and
@@ -65,7 +65,7 @@ func parseWithDeadline(t *testing.T, raw []byte) (*Statement, error, time.Durati
 	}
 }
 
-// cyclicContentsPDF is the exact shape docs/reviews/M14-review.md P-F1 reproduced: a
+// cyclicContentsPDF is the exact shape the first of them reproduced: a
 // 437-byte document whose page names itself as its own /Contents.
 //
 // It is built longhand rather than through the fixture writer because the fixture
@@ -306,7 +306,7 @@ func blankPagePDF(t *testing.T) []byte {
 //
 // Uncompressed, the operators would be larger than the upload cap. Deflated, the same
 // document is a few kilobytes on the wire and megabytes after inflation, which is
-// exactly the asymmetry docs/reviews/M14-review.md P-F2 measured: the 8 MiB upload cap
+// exactly the asymmetry that was measured: the 8 MiB upload cap
 // bounds the wire, and the deflate ratio is the amplifier.
 func deflatedBombPDF(t *testing.T, draws int) []byte {
 	t.Helper()
@@ -489,7 +489,7 @@ func TestAnUnsupportedContentFilterIsARefusalNotAPanic(t *testing.T) {
 // structure. A structural guard that refused it here would turn a clean "your debits do
 // not add up" into "the PDF is malformed".
 //
-// docs/reviews/M14-review.md F3's note applies: the real Westpac eStatement is gitignored
+// The review's own caveat applies here: the real Westpac eStatement is gitignored
 // and was NOT opened, so every claim about real documents here rests on these synthetic
 // fixtures being faithful to it (docs/research/bank-statement-parsing.md §6).
 func TestTheCommittedFixtureStillPassesEveryGuard(t *testing.T) {
@@ -1120,7 +1120,7 @@ func TestBalancedButUnusualOperatorsStillParse(t *testing.T) {
 
 // toUnicodeStatementPDF builds a one-page statement whose /F2 is a subset font carrying a
 // /ToUnicode CMap — the normal shape of any document that has been re-saved or "printed to
-// PDF", and the shape docs/reviews/M14-review.md round 2 F1 used.
+// PDF", and the shape the second review round used to hang the lexer.
 //
 // cmap is the whole CMap stream object (dictionary plus `stream … endstream`), so a caller
 // can lie about its /Length, deflate it, or attach a filter. The content stream is a real

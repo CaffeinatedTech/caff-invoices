@@ -1,6 +1,6 @@
 package web
 
-// M4 acceptance criteria (PLAN.md) as requests against the real handler chain.
+// M4 acceptance criteria (docs/requirements.md §9) as requests against the real handler chain.
 //
 // The point of these over the store tests is that the *screens* are what a user and
 // a reviewer see: the CSRF wiring, the Q5 behaviour (same form, values preserved on a

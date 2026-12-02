@@ -43,13 +43,13 @@ import (
 // Statement upload limits. A statement is a few hundred kilobytes; 8 MiB is generous
 // for a multi-page PDF. That bound covers bytes on the wire and *nothing else* — a
 // decompression bomb is not blocked by it, because the deflate ratio, not the upload
-// size, is the amplifier: measured in docs/reviews/M14-review.md P-F2, a 2.6 MB upload
+// size, is the amplifier: measured during review, a 2.6 MB upload
 // inflated to 1 GiB and cost 15.7 GB before the old bound fired. The work per document
 // is bounded inside internal/banking instead: maxPageContentBytes refuses a page whose
 // decoded content is larger than a statement page can hold (before the library inflates
 // it), maxPageGlyphs and maxPageTextBytes bound what a page may produce, and maxPDFPages
 // / maxParseTime bound the walk. `Pages /Count` is an uploader-chosen integer, so the
-// page walk is driven by the real leaves — see docs/reviews/M9-statements.md F1.
+// page walk is driven by the real leaves.
 const (
 	maxStatementBytes = 8 << 20
 )
@@ -530,8 +530,8 @@ func (s *Server) handleMatch(w http.ResponseWriter, r *http.Request) {
 		}
 		// Business lines are surfaced to the top. A line that is *already matched* goes
 		// with them regardless of classification: it is the one thing on this screen the
-		// owner has already decided about, and its un-match form has to be reachable
-		// (docs/reviews/M9-statements.md F4 — the handler existed with nothing to reach it).
+		// owner has already decided about, and its un-match form has to be reachable.
+		// It existed with nothing linking to it until a review caught that.
 		if row.Business == "Business" || (l.Business == nil && row.Credit) || l.Matched {
 			model.Business = append(model.Business, row)
 		} else {
@@ -753,8 +753,7 @@ func (s *Server) handleMarkBusiness(w http.ResponseWriter, r *http.Request) {
 	// The classification is a closed list, and an absent value is a refusal rather than
 	// "not business". The template always sends the button's value, so this is not
 	// reachable from the UI — but defaulting a bulk action to its destructive direction is
-	// one stray request away from clearing classifications the owner made deliberately
-	// (docs/reviews/M9-statements.md N4).
+	// one stray request away from clearing classifications the owner made deliberately.
 	var business bool
 	switch r.FormValue("business") {
 	case "yes":

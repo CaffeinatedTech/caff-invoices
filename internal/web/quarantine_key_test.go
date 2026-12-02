@@ -1,6 +1,6 @@
 package web
 
-// The quarantine key guard (docs/reviews/M9-statements.md N3).
+// The quarantine key guard.
 //
 // The review demonstrated that weakening `validQuarantineKey` to `key != ""` lets the
 // discard form delete `../victim` outside the quarantine directory, and that no test in

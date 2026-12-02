@@ -1,6 +1,6 @@
 package web
 
-// M8 acceptance criteria (PLAN.md) as requests against the real handler chain.
+// M8 acceptance criteria (docs/requirements.md §9) as requests against the real handler chain.
 //
 // The store tests prove the invariants; these prove the *screens* cannot be used to
 // get around them: a payment posted to a voided invoice, a budget for the derived
