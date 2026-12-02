@@ -1,0 +1,26 @@
+# The database, the expense receipts, and nothing else.
+#
+# ReadWriteOnce is correct, not a limitation to work around: one SQLite file, one
+# writer (see "Recreate" in 40-deployment.yaml). Do not use ReadWriteMany here to
+# try to scale the app out — SQLite does not become multi-writer by giving it a
+# shared filesystem.
+#
+# 1Gi is plenty for the ledger. `blobs/` (expense receipts, ATO five-year
+# retention) is the part that grows; if you keep receipts as large photos, size
+# for them here.
+#
+# storageClassName: choose ONE, and pick the one that gives you snapshots.
+#   longhorn    — replicated, volume snapshots, off-cluster S3 backup. Preferred.
+#   local-path  — k3s default, pinned to one node, no snapshots, no replication.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: caff-invoices-data
+  namespace: caff-invoices
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: longhorn # EDIT: or local-path
+  resources:
+    requests:
+      storage: 1Gi

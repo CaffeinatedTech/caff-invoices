@@ -23,18 +23,25 @@ is not the same disk as the backups.
 
 The same applies to a restore: a backup restored without its matching key is worthless.
 
+## Licence and intended use
+
+MIT — see [`LICENSE`](LICENSE).
+
+**Run this behind a private network.** It is a single-user tool: one account, no account
+recovery, no multi-user model, and no protections designed for a hostile internet. The
+intended deployment is a container reachable only over Tailscale (or an equivalent VPN),
+where the login form is not on the public internet at all. Exposing it on a public hostname
+without an authenticating proxy in front is not supported.
+
 ## Read this first
 
 | Document | What it is |
 |---|---|
 | [`docs/requirements.md`](docs/requirements.md) | The spec. Behaviour changes require an edit here. |
 | [`AGENTS.md`](AGENTS.md) | Rules for agents and humans working in the repo. |
-| [`PLAN.md`](PLAN.md) | Milestone plan and how to orchestrate it with subagents. |
-| [`PROGRESS.md`](PROGRESS.md) | What has actually happened, session by session. |
 | [`docs/decisions/`](docs/decisions/) | ADRs, including the ones that are deliberately still open. |
 | [`docs/research/`](docs/research/) | Evidence: bank statement parsing, email deliverability. |
-| [`docs/runbooks/`](docs/runbooks/) | Backup/restore, email verification, deployment procedures. |
-| [`docs/reviews/`](docs/reviews/) | Adversarial review protocol and reports. |
+| [`docs/runbooks/`](docs/runbooks/) | Kubernetes deployment, backup/restore, email verification. |
 
 ## What it will do
 
@@ -222,22 +229,29 @@ Use a **named volume** (`-v caff-data:/data`) or a host directory already chowne
 uid 65532. A plain bind mount of a root-owned directory discards the image's `/data`
 ownership and the container then cannot create its database.
 
-**This image has never been built in this repository's build environment** — no Docker
-daemon was available. It is reviewed by inspection against checklist D in
-[`docs/runbooks/deployment.md`](docs/runbooks/deployment.md) and matters of fact about it
-are recorded as unverified until the owner builds it.
+The image is built and smoke-tested in CI: `.github/workflows/docker.yml` builds it and
+boots it against a fresh encrypted database, and `.github/workflows/release.yml` publishes
+`vX.Y.Z`, `latest` and `sha-<7>` tags for `linux/amd64` and `linux/arm64` to
+`ghcr.io/caffeinatedtech/caff-invoices` on a `v*` tag.
 
 ## Deployment
 
-The handover list — every remaining step as a concrete command, and what it needs — is in
-[`docs/runbooks/deployment.md`](docs/runbooks/deployment.md). Section D is the Dockerfile
-inspection checklist; E–I are owner-executed and each carries `PENDING OWNER`. PR
-`PROGRESS.md` § "M13 — handover checklist" is the short version for the day of the
-deploy.
+The supported deployment is Kubernetes: [`deploy/k8s/`](deploy/k8s/) holds a set of
+templates to edit, and [`docs/runbooks/kubernetes.md`](docs/runbooks/kubernetes.md) explains
+the parts that are not obvious from the YAML — why the Deployment is `Recreate`, why
+migrations run in an initContainer, and why `CAFF_TRUST_PROXY` is deliberately unset.
+
+**The intended deployment is behind a private network (Tailscale).** There is one account,
+no account recovery and no multi-user model. It is not hardened for a public hostname; do
+not port-forward it.
+
+[`docs/runbooks/deployment.md`](docs/runbooks/deployment.md) is the older Coolify-oriented
+checklist, kept for its Dockerfile inspection section (D).
+
 
 ## Prototype
 
 `prototype/` is research output, not shipped code — a Python statement parser proving
-the approach against a real Westpac eStatement, with 15 passing tests. `PLAN.md` M9
-ports the design into `internal/banking`. Its fixtures contain personal data and are
+the approach against a real Westpac eStatement, with 15 passing tests. The design it proved
+now lives in `internal/banking`. Its fixtures contain personal data and are
 gitignored; never add one to git.

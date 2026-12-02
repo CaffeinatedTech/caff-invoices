@@ -469,7 +469,7 @@ Explicitly out of scope, and the UI must not ask for them:
     version instead of replacing the current one. This is not pedantry: a configuration
     change (flipping `GST_REGISTERED`) changes every figure and the heading without
     changing the layout, so a layout-version key would refuse the corrected document as a
-    duplicate. Found by a live drill, recorded in `docs/reviews/M6-documents.md`.
+    duplicate. Found by a live drill.
 - **F9.2** Rendering is deterministic: the same invoice renders byte-identical output
   for the same generator version (no timestamps inside the PDF beyond the invoice's own
   dates, no random document IDs re-randomised per render).
@@ -863,6 +863,6 @@ that screen's own reader rather than a second sum, so the two cannot disagree.
 
 A milestone is done when: its acceptance criteria are met and demonstrated; `go build`,
 `go vet`, `gofmt`, `go test` are clean offline; the new behaviour is reflected in this
-document; `PLAN.md` checkboxes are ticked and `PROGRESS.md` appended; an adversarial
-review (`docs/reviews/`) has been run for anything touching money, auth, or the parser;
-and no secret, real customer detail, or database key appears in the repo.
+document; an adversarial review has been run for anything touching money, auth, or the
+parser, with findings either fixed or explicitly accepted in writing; and no secret, real
+customer detail, or database key appears in the repo.

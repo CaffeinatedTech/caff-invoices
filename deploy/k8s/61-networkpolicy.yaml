@@ -1,0 +1,78 @@
+# Deny-by-default shapes the ingress and the egress this app actually needs.
+#
+# CAVEAT: this only has teeth if your cluster runs a NetworkPolicy controller.
+# k3s ships flannel WITHOUT one by default, so on a stock k3s these objects apply
+# cleanly and enforce nothing. That is why they are documentation-of-intent here
+# rather than a security guarantee — the real control is that the ingress is
+# tailnet-only.
+#
+# If you add kube-router/calico, check the node CIDR and the SMTP egress rules
+# before assuming this works: a wrong egress rule makes invoice email fail at send
+# time, not at startup.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: caff-invoices-ingress
+  namespace: caff-invoices
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: caff-invoices
+  policyTypes: [Ingress]
+  ingress:
+    # The Tailscale operator's proxy pods live in the `tailscale` namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tailscale
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: caff-invoices-egress
+  namespace: caff-invoices
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: caff-invoices
+  policyTypes: [Egress]
+  egress:
+    # DNS. Without this nothing resolves and every outbound call fails with a
+    # message that looks like a network problem rather than a policy problem.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # SMTP submission and bounce-polling IMAP. EDIT: replace 0.0.0.0/0 with your
+    # mail server's address — or a podSelector if Stalwart runs in this cluster
+    # (in homelab-k8s it is `default/stalwart`, so:
+    #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: default}}
+    #     podSelector: {matchLabels: {app: stalwart}}
+    # ).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 587
+        - protocol: TCP
+          port: 465
+        - protocol: TCP
+          port: 993
+    # Outbound HTTPS: nothing in serve/worker needs it today. Listed last and
+    # narrowed to 443 so a future feature that phones home is a visible diff.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443

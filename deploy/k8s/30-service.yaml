@@ -1,0 +1,18 @@
+# ClusterIP only. Nothing outside the cluster talks to this except the ingress
+# controller, so there is no reason for it to be NodePort or LoadBalancer.
+apiVersion: v1
+kind: Service
+metadata:
+  name: caff-invoices
+  namespace: caff-invoices
+  labels:
+    app.kubernetes.io/name: caff-invoices
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: caff-invoices
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: http

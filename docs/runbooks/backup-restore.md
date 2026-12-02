@@ -44,7 +44,7 @@ The shell script drives that and then uploads. This is the same instruction ADR-
 already gives ("copy with `.backup`/`VACUUM INTO` on the *live* connection"), just
 executed by `caff-invoices` rather than by `sqlite3`.
 
-**Two traps that constrain the subcommand (measured, see PROGRESS.md M1 pre-flight):**
+**Two traps that constrain the subcommand (both measured):**
 1. The destination URI of `VACUUM INTO` **must** carry `hexkey=`, because Adiantum reads
    a new database's key from a URI parameter or a per-schema `PRAGMA`. There is no
    keyless-URI alternative for a main database: a VFS wrapper cannot substitute the key
@@ -117,7 +117,7 @@ CAFF_DATA_DIR=/tmp/restore CAFF_DB_KEY=0000... ./caff-invoices healthcheck; echo
 #    Point a scratch instance at it, log in, open an invoice, render a PDF.
 ```
 
-Record the observed output and date in `PROGRESS.md` under M1, and again under M13.
+Record the observed output and the date in this runbook.
 
 ## Restore drill — EXECUTED 2026-11-27 (local, no bucket)
 

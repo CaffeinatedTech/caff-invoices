@@ -97,7 +97,7 @@
   - `jung-kurt/gofpdf` is **archived** (2021). `go-pdf/fpdf` is also read-only.
     Do not start here.
 - Decision: a **pure-Go PDF library**, pinned to a real tag, chosen in a short spike in
-  **M6** (PLAN.md is authoritative; M1's spike is reserved for encryption mechanics).
+  **M6** (M1's spike is reserved for encryption mechanics).
   Candidates verified present on the module proxy at the time of writing:
   | Module | Latest | Notes |
   |---|---|---|
@@ -141,7 +141,7 @@ full comparison are in `docs/research/pdf-library-spike.md`; the headline facts:
 Consequence worth carrying forward: the stored-document identity in the database is
 the **content hash**, not `GeneratorVersion`, because a configuration change (GST
 registration) changes the document without changing the layout. This was found by a
-live drill, not by reasoning — see `docs/reviews/M6-documents.md`.
+live drill, not by reasoning.
 
 # ADR-004 — Bank data by PDF/CSV statement parsing, not an API
 
@@ -523,7 +523,7 @@ and it is a different function whose name says so.
     failed poll is a logged warning, not a wrong send.
   - **Bounce handling is a mailbox poll, not a webhook.** A webhook URL can be POSTed to by
     anything, so a forgotten endpoint becomes a way to mark an invoice undelivered (the
-    `brygen-2` lesson reproduced in AGENTS.md and in `docs/reviews/README.md`'s M7 focus).
+    `brygen-2` lesson reproduced in AGENTS.md).
     A mailbox behind our own credentials requires the DSN to quote a `Message-ID` we
     generated before anything is believed.
   - **A hard bounce warns; it does not suppress.** F10.8 says the address is "marked
@@ -537,7 +537,7 @@ and it is a different function whose name says so.
   - The message is a value (`mail.Message`) built by `Build`, so F10's acceptance criteria
     are assertions about a struct and a serialised message, not about a mail server. The
     suite runs offline against `FakeTransport`, and the real transport is proven by the
-    live drill recorded in `PROGRESS.md`.
+    live drill.
   - The IMAP client is behind `bounceFetcher`, so every polling decision is tested with a
     fake mailbox over the committed DSN fixtures. What is *not* tested offline is the IMAP
     protocol conversation; that is a runbook drill, stated as such.

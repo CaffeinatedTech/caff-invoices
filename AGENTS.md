@@ -1,8 +1,8 @@
 # AGENTS.md — caff-invoices
 
 Guidance for agent sessions in this repository. Read this first, then
-[`PLAN.md`](PLAN.md) (build order) and [`PROGRESS.md`](PROGRESS.md) (current state),
-then the specific doc the work touches. `docs/requirements.md` is the spec.
+then the specific doc the work touches. `docs/requirements.md` is the spec, and
+`docs/decisions/` holds the ADRs that explain why it says what it says.
 
 ## What this is
 
@@ -154,16 +154,14 @@ From `docs/requirements.md` §9. In short, for any milestone:
 1. Acceptance criteria demonstrated, not asserted.
 2. `go build ./...`, `go vet ./...`, `gofmt -l .`, `go test ./...` clean offline.
 3. Behaviour reflected in `requirements.md`; this file updated if a rule changed.
-4. `PLAN.md` checkboxes ticked; `PROGRESS.md` entry appended with what actually
-   happened, including surprises and anything deferred.
-5. An adversarial review run for money, auth, email, or parser work, with the report in
-   `docs/reviews/`. Findings are either fixed or explicitly accepted in writing.
-6. No secret, real customer detail, or key in the repo or in the diff.
-7. For anything user-facing: checked at 375 px and 1440 px.
-8. **Committed.** Work is not done because the tests pass — it is done when it is in the
-   history. Commit every completed piece of work, including the `PLAN.md`, `PROGRESS.md`
-   and fixture changes it carries, before starting the next thing. An uncommitted tree is
-   one `git checkout` away from losing the fix and the note explaining why it was needed.
+4. An adversarial review run for money, auth, email, or parser work. Findings are either
+   fixed or explicitly accepted in writing, in a comment next to the code or in the commit.
+5. No secret, real customer detail, or key in the repo or in the diff.
+6. For anything user-facing: checked at 375 px and 1440 px.
+7. **Committed.** Work is not done because the tests pass — it is done when it is in the
+   history. Commit every completed piece of work, including any fixture changes it carries,
+   before starting the next thing. An uncommitted tree is one `git checkout` away from
+   losing the fix and the note explaining why it was needed.
 
 ## Ponytail
 
@@ -231,21 +229,21 @@ naming the variable. Never a config file.
 | `CAFF_GST_REGISTERED` | no | default `false`. False prints `$0.00` GST + "GST not collected" and the heading "Invoice" (F5a) |
 | `CAFF_TURNSTILE_SITE_KEY` / `_SECRET` | no | bot mitigation; off when unset |
 | `CAFF_DISABLE_2FA` | no | break-glass; logs a loud warning |
-| `CAFF_BACKUP_*` | no | consumed by the backup script, not the app |
+| `CAFF_BACKUP_*` | no | consumed by `scripts/backup.sh`, not by the app. Not used by the Kubernetes deployment, which backs up the Longhorn volume instead |
 
 ## Working with subagents
 
-`PLAN.md` § Orchestration defines the pattern. The short version:
+The patterns that worked on this project:
 
-- **Builders** work exactly one milestone, in a worktree, and do not touch other
-  milestones' files.
-- **Reviewers** are adversarial and read-only. They get a review prompt and produce a
-  report in `docs/reviews/`. They do not fix.
-- **Researchers** answer a specific question with sources, and their output is a doc,
-  not a code change.
-- One writer per working tree. Never run two builders that can write the same files.
-- The orchestrator keeps `PLAN.md` as the single source of ordering. If reality
-  diverges, edit `PLAN.md` and record why in `PROGRESS.md`; never silently reorder.
+- **One writer per working tree.** Never run two builders that can write the same files.
+- **Reviewers are adversarial and read-only.** They read the spec and the diff, try to
+  make it fail, and report. They do not fix. A reviewer that only agrees is worthless.
+- **No finding without a reproduction.** A command, a request, a test, with the observed
+  output. "This could be a problem" is not a finding.
+- **Reviewers are separate from builders**: a fresh session that has not read the
+  builder's account of what it did, and derives intent from the spec instead.
+- **Researchers** answer a specific question with sources; their output is a doc, not a
+  code change.
 
 ## Things that will bite you (learned from sibling projects)
 

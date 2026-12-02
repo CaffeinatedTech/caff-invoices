@@ -1,6 +1,6 @@
 # Runbook — deployment (owner-executed)
 
-Nothing in `PLAN.md` executes these steps. The build agent stops at M13's handover.
+These steps are owner-executed; no automated run performs them.
 Everything here needs Docker, a registry, Coolify, or StorJ, and is therefore **owner
 work**. Each item is marked `PENDING OWNER` until executed and dated.
 
@@ -120,8 +120,7 @@ be checked at 375 px and 1440 px.
 **2026-11-27: done for the M2 and M4 screens, in a real browser.** An earlier session
 recorded this as impossible for an agent, which was wrong — `chrome-devtools` can set a
 device viewport with `emulate` and measure the result with `evaluate_script`. Doing it
-found two login-breaking bugs (see PROGRESS.md), so the lesson is that this check is not
-a formality.
+found two login-breaking bugs, so the lesson is that this check is not a formality.
 
 How to repeat it (works headless, no human needed):
 
@@ -178,9 +177,7 @@ How to check, rather than "look at it":
 5. At 1440 px the content stays readable rather than stretching to full width (the shell
    caps at `max-w-3xl` for exactly this).
 
-## What the build agent's handover must contain
-
-In `PROGRESS.md`, at the end of M13:
+## What a handover must contain
 
 1. Every item in sections E–I, copied as an unticked checklist with an owner note.
 2. A statement of exactly which criteria were **provable locally** and the command/output

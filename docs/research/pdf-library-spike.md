@@ -86,8 +86,7 @@ inside the same second and format to the same string. It has to **sleep past a
 second boundary**, which is why `TestRenderIsDeterministicAcrossAChangedClock`
 takes ~1.1 s and is skipped under `-short`.
 
-Both traps are pinned by tests that fail when the fix is reverted; the mutation
-audit in `PROGRESS.md` records the observed failures.
+Both traps are pinned by tests that fail when the fix is reverted.
 
 ---
 
@@ -123,12 +122,11 @@ draws `Zoë Müller`, Greek, Cyrillic and curly quotes and asserts they are prin
 
 ## 4. What the chosen library renders
 
-The acceptance sample is committed at `docs/reviews/fixtures/invoice-sample.pdf`
+The acceptance sample is committed at `internal/pdf/testdata/invoice-sample.pdf`
 (synthetic data only). `go test ./internal/pdf/` re-renders the same Document and
 asserts the committed bytes still match, so the fixture is a **regression test**,
 not a screenshot; `UPDATE_FIXTURES=1` regenerates it when a layout change is
-intended. The live drill produced the same layout through the real handler chain
-(`docs/reviews/M6-documents.md`).
+intended. The live drill produced the same layout through the real handler chain.
 
 Observed on the sample: `pdfinfo` reports "no syntax or stream encoding errors",
 `qpdf --check` says "the file may still contain errors that qpdf cannot detect"

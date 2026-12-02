@@ -101,7 +101,7 @@ stored   sha256 = 18f85a65cc08534773c0726cf352c8d46a92a32152d16812e4a5dd4391811e
 That is F9.1 carried into the inbox: the bytes a customer opens are the bytes in the
 encrypted database, not a render.
 
-**Two defects the drill found and fixed** (both are in `PROGRESS.md`):
+**Two defects the drill found and fixed:**
 
 1. The `Message-ID` was `…@localhost` because the drill's `CAFF_SMTP_FROM` was set but the
    `Message-ID` domain is derived from it — and the sink saw `From: …@invoices.example.com`

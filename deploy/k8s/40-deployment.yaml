@@ -1,0 +1,163 @@
+# serve and worker in ONE pod, sharing one PVC.
+#
+# Why one pod and not two Deployments:
+#   - One PVC with ReadWriteOnce. Two pods means the volume can only be attached
+#     to one node, so the second pod is unschedulable, or worse, both pods land on
+#     the same node and fight over the file.
+#   - Recycled together. `Recreate` on one object cannot sequence against another.
+#   - A sidecar crash takes the whole pod down, so you never get a serve running
+#     against a database whose worker died hours ago.
+#
+# F12.4 explicitly allows this: "may run in the same container as serve under a
+# small supervisor". Two containers in one pod is the Kubernetes-shaped version.
+#
+# The trade-off, accepted: a worker panic restarts serve too. The worker is a
+# timer loop over SQL, not a request handler — a panic there is a bug worth a
+# restart.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: caff-invoices
+  namespace: caff-invoices
+  labels:
+    app.kubernetes.io/name: caff-invoices
+spec:
+  replicas: 1
+  # NOT RollingUpdate. See docs/runbooks/kubernetes.md §1: SQLite, one writer,
+  # one ReadWriteOnce volume. A rolling update puts a second writer on the same
+  # file mid-drain and SQLite answers with SQLITE_BUSY after 5s.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: caff-invoices
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: caff-invoices
+    spec:
+      # uid/gid 65532 is the distroless/static nonroot user the image runs as.
+      # fsGroup makes the mounted volume writable by it. Without this the
+      # container cannot create app.db and exits on the first run.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+
+      # Migrations run here, before either container starts. `migrate` is
+      # idempotent and takes the write lock before reading the schema version, so
+      # running it on every pod start is safe and costs a read when up to date.
+      #
+      # A failed migration stops the pod. That is the only correct outcome: an app
+      # running against a schema it does not understand is worse than one that is
+      # down and says why.
+      initContainers:
+        - name: migrate
+          image: ghcr.io/caffeinatedtech/caff-invoices:v0.1.0 # EDIT: pin your tag
+          imagePullPolicy: IfNotPresent
+          args: ["migrate"]
+          envFrom:
+            - secretRef:
+                name: caff-invoices-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+
+      containers:
+        - name: serve
+          image: ghcr.io/caffeinatedtech/caff-invoices:v0.1.0 # EDIT: pin your tag
+          imagePullPolicy: IfNotPresent
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: caff-invoices-secrets
+          # CAFF_TRUST_PROXY is deliberately NOT set. See the runbook: the
+          # Tailscale ingress does not append X-Forwarded-For, so trusting it
+          # would let any tailnet device mint a fresh rate-limit bucket per
+          # request. The accepted cost is a single global login rate limit.
+          #
+          # The image has its own HEALTHCHECK, but Kubernetes ignores Dockerfile
+          # HEALTHCHECK. Probes must be declared here.
+          #
+          # Readiness gates traffic; liveness restarts a wedged server. They are
+          # separate because a database that cannot be decrypted should be
+          # restarted (it may be a transient volume attach), but it must not keep
+          # receiving traffic while it is failed.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+            # This is a decrypting read (F12.3), not a port probe. Slow on a big
+            # database is still healthy, so the initial delay is generous.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              # Argon2id at the default cost allocates 64MiB per login hash. A
+              # 128Mi limit OOM-kills the pod on every login attempt; 512Mi gives
+              # that room plus the page cache SQLite wants.
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+
+        - name: worker
+          image: ghcr.io/caffeinatedtech/caff-invoices:v0.1.0 # EDIT: pin your tag
+          imagePullPolicy: IfNotPresent
+          args: ["worker"]
+          envFrom:
+            - secretRef:
+                name: caff-invoices-secrets
+          # No liveness probe: the worker's failure mode is "idle", not "wedged",
+          # and restarting it mid-drain of a queue loses nothing but gains nothing.
+          # A non-zero exit restarts the pod anyway.
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+
+      # Give a draining worker time to finish before SIGKILL. serve's own
+      # graceful shutdown is 15s (shutdownGrace); the worker drains the queue.
+      terminationGracePeriodSeconds: 30
+
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: caff-invoices-data

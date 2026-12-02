@@ -1,0 +1,73 @@
+# THIS FILE HAS TWO EXAMPLES. Pick ONE, delete the other.
+#
+# Both assume the app is reachable only from a private network. That is the
+# supported deployment: there is one account, no account recovery and no
+# multi-user model, so the login form should not be on the public internet.
+# See docs/runbooks/kubernetes.md.
+#
+# --- Example A: Tailscale (recommended) --------------------------------------
+# The Tailscale operator creates a proxy pod and gives the host a
+# <tailnet>.ts.net certificate for you. No cert-manager, no DNS records, no
+# port-forward on your router.
+#
+# IMPORTANT: the operator only uses a SINGLE DNS label. `hosts: [invoices]`
+# becomes invoices.<tailnet>.ts.net. Asking for `invoices.example.com` here gives
+# you an Ingress that never becomes ready.
+#
+# CAFF_BASE_URL must be the resulting URL exactly: https://invoices.<tailnet>.ts.net
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: caff-invoices
+  namespace: caff-invoices
+spec:
+  ingressClassName: tailscale
+  tls:
+    - hosts:
+        - invoices # EDIT: becomes invoices.<your-tailnet>.ts.net
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: caff-invoices
+                port:
+                  number: 80
+---
+# --- Example B: Traefik + cert-manager (ONLY behind another auth layer) ------
+# Uncomment only if you have a real reason. If you use this, put an
+# authenticating proxy in front of it — Traefik forwards to an app that has no
+# account recovery, no lockout of admin actions and a single credential.
+#
+# Also: if you enable this, set CAFF_TRUST_PROXY=true, because Traefik DOES
+# append X-Forwarded-For. Check it does before relying on per-IP rate limiting:
+#   kubectl -n caff-invoices exec deploy/caff-invoices -- \
+#     wget -qO- --header='X-Forwarded-For: 1.2.3.4' http://localhost:8080/healthz
+# and confirm the log line's rate-limit key is 1.2.3.4, not the proxy's address.
+#
+# apiVersion: networking.k8s.io/v1
+# kind: Ingress
+# metadata:
+#   name: caff-invoices-public
+#   namespace: caff-invoices
+#   annotations:
+#     cert-manager.io/issuer: "le-issuer"
+#     traefik.ingress.kubernetes.io/router.middlewares: caff-invoices-default-redirect-https@kubernetescrd
+# spec:
+#   ingressClassName: traefik
+#   tls:
+#     - hosts: [invoices.example.com]
+#       secretName: tls-caff-invoices
+#   rules:
+#     - host: invoices.example.com
+#       http:
+#         paths:
+#           - path: /
+#             pathType: Prefix
+#             backend:
+#               service:
+#                 name: caff-invoices
+#                 port:
+#                   number: 80
