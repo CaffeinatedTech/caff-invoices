@@ -721,3 +721,55 @@ func newServerOver(t *testing.T, st *store.Store, gst bool) *Server {
 	}
 	return srv
 }
+
+// TestAMultiLineDescriptionReachesTheDocumentIntact is the owner's report, end to end:
+// a job list typed into the description textarea printed as one run-on paragraph. The
+// regression was in the PDF text guard, not in the form or the store, so the test that
+// matters spans all three — form POST in, text out of the stored PDF — because a test of
+// the guard alone would still pass if a later layer started collapsing the newlines.
+func TestAMultiLineDescriptionReachesTheDocumentIntact(t *testing.T) {
+	const desc = "On-site Tech Services (Seniors Rate)\n" +
+		"- Fix printer - Print service stuck, reinstalled printer\n" +
+		"- Look at Centrelink app on phone, service would not send confirmation SMS code."
+
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+	cust := env.seedCustomer("Acme Welding")
+	rec := env.createDraftThroughTheForm(cookies, cust, desc, "1", "110.00")
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("creating a draft: status = %d, want 303 (%s)", rec.Code, rec.Body.String())
+	}
+	id := lastPathID(t, rec.Header().Get("Location"))
+
+	// The store kept what was typed: the newlines are stored, not just tolerated.
+	inv, err := store.GetInvoice(context.Background(), env.store.DB(), id, env.cfg.GSTRegistered)
+	if err != nil {
+		t.Fatalf("GetInvoice() error = %v", err)
+	}
+	if got := inv.Lines[0].Description; got != strings.TrimSpace(desc) {
+		t.Errorf("the stored description lost its line breaks:\n got: %q\nwant: %q", got, desc)
+	}
+
+	if rec := env.postC("/invoices/"+id64(id)+"/issue", nil, cookies); rec.Code != http.StatusSeeOther {
+		t.Fatalf("issuing: status = %d, want 303 (%s)", rec.Code, rec.Body.String())
+	}
+	_, data, err := store.CurrentDocument(context.Background(), env.store.DB(), id)
+	if err != nil {
+		t.Fatalf("CurrentDocument() error = %v", err)
+	}
+
+	got := pdfText(t, data)
+	for _, want := range []string{
+		"On-site Tech Services (Seniors Rate)",
+		"- Fix printer - Print service stuck, reinstalled printer",
+		"- Look at Centrelink app on phone, service would not send",
+	} {
+		if !strings.Contains(got, "\n"+want) && !strings.HasPrefix(got, want) {
+			t.Errorf("the issued PDF does not start a line with %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "Rate) - Fix printer") {
+		t.Errorf("the issued PDF folded the owner's line breaks into spaces:\n%s", got)
+	}
+}

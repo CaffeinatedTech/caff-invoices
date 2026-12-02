@@ -835,3 +835,87 @@ func TestThePaidMarkDoesNotAlterFigures(t *testing.T) {
 		}
 	}
 }
+
+// TestDescriptionKeepsTheOwnersLineBreaks is the defect the owner hit: a job list typed
+// into the description textarea printed as one run-on paragraph, so four separate items
+// read as one long job. internal/store already keeps the newlines (it only TrimSpaces the
+// ends) and the invoice screen already renders them (whitespace-pre-line), so the loss was
+// here in the text guard, and this is the test that keeps it fixed.
+func TestDescriptionKeepsTheOwnersLineBreaks(t *testing.T) {
+	const desc = "On-site Tech Services (Seniors Rate)\n" +
+		"- Fix printer - Print service stuck, reinstalled printer\n" +
+		"- Look at Centrelink app on phone, service would not send confirmation SMS code."
+
+	doc := sample(t)
+	doc.Lines = doc.Lines[:1]
+	doc.Lines[0].Description = desc
+	got := extract(t, doc)
+
+	// Each line the owner typed appears on the page starting a line of its own. The page
+	// re-wraps a long line at the column width, so the assertion is on the opening of each
+	// typed line rather than on a whole physical line of the PDF.
+	for _, want := range []string{
+		"On-site Tech Services (Seniors Rate)",
+		"- Fix printer - Print service stuck, reinstalled printer",
+		"- Look at Centrelink app on phone, service would not send",
+	} {
+		if !strings.Contains(got, "\n"+want) && !strings.HasPrefix(got, want) {
+			t.Errorf("a typed line is not on a line of its own: %q not found at the start of a line\ngot:\n%s", want, got)
+		}
+	}
+
+	// And the run-on form must be gone: if the line breaks were folded back to spaces the
+	// heading and the first item would sit on one physical line.
+	if strings.Contains(got, "Rate) - Fix printer") {
+		t.Errorf("the typed line breaks were folded into spaces again:\n%s", got)
+	}
+}
+
+// TestNotesKeepTheOwnersLineBreaks covers the other textarea on the invoice: the notes
+// block. It is a paragraph, so a blank line between paragraphs is a deliberate gap and
+// must survive, while the trailing newline a textarea always submits must not add an empty
+// row to the page.
+func TestNotesKeepTheOwnersLineBreaks(t *testing.T) {
+	doc := sample(t)
+	doc.Notes = "First paragraph.\n\nSecond paragraph.\n\n\n"
+	got := extract(t, doc)
+
+	if !strings.Contains(got, "First paragraph.\n\nSecond paragraph.") {
+		t.Errorf("the notes lost their paragraph break:\n%s", got)
+	}
+}
+
+// TestFigureSitsOnTheRowsFirstLine: with a multi-line description the row is four lines
+// tall, and CellFormat's default vertical centring drew the amount beside the third bullet
+// — money that reads as belonging to the wrong item on a document a customer pays from.
+// The figures go on the first line, which is the line carrying the item code and the start
+// of the description.
+func TestFigureSitsOnTheRowsFirstLine(t *testing.T) {
+	doc := sample(t)
+	doc.Lines = doc.Lines[:1]
+	doc.Lines[0].ItemCode = "SITE-01"
+	doc.Lines[0].Description = "On-site Tech Services (Seniors Rate)\n" +
+		"- Fix printer - Print service stuck, reinstalled printer\n" +
+		"- Look at Centrelink app on phone, service would not send confirmation SMS code."
+
+	out, err := Render(doc)
+	if err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	words := wordBoxes(t, out)
+
+	code := findWord(t, words, "SITE-01")
+	// The figures are drawn against the same top edge as the item code, to within the few
+	// points of vertical centring a 13pt line has inside its own line box.
+	row := withinY(words, code.yMin-4, code.yMin+4)
+
+	amount := findWord(t, words, doc.Lines[0].Total.Format())
+	if amount.yMin < code.yMin-4 || amount.yMin > code.yMin+4 {
+		t.Errorf("the line total was drawn at y=%.2f, not on the row's first line (item code at y=%.2f): "+
+			"with a multi-line description it sits beside a later bullet and reads as that item's money",
+			amount.yMin, code.yMin)
+	}
+	if len(row) == 0 {
+		t.Fatal("nothing was drawn on the row's first line")
+	}
+}

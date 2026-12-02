@@ -55,7 +55,11 @@ import (
 // v6: PayID printed above the bank details in the payment block, because it is the
 // primary payment method (F9.4). A document with no PayID configured renders exactly as
 // v5 did.
-const GeneratorVersion = 6
+// v7: a line description and the invoice notes keep the line breaks the owner typed,
+// instead of being folded into one paragraph (cleanMultiline). Every document whose
+// description or notes contain a line break renders differently, which is the reason
+// for the bump: a customer holding a v6 copy must be able to tell it apart.
+const GeneratorVersion = 7
 
 // Seller is the supplier identity printed at the top of the page (F9.4, F5a.3).
 // The ABN is always printed; it identifies the supplier whether or not it is
@@ -486,8 +490,10 @@ func (p *painter) table() {
 		if w.item > 0 {
 			p.pdf.CellFormat(w.item, rowLineHeight, cleanText(line.ItemCode), "", 0, "L", false, 0, "")
 		}
-		// The description wraps; the figures are right-aligned on the first line.
-		p.pdf.MultiCell(w.desc, rowLineHeight, cleanText(line.Description), "", "L", false)
+		// The description keeps the owner's own line breaks: a job list typed into a
+		// textarea is a list, not a sentence (cleanMultiline). The figures stay on the
+		// row's first line below.
+		p.pdf.MultiCell(w.desc, rowLineHeight, cleanMultiline(line.Description), "", "L", false)
 		endY := p.pdf.GetY()
 
 		rowHeight := endY - startY
@@ -498,11 +504,19 @@ func (p *painter) table() {
 		// description alone: MultiCell leaves the cursor at its own left edge, so
 		// SetXY(marginLeft+w.desc) would stamp QTY over the description whenever the
 		// ITEM column is present (it is drawn first but is not part of desc).
+		//
+		// The `T` puts each figure on the row's **first** line rather than centring it
+		// in the row. CellFormat's default dy centres one line inside the cell height,
+		// which was invisible while every description was a single paragraph; once a
+		// four-line job list is drawn, the amount printed beside the third bullet and
+		// read as though it belonged to it. The first line is the line carrying the
+		// item code and the opening of the description, so that is where the money
+		// belongs.
 		figuresX := marginLeft + w.item + w.desc
 		p.pdf.SetXY(figuresX, startY)
-		p.pdf.CellFormat(w.qty, rowHeight, line.Quantity.Format(), "", 0, "R", false, 0, "")
-		p.pdf.CellFormat(w.price, rowHeight, line.UnitPrice.Format(), "", 0, "R", false, 0, "")
-		p.pdf.CellFormat(w.amount, rowHeight, line.Total.Format(), "", 1, "R", false, 0, "")
+		p.pdf.CellFormat(w.qty, rowHeight, line.Quantity.Format(), "", 0, "RT", false, 0, "")
+		p.pdf.CellFormat(w.price, rowHeight, line.UnitPrice.Format(), "", 0, "RT", false, 0, "")
+		p.pdf.CellFormat(w.amount, rowHeight, line.Total.Format(), "", 1, "RT", false, 0, "")
 
 		p.pdf.SetDrawColor(226, 232, 240)
 		p.pdf.SetLineWidth(0.4)
@@ -658,7 +672,7 @@ func (p *painter) notes() {
 	p.pdf.CellFormat(p.contentWidth(), 12, "NOTES", "", 1, "L", false, 0, "")
 	p.pdf.SetFont(fontFamily, "", 9)
 	p.pdf.SetTextColor(71, 85, 105)
-	p.pdf.MultiCell(p.contentWidth(), rowLineHeight, cleanText(p.doc.Notes), "", "L", false)
+	p.pdf.MultiCell(p.contentWidth(), rowLineHeight, cleanMultiline(p.doc.Notes), "", "L", false)
 }
 
 // footer prints the running identity and the page count. It runs on every page,

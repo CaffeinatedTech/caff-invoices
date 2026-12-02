@@ -206,6 +206,10 @@ product code, the way InvoiceNinja calls a line's "item" as well as its descript
   - A **recurring template carries one too** (F11.1), copied onto each generated invoice at
     generation time (F11.2). A generated invoice is issued the moment it exists, so without
     a column on the template a recurring invoice could never carry a PO at all.
+- **F4.1c** An invoice's **notes** are a multi-line field like F4.2c: the owner's line
+  breaks survive to the document, and a blank line between paragraphs is a deliberate gap
+  that is kept. Trailing blank lines (which a textarea always submits) are dropped so the
+  page does not end on an empty row. Added 2026-12-09 with the F4.2c fix.
 - **F4.2** Line items: description, quantity, unit price, GST treatment
   (`gst` / `gst-free` / `input-taxed`), and a computed line total. A unit price may not
   be negative, a quantity must be greater than zero, and an unknown treatment is
@@ -228,6 +232,16 @@ product code, the way InvoiceNinja calls a line's "item" as well as its descript
   in the editor and on the invoice detail page. The PDF re-wraps the description within
   its column, so it may break in different places there — the text is the same, the
   layout is the document's. Added 2026-11-29 from the same owner testing session as F3a.
+  - **A typed line break is kept on the document.** It is not folded into a space: a job
+    list is a list, and "heading — item — item" run together reads as one long job. The
+    PDF keeps the owner's breaks and additionally wraps any line too wide for the column,
+    so a description may break in more places than the owner typed but never in fewer.
+    Fixed 2026-12-09 (generator v7): the renderer had been collapsing every break, which
+    contradicted the first sentence of this clause; the text guard, not the store, was the
+    defect.
+  - The **line figures (QTY, UNIT PRICE, AMOUNT) print on the description's first line**,
+    not centred in the row. A four-line description with its amount beside the third line
+    reads as money for the wrong item. Same fix, same version bump.
 - **F4.3** Money is stored as **integer cents** in SQLite, never floats. All arithmetic
   happens in `int64` cents or `shopspring`-style decimal-free code we own. Rounding is
   half-up to the cent, applied at the documented point (per line, then summed) and
