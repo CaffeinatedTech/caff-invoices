@@ -11,7 +11,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 
 TAILWIND ?= tailwindcss
 
-.PHONY: build test vet fmt fmt-check css run dev dev-sops clean check vuln log-redaction at-rest restore-drill
+.PHONY: build test vet fmt fmt-check css run dev dev-sops dev-sops-worker clean check vuln log-redaction at-rest restore-drill
 
 ## build: compile the single binary
 build:
@@ -105,6 +105,19 @@ dev-watch:
 ##   Needs sops, jq, and an age key that decrypts the Secret.
 dev-sops:
 	scripts/dev-sops.sh
+
+## dev-sops-worker: the email worker against the same .dev/ tree, with the SOPS values
+##   re-decrypted and re-sourced on every start. It exists because the worker is a second
+##   process that reads its environment from its shell: sourcing .dev/dev.env by hand in
+##   another terminal and then editing the Secret leaves that terminal holding the old
+##   SMTP password, which fails as 535 Authentication credentials invalid and looks
+##   exactly like a wrong app password. There is no second terminal to get wrong here.
+##
+##     make dev-sops-worker ARGS=--once     # drain the queue once and exit
+##
+##   Migrates first (idempotent) so it works on a fresh tree; does not bootstrap the account.
+dev-sops-worker:
+	scripts/dev-sops.sh --worker $(ARGS)
 
 ## check: everything CI must pass. Q6 names `go build ./...` explicitly, so it is
 ## a dependency here rather than implicitly covered by `go test` compiling the

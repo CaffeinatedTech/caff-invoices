@@ -28,9 +28,13 @@
 # Nothing is ever printed. The produced file is 0600, under .dev/ (gitignored).
 #
 #   scripts/dev-sops.sh                # write .dev/dev.env, then serve against it
+#   scripts/dev-sops.sh --worker       # write it, then run the worker against it
 #   scripts/dev-sops.sh --env-only     # just write the file
 #   scripts/dev-sops.sh --real-key     # use the production CAFF_DB_KEY locally
 #   CAFF_SOPS_SECRET=/path/to/other.sops.yaml scripts/dev-sops.sh
+#
+# --worker takes `--once` and `--interval` through to the worker, so a one-shot drain is
+#   scripts/dev-sops.sh --worker --once
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -56,14 +60,24 @@ esac
 
 env_only=false
 real_key=false
+run_worker=false
 dev_args=()
+worker_args=()
 for arg in "$@"; do
     case "$arg" in
         --env-only) env_only=true ;;
         --real-key) real_key=true ;;
-        *) dev_args+=("$arg") ;;
+        # --worker and anything after it belongs to the worker, not to dev.sh.
+        --worker) run_worker=true ;;
+        *)
+            if [ "$run_worker" = true ]; then worker_args+=("$arg"); else dev_args+=("$arg"); fi
+            ;;
     esac
 done
+if [ "$env_only" = true ] && [ "$run_worker" = true ]; then
+    echo "dev-sops: --env-only and --worker are mutually exclusive" >&2
+    exit 2
+fi
 
 for tool in sops jq; do
     command -v "$tool" >/dev/null || { echo "dev-sops: $tool is not on PATH" >&2; exit 1; }
@@ -138,6 +152,22 @@ set -a
 # shellcheck disable=SC1090
 . "$ENV_FILE"
 set +a
+
+# The worker is a second process over the same database, and it reads its environment from
+# this shell. Running it through this script is the point of --worker: the values are
+# re-decrypted and re-sourced here every time, so a terminal that sourced the file before an
+# edit to the Secret cannot run a worker against a stale SMTP password and report a 535 that
+# looks like a bad credential.
+if [ "$run_worker" = true ]; then
+    # Migrating here is idempotent and costs one read when up to date, and it is what makes
+    # --worker work on a fresh tree. It deliberately does NOT bootstrap the account: the
+    # worker does not need one, and creating it behind the operator's back would make the
+    # "no account yet" first-run state unreachable.
+    go run ./cmd/caff-invoices migrate
+    echo "dev-sops: starting the worker (data: $CAFF_DATA_DIR)" >&2
+    echo "dev-sops: bounce polling stays off unless CAFF_BOUNCE_IMAP_* is set" >&2
+    exec go run ./cmd/caff-invoices worker "${worker_args[@]}"
+fi
 
 echo "dev-sops: serving $CAFF_BASE_URL (data: $CAFF_DATA_DIR)" >&2
 echo "dev-sops: test data only — 'rm -rf $DATA_DIR' resets the database and the counter" >&2
