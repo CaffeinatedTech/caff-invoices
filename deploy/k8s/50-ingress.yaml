@@ -42,10 +42,15 @@ spec:
 # account recovery, no lockout of admin actions and a single credential.
 #
 # Also: if you enable this, set CAFF_TRUST_PROXY=true, because Traefik DOES
-# append X-Forwarded-For. Check it does before relying on per-IP rate limiting:
-#   kubectl -n caff-invoices exec deploy/caff-invoices -- \
-#     wget -qO- --header='X-Forwarded-For: 1.2.3.4' http://localhost:8080/healthz
-# and confirm the log line's rate-limit key is 1.2.3.4, not the proxy's address.
+# append X-Forwarded-For. Verify it does before relying on per-IP rate limiting:
+#
+#   kubectl -n caff-invoices port-forward deploy/caff-invoices 8080:8080
+#   curl -sS -H 'X-Forwarded-For: 1.2.3.4' http://localhost:8080/healthz
+#
+# then check the served request's rate-limit key in the pod log is 1.2.3.4 rather
+# than the proxy's address. There is no shell and no curl in the image, so this
+# cannot be checked from inside the container — port-forward and test from your
+# machine, which is the same path the header arrives on.
 #
 # apiVersion: networking.k8s.io/v1
 # kind: Ingress

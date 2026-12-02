@@ -52,11 +52,16 @@ you do this — that is not a broken deploy, it is step 3 of the startup order.
 
 ```bash
 kubectl -n caff-invoices exec -it deploy/caff-invoices -c serve -- \
-  caff-invoices bootstrap-admin --username owner
+  /caff-invoices bootstrap-admin --username owner
 ```
 
-`-c serve` matters: the pod has two containers. `-it` matters: without a TTY the password
-prompt has nothing to read.
+`/caff-invoices` is an absolute path and must stay one — the binary is at `/caff-invoices`
+and `/` is not on the image's `PATH`, so a bare `caff-invoices ...` fails with
+`executable file not found in $PATH`. `-c serve` because the pod has two containers. `-it`
+because without a TTY the password prompt has nothing to read.
+
+There is no shell in the image (`distroless/static`), so `kubectl exec -- sh` will not work
+either. `/caff-invoices` plus a subcommand is the whole interface.
 
 Do not put the password in the Secret. Do not put it in argv. The command prompts twice with
 echo off, and refuses if an account already exists — so if you need to change it later, that

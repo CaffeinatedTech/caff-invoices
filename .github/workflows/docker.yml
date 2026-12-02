@@ -93,6 +93,21 @@ jobs:
           docker volume rm "${name}-data" >/dev/null 2>&1 || true
           test "$code" = "200" || { echo "healthz returned '$code', want 200"; exit 1; }
 
+      # The error this catches is not obvious until a deploy: the binary is at
+      # /caff-invoices, and the distroless PATH does not include /, so
+      # `kubectl exec ... -- caff-invoices bootstrap-admin` fails with
+      # "executable file not found in $PATH" while the container itself is healthy.
+      # Every documented operator command is `exec`-based, so the path has to be
+      # absolute and it has to be this one.
+      - name: The binary is reachable the way the runbook says
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /caff-invoices caff-invoices:ci version
+          if docker run --rm --entrypoint caff-invoices caff-invoices:ci version 2>/dev/null; then
+            echo "a bare 'caff-invoices' resolved via PATH — check whether /bin or / contains it"; exit 1
+          fi
+          echo "absolute path works, bare name does not: as documented"
+
       - name: The runtime image must have no shell
         run: |
           set -euo pipefail

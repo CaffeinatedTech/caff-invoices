@@ -120,7 +120,7 @@ and then update `clientIP()` in the same commit.
 
 `serve` and `worker` read `CAFF_DB_KEY` from the same Secret. Nothing else needs it.
 
-If you ever run `caff-invoices backup` by hand it will need the same key — see
+If you ever run `/caff-invoices backup` by hand it will need the same key — see
 [`backup-restore.md`](backup-restore.md) — because a consistent copy of an *encrypted*
 SQLite file cannot be taken without opening it. `cp` captures a torn WAL and
 `sqlite3 .backup` cannot read an Adiantum database at all, so the copy has to come from the
@@ -186,7 +186,7 @@ kubectl -n caff-invoices scale deploy/caff-invoices --replicas=0
 # 3. swap the restored PVC in (rename, or point claimName at it)
 # 4. scale back up and prove the database decrypts and reads
 kubectl -n caff-invoices scale deploy/caff-invoices --replicas=1
-kubectl -n caff-invoices exec deploy/caff-invoices -c serve -- caff-invoices healthcheck -v
+kubectl -n caff-invoices exec deploy/caff-invoices -c serve -- /caff-invoices healthcheck -v
 # 5. confirm the row counts look like what you expect, and that a known
 #    invoice number is present
 ```
@@ -225,12 +225,25 @@ every password is rejected, because there is nothing to reject it against.
 
 ```bash
 kubectl -n caff-invoices exec -it deploy/caff-invoices -c serve -- \
-  caff-invoices bootstrap-admin --username owner
+  /caff-invoices bootstrap-admin --username owner
 ```
 
-`-c serve` is required: the pod has two containers and `kubectl exec` needs to know which.
-`-it` is required for the prompt — without a TTY the password reader falls through to
-reading a line from stdin, which with `-it` absent reads nothing and errors.
+Three things about that line are load-bearing, and each one produces a different error:
+
+- **`/caff-invoices` is an absolute path, and it has to be.** The image puts the binary at
+  `/caff-invoices` and its `PATH` is the distroless default
+  (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), which does **not**
+  include `/`. So `exec ... -- caff-invoices bootstrap-admin` fails with
+  `exec: "caff-invoices": executable file not found in $PATH` while the container runs
+  perfectly — Kubernetes starts it via the absolute `ENTRYPOINT`, not via `PATH`.
+- **`-c serve`** because the pod has two containers and `kubectl exec` needs to know which.
+- **`-it`** for the prompt — without a TTY the password reader falls through to reading a
+  line from stdin, which with `-it` absent reads nothing and errors.
+
+There is no shell to fall back on: the runtime is `distroless/static`, so `/caff-invoices`
+is the only executable in the image and `kubectl exec ... -- sh` cannot work either. That
+is deliberate (no shell to be exploited, no package manager to drift), but it does mean
+every command has to be spelled as the binary plus its subcommand.
 
 It prompts twice with echo off, then prints `account "owner" created; sign in at <url>/login`.
 
@@ -256,7 +269,7 @@ stdin. For a script, pipe it so it never reaches `ps` or your shell history:
 
 ```bash
 printf '%s' "$PASSWORD" | kubectl -n caff-invoices exec -i deploy/caff-invoices -c serve -- \
-  caff-invoices bootstrap-admin --username owner
+  /caff-invoices bootstrap-admin --username owner
 ```
 
 Note `-i`, not `-it`: a TTY would make the binary take the interactive path instead.
@@ -303,7 +316,7 @@ that as step 5 of the procedure, not an afterthought.
 ```bash
 kubectl -n caff-invoices rollout status deploy/caff-invoices
 kubectl -n caff-invoices get pods                       # 1/1, not 0/1 Init
-kubectl -n caff-invoices exec deploy/caff-invoices -- caff-invoices healthcheck -v
+kubectl -n caff-invoices exec deploy/caff-invoices -- /caff-invoices healthcheck -v
 kubectl -n caff-invoices logs deploy/caff-invoices -c serve | fast_forward
 kubectl -n caff-invoices logs deploy/caff-invoices -c worker | fast_forward
 ```
