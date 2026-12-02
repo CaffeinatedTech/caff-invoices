@@ -11,7 +11,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 
 TAILWIND ?= tailwindcss
 
-.PHONY: build test vet fmt fmt-check css run dev clean check vuln log-redaction at-rest restore-drill
+.PHONY: build test vet fmt fmt-check css run dev dev-sops clean check vuln log-redaction at-rest restore-drill
 
 ## build: compile the single binary
 build:
@@ -92,6 +92,19 @@ dev:
 dev-watch:
 	@command -v air >/dev/null || { echo "air not found: go install github.com/air-verse/air@latest (or mise use air@latest)"; exit 1; }
 	air
+
+## dev-sops: `make dev`, but with the business identity, bank details and SMTP settings
+##   taken from the homelab SOPS Secret (~/projects/homelab-k8s), so a local test
+##   invoice looks and sends like a real one. Data directory, listen address, base URL
+##   and the database key stay local. Writes .dev/dev.env (0600, gitignored) and runs
+##   the same dev server; `rm -rf .dev` resets the database and the invoice counter.
+##
+##   Override with CAFF_DATA_DIR=... CAFF_DB_KEY=... to change any single value:
+##     `make dev-sops` uses .dev/, a fresh local key, :8080
+##     `make dev-sops CAFF_LISTEN_ADDR=:9090` is the same server elsewhere
+##   Needs sops, jq, and an age key that decrypts the Secret.
+dev-sops:
+	scripts/dev-sops.sh
 
 ## check: everything CI must pass. Q6 names `go build ./...` explicitly, so it is
 ## a dependency here rather than implicitly covered by `go test` compiling the
