@@ -41,6 +41,11 @@ type settingsPage struct {
 	// store.ParseTheme accepts and nothing else.
 	Theme        string
 	ThemeOptions []filterOption
+	// Sessions is the live-session list, rendered on this page as well as on
+	// /settings/sessions because "where am I signed in?" is a settings question and a
+	// second page trip to answer it is friction. The list is a shared partial so the
+	// two renders cannot drift.
+	Sessions []sessionRow
 }
 
 // themeOptions returns the colour-scheme select's options, with selected resolved.
@@ -84,6 +89,14 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if total, unused, err := store.RecoveryCodeRows(ctx, s.st.DB()); err == nil {
 		model.RecoveryTotal, model.RecoveryUnused = total, unused
+	}
+	// The session list, built by the same function /settings/sessions uses. A read
+	// failure leaves the section saying so rather than failing the whole page: the
+	// settings a person came here to change must still be reachable.
+	if rows, err := s.sessionRows(r); err != nil {
+		s.logger.ErrorContext(ctx, "list sessions for settings", "err", err)
+	} else {
+		model.Sessions = rows
 	}
 
 	// Messages arrive as query flags rather than as a flash cookie: a redirect to
@@ -134,17 +147,30 @@ type sessionRow struct {
 
 // handleSessions lists the live sessions.
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
-	sessions, err := store.ListSessions(r.Context(), s.st.DB())
+	rows, err := s.sessionRows(r)
 	if err != nil {
 		s.logger.ErrorContext(r.Context(), "list sessions", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	current, _ := sessionFrom(r.Context())
+	model := sessionsPage{page: s.shell(r, "Sessions"), Sessions: rows}
+	s.renderPage(w, r, "sessions.html", http.StatusOK, model)
+}
 
-	model := sessionsPage{page: s.shell(r, "Sessions")}
+// sessionRows formats the live sessions for display. It is one function rather than
+// two loops because the Settings page and the Sessions page render the same list, and a
+// second copy of this mapping would let "this session" mark the wrong row on one of them.
+// The current session is read from the request's context, so a caller with no session
+// (which cannot reach either page) simply marks nothing.
+func (s *Server) sessionRows(r *http.Request) ([]sessionRow, error) {
+	sessions, err := store.ListSessions(r.Context(), s.st.DB())
+	if err != nil {
+		return nil, err
+	}
+	current, _ := sessionFrom(r.Context())
+	rows := make([]sessionRow, 0, len(sessions))
 	for _, sess := range sessions {
-		model.Sessions = append(model.Sessions, sessionRow{
+		rows = append(rows, sessionRow{
 			ID:        sess.ID,
 			ClientIP:  sess.ClientIP,
 			UserAgent: shorten(sess.UserAgent, 80),
@@ -154,7 +180,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			Current:   sess.ID == current.ID,
 		})
 	}
-	s.renderPage(w, r, "sessions.html", http.StatusOK, model)
+	return rows, nil
 }
 
 // handleRevokeSession revokes one session by id, then returns to the list.

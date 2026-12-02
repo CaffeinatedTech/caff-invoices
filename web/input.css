@@ -77,6 +77,73 @@ textarea[name="line_description"] {
   }
 }
 
+/* The header's nav disclosure (layout.html).
+
+   Below 768px the nav is a `<details>` opened by tapping "Menu". At and above it the
+   summary disappears and the links become the ordinary row they were before, so the
+   desktop header is unchanged and there is only one copy of the links.
+
+   **`::details-content` is load-bearing.** `<details>` keeps its content in a shadow slot
+   that is `content-visibility: hidden` while closed, and a `display` rule on the child does
+   NOT reveal it — measured in Chromium 158: the desktop nav rendered completely empty until
+   this rule existed. `content-visibility: visible` plus `block-size: auto` is what makes the
+   closed/open state irrelevant at desktop, so the nav needs no `[open]` attribute and a
+   narrow-screen user's open state cannot leak into a wide layout. */
+.nav-disclosure > summary {
+  list-style: none;
+}
+/* Remove the disclosure triangle the UA draws, so the summary reads as a button. */
+.nav-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* The panel is a card below the button on a narrow screen, because eleven inline links
+   over a page blow up the header and a floating overlay would need positioning maths. Column
+   layout also means each link gets a full-width 44px tap target rather than a word-sized
+   one (see the touch-target block below). */
+.nav-links {
+  border-radius: 0.5rem;
+  border: 1px solid var(--color-slate-200);
+  background-color: var(--color-white);
+  padding: 0.5rem 0.75rem;
+  gap: 0.25rem;
+}
+
+/* Narrow: the open panel floats over the page instead of pushing it down.
+
+   Measured at 375px with the panel in normal flow: the header grew from 69px to 561px, the
+   brand centred itself against that 561px box, and the panel was clipped at the right edge
+   because the flex item could not shrink below its content width. An overlay fixes all
+   three, and keeps the page still when the menu opens — the thing the owner is reading does
+   not jump. */
+@media (max-width: 767px) {
+  .nav-links {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 0.5rem);
+    z-index: 50;
+    min-width: 12rem;
+    max-width: calc(100vw - 2rem);
+    box-shadow: 0 10px 25px -5px rgb(0 0 0 / 0.25), 0 4px 6px -4px rgb(0 0 0 / 0.2);
+  }
+}
+
+@media (min-width: 768px) {
+  .nav-disclosure > summary {
+    display: none;
+  }
+  .nav-disclosure::details-content {
+    content-visibility: visible;
+    block-size: auto;
+  }
+  .nav-disclosure > .nav-links {
+    display: block;
+    border: 0;
+    background-color: transparent;
+    padding: 0;
+  }
+}
+
 /* A link inside running prose must stay inline, or the paragraph breaks apart — but it still
    has to be tappable. Measured at 375px: `display: inline` with vertical padding produced a
    32px box, because padding on an inline box does not contribute to its measured height the

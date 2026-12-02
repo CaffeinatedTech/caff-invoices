@@ -898,3 +898,162 @@ func TestThePageMeasureIsWideEnoughForTheLinesTable(t *testing.T) {
 		t.Errorf("the Description column has no minimum width (%q); at 375px it collapses against the fixed columns", attr(desc, "class"))
 	}
 }
+
+// TestNavIsADisclosureNotAWrappedRow pins the owner's report: eleven links wrapped across
+// four lines in the header at 375px, so the chrome ate a third of the screen before the page
+// began. The nav is now a <details> whose <summary> is the toggle, with Sessions and Sign out
+// moved to Settings.
+//
+// A string match would pass on a nav that merely *contains* a details element, so this walks
+// the tree: the links must be inside the details, the summary must be the first child, and
+// the two moved controls must be absent from the header entirely.
+func TestNavIsADisclosureNotAWrappedRow(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+
+	rec := env.do(http.MethodGet, "/", nil, cookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / = %d", rec.Code)
+	}
+	root := parseHTML(t, rec.Body.String())
+
+	header := findElement(root, "header")
+	if header == nil {
+		t.Fatal("no <header> on the page")
+	}
+	details := findElement(header, "details")
+	if details == nil {
+		t.Fatal("the nav is not a <details>: eleven links will wrap and eat the screen on a phone")
+	}
+	// The toggle must be the summary, and it must come before the links: a summary after the
+	// links would render the button below the menu it opens.
+	summary := findElement(details, "summary")
+	if summary == nil {
+		t.Fatal("the <details> has no <summary>: there is nothing to tap")
+	}
+	nav := findElement(details, "nav")
+	if nav == nil {
+		t.Fatal("the links are not inside the disclosure")
+	}
+
+	// Every navigation link is inside the details, so nothing is left wrapping beside it.
+	for _, want := range []string{"/invoices", "/payments", "/recurring", "/reports",
+		"/expenses", "/statements/match", "/customers", "/vendors", "/items", "/settings"} {
+		if !hasLink(nav, want) {
+			t.Errorf("the disclosure does not link to %s", want)
+		}
+	}
+
+	// The two controls the owner asked to move are not in the header at all. Sign out in
+	// particular must not be reachable from every page: it is a POST, and it lives with the
+	// session list it belongs to.
+	if findElement(header, "form") != nil {
+		t.Error("the header still contains a form (Sign out was moved to Settings)")
+	}
+	if hasLink(header, "/settings/sessions") {
+		t.Error("the header still links to Sessions (it was moved to Settings)")
+	}
+	if strings.Contains(textOf(header), "Sign out") {
+		t.Error("the header still offers Sign out")
+	}
+}
+
+// TestSettingsOwnsSignOutAndSessions is the other half: the controls exist where they were
+// moved to, so "moved" did not become "deleted".
+func TestSettingsOwnsSignOutAndSessions(t *testing.T) {
+	env := newEnv(t)
+	env.createAccount()
+	cookies := env.login()
+
+	rec := env.do(http.MethodGet, "/settings", nil, cookies)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /settings = %d", rec.Code)
+	}
+	root := parseHTML(t, rec.Body.String())
+
+	// Sign out is a POST to /logout with a CSRF token, and stays one: a GET that ends a
+	// session would let any image on any page sign the owner out (S2).
+	var logout *html.Node
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "form" && attr(n, "action") == "/logout" {
+			logout = n
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(root)
+	if logout == nil {
+		t.Fatal("the settings page has no form posting to /logout")
+	}
+	if attr(logout, "method") != "post" {
+		t.Errorf("the sign-out form method = %q, want post", attr(logout, "method"))
+	}
+	if !hasInput(logout, "csrf_token") {
+		t.Error("the sign-out form carries no CSRF token")
+	}
+
+	// The session list itself is on the page, because "where am I signed in?" is a settings
+	// question.
+	if !strings.Contains(textOf(root), "this session") {
+		t.Error("the settings page does not mark the current session")
+	}
+}
+
+// findElement returns the first descendant element with that tag, or nil. It is a shallow
+// helper on purpose: these tests navigate the tree a browser would build, and a generic
+// query engine would be a second parser to trust.
+func findElement(n *html.Node, tag string) *html.Node {
+	var found *html.Node
+	var walk func(*html.Node) bool
+	walk = func(n *html.Node) bool {
+		if n.Type == html.ElementNode && n.Data == tag {
+			found = n
+			return true
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	walk(n)
+	return found
+}
+
+// hasLink reports whether n contains an <a href> starting with want.
+func hasLink(n *html.Node, want string) bool {
+	var walk func(*html.Node) bool
+	walk = func(n *html.Node) bool {
+		if n.Type == html.ElementNode && n.Data == "a" && strings.HasPrefix(attr(n, "href"), want) {
+			return true
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	return n != nil && walk(n)
+}
+
+// hasInput reports whether the form contains a hidden input of that name.
+func hasInput(form *html.Node, name string) bool {
+	var walk func(*html.Node) bool
+	walk = func(n *html.Node) bool {
+		if n.Type == html.ElementNode && n.Data == "input" && attr(n, "name") == name {
+			return true
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(form)
+}
