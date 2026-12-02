@@ -366,6 +366,47 @@ func TestBodyCarriesTheInvoiceSubstance(t *testing.T) {
 	}
 }
 
+// TestBodyPartsAgreeOnOrdering is the ordering half of "the HTML mirrors the plain
+// text". The existence checks above pass while the two parts present the same facts in a
+// different order, which is what shipped: the HTML renderer held the "Payment" heading
+// back until the next prose line, so the bank details appeared first and the bold heading
+// landed after them, reading as a heading for the paragraph that followed. The plain-text
+// part — which is what the app's own preview shows — was correct, so the preview could not
+// reveal it.
+//
+// Asserted as position, not presence: "Payment" is in both parts either way.
+func TestBodyPartsAgreeOnOrdering(t *testing.T) {
+	in := sampleInput()
+	msg, err := Build(in)
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	plain := msg.PlainText
+	if strings.Index(plain, "Payment") > strings.Index(plain, "Bank") {
+		t.Errorf("the plain-text part puts the Payment heading after the bank details:\n%s", plain)
+	}
+
+	htmlBody := msg.HTML
+	heading := strings.Index(htmlBody, "font-weight:600")
+	if heading < 0 {
+		t.Fatal("the HTML part has no heading at all; the Payment block lost its label")
+	}
+	bank := strings.Index(htmlBody, "BSB")
+	if bank < 0 {
+		t.Fatal("the HTML part has no bank line")
+	}
+	if heading > bank {
+		t.Errorf("the HTML part emits the Payment heading after the bank details, so it reads as a heading for the text below it:"+
+			"\n--- html ---\n%s", htmlBody)
+	}
+	// And the heading is not left dangling at the end of a run either: the label must be
+	// followed by the fields it introduces, not by the closing prose.
+	facts := strings.Index(htmlBody, "The PDF is attached")
+	if facts >= 0 && bank > facts {
+		t.Error("the bank details appear after the closing paragraph, so the Payment block is out of order")
+	}
+}
+
 // TestBodyIsNotThePhishingTemplate is the negative half of F10.5: a body that only says
 // "see attached" is prohibited, and the prohibited features must be absent entirely.
 func TestBodyIsNotThePhishingTemplate(t *testing.T) {

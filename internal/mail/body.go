@@ -298,7 +298,6 @@ func renderHTML(lines []bodyLine, in MessageInput) string {
 	// into one <dl> so the alignment survives in HTML.
 	var paragraphs []string
 	var fields []string
-	var label string
 	flushFields := func() {
 		if len(fields) == 0 {
 			return
@@ -328,19 +327,21 @@ func renderHTML(lines []bodyLine, in MessageInput) string {
 			flushParagraphs()
 			fields = append(fields, l.text)
 		case lineLabel:
+			// The heading is written here, in order, rather than held until the next
+			// prose line. Held, it was emitted *after* the block it introduces:
+			// "Payment" followed by the bank fields rendered as the details first and
+			// the bold heading last, which reads as a heading for whatever comes
+			// next ("The PDF is attached…"). The plain-text part was always right,
+			// so the two parts disagreed in the one place a customer compares them.
 			flushFields()
 			flushParagraphs()
-			label = l.text
+			fmt.Fprintf(&b, "<p style=\"margin:0 0 0.5em;font-weight:600\">%s</p>", html.EscapeString(l.text))
 		case lineBlank:
 			// A blank line ends whichever run is open.
 			flushFields()
 			flushParagraphs()
 		default:
 			flushFields()
-			if label != "" {
-				fmt.Fprintf(&b, "<p style=\"margin:0 0 0.5em;font-weight:600\">%s</p>", html.EscapeString(label))
-				label = ""
-			}
 			paragraphs = append(paragraphs, l.text)
 		}
 	}
