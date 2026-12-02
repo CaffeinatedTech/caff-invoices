@@ -201,28 +201,102 @@ homelab). If that bucket and the cluster are the same failure domain, so is your
 If you later want an independent copy, `scripts/backup.sh` still exists and still works —
 it just is not part of this deployment.
 
-## Bootstrapping the account
+## Creating the account (bootstrap-admin)
 
-`bootstrap-admin` must run **once**, before or during first deploy, and it needs a terminal
-or a pipe — never argv.
+Yes — there is **no account** after a fresh deploy. The app is not seeded with a default
+user, deliberately: a shipped default credential is the thing that gets forgotten, and this
+one unlocks a customer's invoices. `bootstrap-admin` creates the single account and refuses
+if one already exists.
+
+### It must be run before you can log in — so before you expect the login page to work
+
+Order of operations on a fresh volume:
+
+1. Pod starts. The `migrate` initContainer creates and migrates the database.
+2. `serve` starts and the login page renders.
+3. **You cannot log in yet.** No account exists.
+4. You run `bootstrap-admin` (below).
+5. Now you log in.
+
+Step 3 is where a first deploy usually stalls: the login page looks perfectly normal and
+every password is rejected, because there is nothing to reject it against.
+
+### The command
 
 ```bash
-kubectl -n caff-invoices exec -it deploy/caff-invoices -- \
+kubectl -n caff-invoices exec -it deploy/caff-invoices -c serve -- \
   caff-invoices bootstrap-admin --username owner
-# prompts for the password with echo off
 ```
 
-Or non-interactively, with the password on stdin so it never reaches `ps` or shell history:
+`-c serve` is required: the pod has two containers and `kubectl exec` needs to know which.
+`-it` is required for the prompt — without a TTY the password reader falls through to
+reading a line from stdin, which with `-it` absent reads nothing and errors.
+
+It prompts twice with echo off, then prints `account "owner" created; sign in at <url>/login`.
+
+### Why `exec` and not a `kubectl run` one-shot
+
+`kubectl run` looks tidier but does not work here, for two separate reasons:
+
+1. The base image is `distroless/static`, so there is **no shell**. `--command -- sh -c ...`
+   cannot run at all. (Verified against the image config: the base has no `Entrypoint`, so
+   the image's `ENTRYPOINT ["/caff-invoices"]` is in force and a bare `kubectl run` would
+   need that to be the command you want.)
+2. A `kubectl run` pod gets its own volume attachment. It would either fail to schedule
+   against the `ReadWriteOnce` PVC that `serve` already has, or — worse — mount a second
+   copy and bootstrap an account into a database nobody is serving.
+
+`kubectl exec` into the running pod guarantees the write lands in the database `serve` has
+open.
+
+### Non-interactive (scripted provisioning)
+
+The password is read from `CAFF_BOOTSTRAP_PASSWORD` first, then a TTY, then one line on
+stdin. For a script, pipe it so it never reaches `ps` or your shell history:
 
 ```bash
-printf '%s' "$PASSWORD" | kubectl -n caff-invoices exec -i deploy/caff-invoices -- \
+printf '%s' "$PASSWORD" | kubectl -n caff-invoices exec -i deploy/caff-invoices -c serve -- \
   caff-invoices bootstrap-admin --username owner
 ```
 
-Do **not** put `CAFF_BOOTSTRAP_PASSWORD` in the Secret. It is supported for scripted
-provisioning, but a permanent env var in a pod spec is a second copy of the owner password
-sitting in a Secret for the app's whole life. The command refuses if an account exists, so
-there is nothing to leave behind.
+Note `-i`, not `-it`: a TTY would make the binary take the interactive path instead.
+
+**Do not put `CAFF_BOOTSTRAP_PASSWORD` in the Secret.** It is supported for provisioning,
+but a permanent env var in a pod spec is a second copy of the owner password living in
+git for the life of the deployment. The command refuses if an account exists, so nothing
+needs to stay behind.
+
+### If it fails
+
+| Message | Meaning |
+|---|---|
+| `an account already exists` | Already done. Change the password from Settings instead — this command will not silently replace it, because a CLI that can is a second front door with no CSRF, no rate limit and no audit. |
+| `open database: ...` | The pod's database would not decrypt. Wrong `CAFF_DB_KEY`, or the volume is not the one you think. Fix that first. |
+| `required but not set` | The Secret is empty or missing keys — see the `--from-env-file` trap in `deploy/k8s/README.md`. |
+| `password must be ...` | `ValidatePasswordStrength` rejected it. The message says why and never echoes the password. |
+
+### Enrol TOTP immediately after the first login
+
+Optional, but this is the account in front of a customer's invoices. Settings → two-factor.
+`CAFF_DISABLE_2FA` exists as break-glass and logs a loud warning on every start; do not
+leave it set.
+
+### If you lose the password
+
+There is no "forgot password" flow and no recovery email — one account, no recovery
+channel. Password changes happen from **Settings** and require the current password.
+
+There is also **no subcommand to reset or delete the account**. So the honest options if
+both the password and the sessions are lost are:
+
+1. Restore a database backup from before you changed the password, and log in with the old
+   one. This is the only supported path.
+2. Edit `accounts` in the database directly. The password is an Argon2id hash, so this is
+   not something to improvise: you would need to write a hash with the same parameters and
+   update the row. It is possible and unsupported.
+
+Which means: **put the password in a password manager as part of the bootstrap.** Treat
+that as step 5 of the procedure, not an afterthought.
 
 ## Verification after first deploy
 

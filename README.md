@@ -245,6 +245,10 @@ migrations run in an initContainer, and why `CAFF_TRUST_PROXY` is deliberately u
 no account recovery and no multi-user model. It is not hardened for a public hostname; do
 not port-forward it.
 
+**A fresh deploy has no account.** The login page renders and rejects every password until
+`bootstrap-admin` is run once against the running pod. The procedure, and what to do if the
+password is lost, is in the runbook § "Creating the account".
+
 [`docs/runbooks/deployment.md`](docs/runbooks/deployment.md) is the older Coolify-oriented
 checklist, kept for its Dockerfile inspection section (D).
 

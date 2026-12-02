@@ -28,9 +28,15 @@ Then:
 
 ```bash
 kubectl apply -f 00-namespace.yaml
-# create the secret (do not apply the .example file)
-kubectl -n caff-invoices create secret generic caff-invoices-secrets \
-  --from-env-file=./caff.env          # your edited copy, never committed
+
+# The Secret. Edit a COPY that is never committed, then apply that copy as YAML.
+# Do NOT reach for `kubectl create secret generic --from-env-file=20-secret.example.yaml`:
+# that flag reads a KEY=value file, not YAML, and silently creates an EMPTY Secret —
+# the pod then exits listing every variable as "required but not set".
+cp 20-secret.example.yaml /tmp/caff-secret.yaml
+$EDITOR /tmp/caff-secret.yaml
+kubectl apply -f /tmp/caff-secret.yaml
+
 kubectl apply -f 10-pvc.yaml -f 30-service.yaml -f 40-deployment.yaml -f 50-ingress.yaml
 ```
 
@@ -41,13 +47,24 @@ invoices are immutable.
 
 ## Create the account once
 
+A fresh deploy has **no account**. The login page renders and rejects every password until
+you do this — that is not a broken deploy, it is step 3 of the startup order.
+
 ```bash
-kubectl -n caff-invoices exec -it deploy/caff-invoices -- \
+kubectl -n caff-invoices exec -it deploy/caff-invoices -c serve -- \
   caff-invoices bootstrap-admin --username owner
 ```
 
-Do not put the password in the Secret. Do not put it in argv. The command prompts with
-echo off, and refuses if an account already exists.
+`-c serve` matters: the pod has two containers. `-it` matters: without a TTY the password
+prompt has nothing to read.
+
+Do not put the password in the Secret. Do not put it in argv. The command prompts twice with
+echo off, and refuses if an account already exists — so if you need to change it later, that
+is Settings, not this.
+
+**Put the password in a password manager immediately.** There is no account recovery, no
+reset subcommand, and no recovery email. Losing it means restoring a backup from before the
+change.
 
 ## Flux
 
