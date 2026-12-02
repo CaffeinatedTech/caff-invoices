@@ -223,7 +223,7 @@ naming the variable. Never a config file.
 | `CAFF_BUSINESS_NAME` / `_ABN` | yes | rendered on invoices |
 | `CAFF_BUSINESS_ADDRESS` / `_EMAIL` / `_PHONE` | yes | rendered on invoices |
 | `CAFF_BSB` / `CAFF_ACCOUNT_NO` / `CAFF_ACCOUNT_NAME` | yes | payment details printed on invoices and in email bodies |
-| `CAFF_PAYID` | no | alternative payment method, printed alongside the bank details |
+| `CAFF_PAYID` | no | primary payment method: printed **above** the BSB/account in the PDF and the email body. A phone number, an email address or an ABN — printed as-is, no format assumed |
 | `CAFF_INVOICE_TEMPLATE` | no | default `INV-{year}-{seq}`; `{year}` = calendar year (ADR-007) |
 | `CAFF_INVOICE_START` | no | seed for the continuous sequence, default `1`. **Must exceed the highest number issued by the previous system.** Seeded once; ignored after that. |
 | `CAFF_GST_REGISTERED` | no | default `false`. False prints `$0.00` GST + "GST not collected" and the heading "Invoice" (F5a) |

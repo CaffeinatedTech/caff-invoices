@@ -584,8 +584,11 @@ func TestBodyIsBuiltFromStoredFigures(t *testing.T) {
 		t.Fatalf("DrainQueue() error = %v", err)
 	}
 	sent, _ := transport.Last()
-	if !strings.Contains(sent.PlainText, "GST not collected") {
-		t.Errorf("an unregistered business's body does not say GST was not collected:\n%s", sent.PlainText)
+	if strings.Contains(sent.PlainText, "GST not collected") {
+		t.Errorf("an unregistered business's body repeats the document's GST note (F5a: the PDF carries it):\n%s", sent.PlainText)
+	}
+	if !strings.Contains(sent.PlainText, "$") {
+		t.Errorf("the amount vanished from the body:\n%s", sent.PlainText)
 	}
 }
 

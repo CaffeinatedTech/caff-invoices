@@ -481,10 +481,12 @@ Explicitly out of scope, and the UI must not ask for them:
     both have a test that fails when reverted. See `research/pdf-library-spike.md`.
 - **F9.3** The PDF filename is `2026-0001-<Customer>-INV.pdf` — descriptive and
   customer-identifying. Never `invoice.pdf`.
-- **F9.4** The document embeds the business identity, ABN, and payment details: **BSB and
-  account number, account name, and PayID** (owner decision). The GST block follows F5a.
+- **F9.4** The document embeds the business identity, ABN, and payment details: **PayID,
+  BSB and account number, and account name** (owner decision). The GST block follows F5a.
   Both a bank transfer and a PayID are shown, because customers pay by whichever they
-  already use.
+  already use; the **PayID is printed first** as the primary method. `CAFF_PAYID` is
+  optional and format-agnostic — a phone number, an email address or an ABN — so nothing
+  may assume an email address.
 - **F9.5** PDF generation must not require a browser or a Python runtime in the
   container. See ADR-003.
 - **F9.6** A document is **rendered again whenever the amount owing changes**, so the PDF
@@ -534,9 +536,14 @@ Explicitly out of scope, and the UI must not ask for them:
   `MIME-Version`, `From` with the business display name, a monitored `Reply-To`, and a
   correct envelope sender so bounces come back somewhere they are read.
 - **F10.5** Body is `multipart/alternative` (plain text + HTML) and **contains the
-  invoice substance itself** — number, amount, due date, and payment details: BSB,
-  account number, account name, and **PayID** (F9.4). An email whose body is only
+  invoice substance itself** — number, amount, due date, and payment details: PayID,
+  BSB, account number, and account name (F9.4), in that order. An email whose body is only
   "please see attached" is prohibited: it is both a deliverability liability and rude.
+  - The body **omits the "GST not collected" note** an unregistered business's document
+    carries (F5a.2, owner decision). The attached PDF states it, and repeating it beside
+    every emailed amount reads as a disclaimer on the figure. When GST *is* collected the
+    body still says `incl. GST`, because that is a fact about the charge. The document and
+    the P&L are unchanged.
 - **F10.6** One PDF attachment per message. Never a zip. Never password protected.
   Attachment size kept well under 5 MB; a message over the configured ceiling fails
   loudly rather than silently sending a truncated file.

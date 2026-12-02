@@ -118,7 +118,8 @@ Invoice 2026-0001 for $1,210.00 (incl. GST) is attached and due on
   Amount    $1,210.00 incl. GST
   Reference 2026-0001   (please use this as your payment reference)
 
-  Payment   BSB 000-000  Account 000000  Acme Welding Pty Ltd
+  Payment   PayID 0400 000 000
+            BSB 000-000  Account 000000  Acme Welding Pty Ltd
 
 The PDF is attached. If it does not open, reply and I will resend it.
 
@@ -134,9 +135,14 @@ Rules derived from this:
 - Plain-text part is the real content; the HTML part mirrors it. Never HTML-only.
 - **Repeat the amount and due date inside the body.** It is the single largest
   authenticity signal available to the receiving filter and the human.
-- Include the payment reference and bank details (the user said they may add these).
-  This is what a legitimate invoice does, and its absence is what redirection fraud
-  exploits.
+- Include the payment reference and payment details (the user said they may add these).
+  PayID first, then the bank transfer details: it is the faster method and the owner's
+  primary instruction. This is what a legitimate invoice does, and its absence is what
+  redirection fraud exploits.
+- The GST caption is stated only when GST was collected (`incl. GST`). While the business
+  is not registered, the body says nothing about GST — the attached PDF carries the
+  `$0.00 — GST not collected` note (F5a.2), and repeating it beside the amount reads as a
+  disclaimer on the figure rather than a fact about it.
 - A real signature with a real human name and a real reply address.
 - One sentence offering to resend — it reads as a human, and it is true.
 - No images, no buttons, no "Click here to view your invoice".

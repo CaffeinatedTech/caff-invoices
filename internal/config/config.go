@@ -89,6 +89,10 @@ const (
 	defaultBounceMailbox   = "INBOX"
 	defaultInvoiceTemplate = "INV-{year}-{seq}"
 	defaultInvoiceStart    = 1
+	// maxPayIDLen bounds CAFF_PAYID. A PayID is short by definition — an email address, a
+	// phone number or an 11-digit ABN — so a long value is a paste accident, and it would
+	// wrap the field row it is printed in on both the PDF and the email.
+	maxPayIDLen = 64
 )
 
 // Config is the validated process configuration.
@@ -641,8 +645,38 @@ func (l *loader) bank() Bank {
 		BSB:         l.bsb(),
 		AccountNo:   l.accountNo(),
 		AccountName: l.required(envAccountName),
-		PayID:       l.optional(envPayID, ""),
+		PayID:       l.payID(),
 	}
+}
+
+// payID validates an optional PayID.
+//
+// Deliberately shape-only: a PayID is an email address, a phone number or an ABN, and the
+// addressable namespace is not worth re-implementing here. What is checked is that the value
+// is one printable token and cannot break the field it is printed in — a newline or a second
+// space would misalign the email table and a control character would corrupt the PDF line.
+// It is never echoed in an error: a PayID is a payment identifier, and AGENTS.md
+// non-negotiable 6 treats bank identifiers the same way.
+func (l *loader) payID() string {
+	v := l.optional(envPayID, "")
+	if v == "" {
+		return ""
+	}
+	if len(v) > maxPayIDLen {
+		l.failf(envPayID, "must be %d characters or fewer (got %d)", maxPayIDLen, len(v))
+		return ""
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			l.failf(envPayID, "must not contain control characters")
+			return ""
+		}
+	}
+	if strings.Contains(v, "  ") {
+		l.failf(envPayID, "must not contain runs of spaces")
+		return ""
+	}
+	return v
 }
 
 // bsb accepts "000-000" or "000000" and stores the printed form.

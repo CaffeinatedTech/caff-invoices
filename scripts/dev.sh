@@ -54,6 +54,9 @@ fi
 : "${CAFF_BSB:=000-000}"
 : "${CAFF_ACCOUNT_NO:=000000}"
 : "${CAFF_ACCOUNT_NAME:=Acme Welding}"
+# Synthetic and phone-shaped on purpose: a PayID may be a phone number, an email address or
+# an ABN, and dev should exercise the shape the owner actually uses.
+: "${CAFF_PAYID:=0400 000 123}"
 
 # On by default so dev renders the GST-bearing invoice, not the F5a fallback.
 : "${CAFF_GST_REGISTERED:=true}"
@@ -64,7 +67,8 @@ fi
 
 export CAFF_DB_KEY CAFF_DATA_DIR CAFF_LISTEN_ADDR CAFF_BASE_URL CAFF_TRUST_PROXY \
     CAFF_BUSINESS_NAME CAFF_BUSINESS_ABN CAFF_BUSINESS_ADDRESS CAFF_BUSINESS_EMAIL \
-    CAFF_BUSINESS_PHONE CAFF_BSB CAFF_ACCOUNT_NO CAFF_ACCOUNT_NAME CAFF_GST_REGISTERED
+    CAFF_BUSINESS_PHONE CAFF_BSB CAFF_ACCOUNT_NO CAFF_ACCOUNT_NAME CAFF_PAYID \
+    CAFF_GST_REGISTERED
 
 if [ "${1:-}" = "--watch-child" ]; then
     # Under Air: the binary already exists and the database is already set up.

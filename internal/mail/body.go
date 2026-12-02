@@ -116,14 +116,22 @@ func bodyLines(in MessageInput, variant Variant) []bodyLine {
 
 // initialPreamble states the invoice, the amount and the due date in prose. The
 // amount and date repeat the subject on purpose (deliverability doc §5).
+//
+// The GST treatment is stated only when GST is collected. While the business is not
+// registered the body says nothing about GST: the attached PDF already prints
+// "$0.00 — GST not collected" (F5a.2), so repeating it in the email tells the customer
+// something they can see one click away and makes the amount read as conditional. F10.5
+// does not require the caption in the body; F5a governs the document and the P&L, and
+// neither changed.
 func initialPreamble(in MessageInput) string {
-	incl := "incl. GST"
-	if strings.Contains(strings.ToLower(in.GSTLine), "not collected") {
-		incl = in.GSTLine
+	if gstCollected(in) {
+		return fmt.Sprintf(
+			"Invoice %s for %s (incl. GST) is attached and due on %s.",
+			in.Number, in.Total.Format(), formatDate(in.DueDate))
 	}
 	return fmt.Sprintf(
-		"Invoice %s for %s (%s) is attached and due on %s.",
-		in.Number, in.Total.Format(), incl, formatDate(in.DueDate))
+		"Invoice %s for %s is attached and due on %s.",
+		in.Number, in.Total.Format(), formatDate(in.DueDate))
 }
 
 // resendPreamble is the same facts with the reason for the repeat stated, because a
@@ -147,13 +155,24 @@ func reminderPreamble(in MessageInput) string {
 		in.Number, in.Total.Format(), formatDate(in.DueDate))
 }
 
-// amountLine is the amount with its GST treatment, so the body and the document
-// cannot disagree about whether GST was collected (F5a).
+// amountLine is the amount, with its GST treatment when there is one to state (F5a).
+// A total that includes GST says so, because that is a fact about what is being charged;
+// a business that is not registered says nothing, because "GST not collected" on every
+// invoice line reads as a disclaimer rather than a figure.
 func amountLine(in MessageInput) string {
-	if strings.Contains(strings.ToLower(in.GSTLine), "not collected") {
-		return in.Total.Format() + " — " + in.GSTLine
+	if gstCollected(in) {
+		return fmt.Sprintf("%s incl. %s", in.Total.Format(), in.GSTLine)
 	}
-	return fmt.Sprintf("%s incl. %s", in.Total.Format(), in.GSTLine)
+	return in.Total.Format()
+}
+
+// gstCollected reports whether the body should state GST treatment at all.
+//
+// GSTLine is the caption the document uses (invoice.GSTLabel), so the two cannot disagree
+// about registration. The one place they deliberately differ is that the body omits the
+// "not collected" note.
+func gstCollected(in MessageInput) bool {
+	return !strings.Contains(strings.ToLower(in.GSTLine), "not collected")
 }
 
 // field renders one "  Label   value" row, aligned the way the doc's sample is.
@@ -162,21 +181,26 @@ func field(label, value string) string {
 	return label + "\x00" + value
 }
 
-// paymentLines is the payment block: BSB, account number, account name, and the
-// PayID when configured (F9.4, F10.5). It returns nothing when the business has no
-// bank details configured, because a heading with nothing under it is worse than
-// silence.
+// paymentLines is the payment block, PayID first (F9.4, F10.5).
+//
+// PayID leads because it is the faster method and the owner's primary instruction; the bank
+// details follow because a customer may still prefer a transfer, and both are shown for
+// exactly that reason (F9.4). The account name stays with the bank details it describes.
+// The block returns nothing when the business has configured none of them, because a
+// heading with nothing under it is worse than silence.
 func paymentLines(p PaymentDetails) []bodyLine {
-	var lines []bodyLine
+	if p.PayID == "" && p.AccountNo == "" && p.BSB == "" {
+		return nil
+	}
+	lines := []bodyLine{{kind: lineLabel, text: "Payment"}}
+	if id := strings.TrimSpace(p.PayID); id != "" {
+		lines = append(lines, bodyLine{kind: lineField, text: field("PayID", id)})
+	}
 	if p.AccountNo != "" || p.BSB != "" {
-		lines = append(lines, bodyLine{kind: lineLabel, text: "Payment"})
 		lines = append(lines, bodyLine{kind: lineField, text: field("Bank", bankLine(p))})
 		if name := strings.TrimSpace(p.AccountName); name != "" {
 			lines = append(lines, bodyLine{kind: lineField, text: field("Name", name)})
 		}
-	}
-	if p.PayID != "" {
-		lines = append(lines, bodyLine{kind: lineField, text: field("PayID", p.PayID)})
 	}
 	return lines
 }

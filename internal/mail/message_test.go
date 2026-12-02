@@ -407,6 +407,57 @@ func TestBodyPartsAgreeOnOrdering(t *testing.T) {
 	}
 }
 
+// TestPayIDLeadsThePaymentBlock: PayID is the primary method, so it is printed above the bank
+// details in both parts and in the PDF. F9.4 requires both methods to be shown; it does not
+// say which comes first, and the owner's instruction is that PayID does.
+//
+// A phone-style PayID is used deliberately: the value may be an email address, a phone number
+// or an ABN, and nothing in the body or the PDF may assume the first.
+func TestPayIDLeadsThePaymentBlock(t *testing.T) {
+	in := sampleInput()
+	in.Payment.PayID = "0400 000 000" // a phone-number PayID, as the owner uses
+	msg, err := Build(in)
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+
+	plain := msg.PlainText
+	payID := strings.Index(plain, "0400 000 000")
+	bank := strings.Index(plain, "BSB")
+	if payID < 0 || bank < 0 {
+		t.Fatalf("the body is missing a payment method (payid at %d, bank at %d):\n%s", payID, bank, plain)
+	}
+	if payID > bank {
+		t.Errorf("the PayID is printed after the bank details, but it is the primary method:\n%s", plain)
+	}
+	if !strings.Contains(plain, "PayID") {
+		t.Errorf("the PayID has no label, so a customer cannot tell what the number is:\n%s", plain)
+	}
+
+	// The HTML mirrors the order, because a client that renders HTML is the common case.
+	htmlBody := msg.HTML
+	if strings.Index(htmlBody, "0400 000 000") > strings.Index(htmlBody, "BSB") {
+		t.Errorf("the HTML part puts the PayID after the bank details:\n%s", htmlBody)
+	}
+}
+
+// TestPaymentBlockIsSuppressedWhenNothingIsConfigured: a heading with no details under it is
+// worse than no heading. The body must degrade to silence, not to an empty "Payment".
+func TestPaymentBlockIsSuppressedWhenNothingIsConfigured(t *testing.T) {
+	in := sampleInput()
+	in.Payment = PaymentDetails{}
+	msg, err := Build(in)
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	if strings.Contains(msg.PlainText, "Payment") {
+		t.Errorf("an unconfigured payment block still printed a heading:\n%s", msg.PlainText)
+	}
+	if strings.Contains(msg.HTML, "Payment") {
+		t.Error("the HTML part printed a Payment heading with nothing under it")
+	}
+}
+
 // TestBodyIsNotThePhishingTemplate is the negative half of F10.5: a body that only says
 // "see attached" is prohibited, and the prohibited features must be absent entirely.
 func TestBodyIsNotThePhishingTemplate(t *testing.T) {
@@ -567,8 +618,15 @@ func TestReminderTellsTheTruthAboutAPartialPayment(t *testing.T) {
 	}
 }
 
-// TestGSTCaptionFollowsTheRegistration keeps the body and the document in step (F5a).
-func TestGSTCaptionFollowsTheRegistration(t *testing.T) {
+// TestGSTCaptionIsOmittedWhenNotRegistered is the body's half of F5a, and it changed on
+// purpose. The document must still print "$0.00 — GST not collected" (F5a.2, enforced by
+// internal/pdf's tests); the email body no longer repeats it, because the PDF is one click
+// away and the note beside every emailed amount reads as a disclaimer on the figure rather
+// than a fact about it.
+//
+// What must NOT happen is the body claiming GST that was not collected, so that half of the
+// old test is kept and is the part that matters.
+func TestGSTCaptionIsOmittedWhenNotRegistered(t *testing.T) {
 	unregistered := sampleInput()
 	unregistered.GSTLine = "GST not collected"
 	msg, err := Build(unregistered)
@@ -576,11 +634,26 @@ func TestGSTCaptionFollowsTheRegistration(t *testing.T) {
 		t.Fatalf("Build() error = %v", err)
 	}
 	plain := string(decodeTransfer(t, mustPart(t, walkMIME(t, encoded(t, msg)), "text/plain")))
-	if !strings.Contains(plain, "GST not collected") {
-		t.Errorf("an unregistered business's body does not say GST was not collected:\n%s", plain)
+	if strings.Contains(plain, "GST not collected") {
+		t.Errorf("the body repeats the document's GST note; the attached PDF is where that belongs:\n%s", plain)
 	}
-	if strings.Contains(plain, "incl. GST (10%)") {
-		t.Error("an unregistered business's body claims GST at a rate")
+	if strings.Contains(strings.ToLower(plain), "incl. gst") {
+		t.Errorf("an unregistered business's body claims GST:\n%s", plain)
+	}
+	// The amount is still stated, and stated plainly: dropping the caption must not drop
+	// the figure a filter and a human both read.
+	if !strings.Contains(plain, "$1,210.00") {
+		t.Errorf("the body lost the amount along with the GST note:\n%s", plain)
+	}
+
+	// A registered business still says GST was included; that is a fact about the charge.
+	msg, err = Build(sampleInput())
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	plain = string(decodeTransfer(t, mustPart(t, walkMIME(t, encoded(t, msg)), "text/plain")))
+	if !strings.Contains(plain, "incl. GST") {
+		t.Errorf("a registered business's body does not state that GST was included:\n%s", plain)
 	}
 }
 

@@ -52,7 +52,10 @@ import (
 // themselves were always the stored ones; only their place on the page was wrong.
 // v5: a PO row in the invoice details block, printed only when the invoice carries a
 // purchase order (F4.1b). A document without one renders exactly as v4 did.
-const GeneratorVersion = 5
+// v6: PayID printed above the bank details in the payment block, because it is the
+// primary payment method (F9.4). A document with no PayID configured renders exactly as
+// v5 did.
+const GeneratorVersion = 6
 
 // Seller is the supplier identity printed at the top of the page (F9.4, F5a.3).
 // The ABN is always printed; it identifies the supplier whether or not it is
@@ -622,14 +625,16 @@ func (p *painter) payment() {
 
 	p.pdf.SetFont(fontFamily, "", 10)
 	p.pdf.SetTextColor(71, 85, 105)
+	// PayID first: it is the primary payment method (F9.4) and the email body leads with it,
+	// so the document and the email give the same instruction in the same order.
+	if d.Bank.PayID != "" {
+		p.pdf.CellFormat(p.contentWidth(), 13, cleanLine("PayID "+d.Bank.PayID), "", 1, "L", false, 0, "")
+	}
 	if d.Bank.AccountName != "" {
 		p.pdf.CellFormat(p.contentWidth(), 13, cleanLine(d.Bank.AccountName), "", 1, "L", false, 0, "")
 	}
 	if d.Bank.BSB != "" || d.Bank.AccountNo != "" {
 		p.pdf.CellFormat(p.contentWidth(), 13, cleanLine("BSB "+d.Bank.BSB+"   Account "+d.Bank.AccountNo), "", 1, "L", false, 0, "")
-	}
-	if d.Bank.PayID != "" {
-		p.pdf.CellFormat(p.contentWidth(), 13, cleanLine("PayID "+d.Bank.PayID), "", 1, "L", false, 0, "")
 	}
 	if d.Number != "" {
 		// The reference is the invoice number, so a payment can be matched to the

@@ -159,6 +159,12 @@ func TestLoadFromInvalidValues(t *testing.T) {
 		{"bsb not six digits", "CAFF_BSB", "1234"},
 		{"account no too short", "CAFF_ACCOUNT_NO", "1234"},
 		{"account no too long", "CAFF_ACCOUNT_NO", "12345678901"},
+		// A PayID is a phone number, an email address or an ABN, so its shape is not
+		// validated — but a value that would break the field it is printed in is.
+		{"payid with a newline", "CAFF_PAYID", "0400 000 000\nBSB 000-000"},
+		{"payid with a tab", "CAFF_PAYID", "0400\t000"},
+		{"payid with double spaces", "CAFF_PAYID", "0400  000"},
+		{"payid too long", "CAFF_PAYID", "0400000000040000000000400000000004000000000040000000000400000000004000000000"},
 		{"invoice template without seq", "CAFF_INVOICE_TEMPLATE", "INV-{year}"},
 		{"invoice template unknown placeholder", "CAFF_INVOICE_TEMPLATE", "INV-{year}-{n}"},
 		{"invoice start not a number", "CAFF_INVOICE_START", "one"},
@@ -239,6 +245,16 @@ func TestLoadFromOptionals(t *testing.T) {
 			check: func(t *testing.T, cfg Config) {
 				if cfg.Bank.PayID != "pay@example.com" {
 					t.Errorf("Bank.PayID = %q", cfg.Bank.PayID)
+				}
+			},
+		},
+		{
+			// The owner uses a phone number. Nothing may assume an email address.
+			name: "payid as a phone number",
+			env:  map[string]string{"CAFF_PAYID": "0466 321 234"},
+			check: func(t *testing.T, cfg Config) {
+				if cfg.Bank.PayID != "0466 321 234" {
+					t.Errorf("Bank.PayID = %q, want the phone number verbatim", cfg.Bank.PayID)
 				}
 			},
 		},
