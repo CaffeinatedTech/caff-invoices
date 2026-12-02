@@ -1,0 +1,101 @@
+name: Release
+
+# Publishes a public multi-arch image to GHCR on a v* tag.
+#
+# Each architecture is built on its own native runner. Emulating arm64 under QEMU
+# would work, but it is slow and it is a different toolchain from the one users
+# actually run; native is both faster and more faithful.
+#
+# The package is PUBLIC, so a cluster pulling it needs no imagePullSecrets. Note
+# that pushing to GHCR does NOT make it public — a package defaults to private and
+# must be flipped once, in Package settings → Change visibility. Until that is
+# done, anonymous pulls get 403 and it looks like a broken manifest.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          outputs: type=image,name=ghcr.io/caffeinatedtech/caff-invoices,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ strategy.job-index }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Stitch the per-arch images into one manifest list with the release tags.
+  merge:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create \
+            -t ghcr.io/caffeinatedtech/caff-invoices:${{ github.ref_name }} \
+            -t ghcr.io/caffeinatedtech/caff-invoices:latest \
+            -t ghcr.io/caffeinatedtech/caff-invoices:sha-${GITHUB_SHA::7} \
+            $(printf 'ghcr.io/caffeinatedtech/caff-invoices@sha256:%s ' *)
+
+      - name: Inspect manifest
+        run: docker buildx imagetools inspect ghcr.io/caffeinatedtech/caff-invoices:${{ github.ref_name }}
+
+      - name: Verify both architectures are present
+        run: |
+          set -euo pipefail
+          out="$(docker buildx imagetools inspect ghcr.io/caffeinatedtech/caff-invoices:${{ github.ref_name }})"
+          echo "$out"
+          for arch in amd64 arm64; do
+            echo "$out" | grep -q "linux/$arch" || { echo "linux/$arch missing from the manifest"; exit 1; }
+          done

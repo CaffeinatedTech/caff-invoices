@@ -1,0 +1,109 @@
+name: Docker
+
+# Builds the image and boots it against a fresh encrypted database. The point is
+# not the build — it is that the image *runs*: migrate creates a keyed database,
+# serve opens it, and /healthz (a decrypting read, F12.3) returns 200.
+#
+# That sequence is the one thing a Dockerfile review cannot prove by inspection,
+# and it is what a wrong base image, a missing CAFF_DATA_DIR, or a broken
+# entrypoint shows up as.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - go.mod
+      - go.sum
+      - "**/*.go"
+      - web/**
+      - .github/workflows/docker.yml
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/docker.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: caff-invoices:ci
+          build-args: VERSION=ci
+
+      - name: Smoke test (migrate, then serve, then healthz on an encrypted DB)
+        run: |
+          set -euo pipefail
+          # A throwaway key generated inside the runner. It is not a secret and it
+          # never leaves this job.
+          key="$(openssl rand -hex 32)"
+          name="caff-invoices-ci-$$"
+
+          echo "--- migrate ---"
+          docker run --rm --name "${name}-migrate" \
+            -v "${name}-data:/data" \
+            -e CAFF_DB_KEY="$key" \
+            -e CAFF_BASE_URL=http://localhost:18080 \
+            -e CAFF_BUSINESS_NAME='Acme Welding' \
+            -e CAFF_BUSINESS_ABN='12 345 678 901' \
+            -e CAFF_BUSINESS_ADDRESS='1 Example St, Exampletown NSW 2000' \
+            -e CAFF_BUSINESS_EMAIL='invoices@example.com' \
+            -e CAFF_BUSINESS_PHONE='0400 000 000' \
+            -e CAFF_BSB='000-000' \
+            -e CAFF_ACCOUNT_NO='000000' \
+            -e CAFF_ACCOUNT_NAME='Acme Welding' \
+            caff-invoices:ci migrate
+
+          echo "--- serve ---"
+          docker run -d --name "$name" -p 18080:8080 \
+            -v "${name}-data:/data" \
+            -e CAFF_DB_KEY="$key" \
+            -e CAFF_BASE_URL=http://localhost:18080 \
+            -e CAFF_BUSINESS_NAME='Acme Welding' \
+            -e CAFF_BUSINESS_ABN='12 345 678 901' \
+            -e CAFF_BUSINESS_ADDRESS='1 Example St, Exampletown NSW 2000' \
+            -e CAFF_BUSINESS_EMAIL='invoices@example.com' \
+            -e CAFF_BUSINESS_PHONE='0400 000 000' \
+            -e CAFF_BSB='000-000' \
+            -e CAFF_ACCOUNT_NO='000000' \
+            -e CAFF_ACCOUNT_NAME='Acme Welding' \
+            caff-invoices:ci serve
+
+          code=""
+          for _ in $(seq 1 30); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:18080/healthz || true)"
+            [ "$code" = "200" ] && break
+            sleep 1
+          done
+          docker logs "$name" || true
+          docker rm -f "$name" >/dev/null 2>&1 || true
+          docker volume rm "${name}-data" >/dev/null 2>&1 || true
+          test "$code" = "200" || { echo "healthz returned '$code', want 200"; exit 1; }
+
+      - name: The runtime image must have no shell
+        run: |
+          set -euo pipefail
+          if docker run --rm --entrypoint sh caff-invoices:ci -c true 2>/dev/null; then
+            echo "the image has a shell; the Dockerfile claims distroless/static"; exit 1
+          fi
+          echo "no shell, as expected"
+
+      - name: The binary must be static (no CGO, ADR-002)
+        run: |
+          set -euo pipefail
+          docker create --name probe caff-invoices:ci >/dev/null
+          docker cp probe:/caff-invoices /tmp/caff-invoices >/dev/null
+          docker rm probe >/dev/null
+          file /tmp/caff-invoices | tee /dev/stderr | grep -q "statically linked"

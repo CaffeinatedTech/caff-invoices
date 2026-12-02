@@ -30,7 +30,7 @@ RUN set -eu; \
 # module graph. `COPY go.mod go.sum ./` is correct from M1 on, when the first
 # real dependency (ncruces/go-sqlite3, ADR-002) brings a go.sum; before that the
 # wildcard form would fail the build outright, which is why this line and the
-# dependency land together (PROGRESS.md M1).
+# dependency land together.
 COPY go.mod go.sum ./
 RUN go mod download
 

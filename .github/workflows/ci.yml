@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The version comes from go.mod's `go` directive; pinning it here as well
+      # would be a second place to forget to bump.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+
+      # CGO_ENABLED=0 is not a build preference here, it is ADR-002: the whole
+      # stack must be pure Go, because the runtime image is distroless/static
+      # with no libc. A CGO build that passes locally and fails in the image is
+      # exactly what this catches.
+      - name: build
+        run: CGO_ENABLED=0 go build ./...
+
+      - name: vet
+        run: go vet ./...
+
+      # Offline by design: the SMTP transport is faked, the clock is injected,
+      # bank fixtures are synthetic. A test that needed the network would be a
+      # bug in the test, not something to wire up here.
+      - name: test
+        run: CGO_ENABLED=0 go test ./...
+
+      # Tailwind standalone CLI, pinned to the version the Dockerfile uses. The
+      # committed CSS is also embedded in the binary, so a template class added
+      # without regenerating app.css ships an unstyled page. The Makefile target
+      # degrades gracefully when the CLI is absent; here it is present.
+      - name: css-check
+        env:
+          TAILWIND_VERSION: v4.3.5
+        run: |
+          curl -fsSL -o /tmp/tailwindcss \
+            "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64"
+          chmod +x /tmp/tailwindcss
+          make css-check TAILWIND=/tmp/tailwindcss
