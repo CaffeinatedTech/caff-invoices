@@ -8,8 +8,9 @@ name: Docker
 # and it is what a wrong base image, a missing CAFF_DATA_DIR, or a broken
 # entrypoint shows up as.
 on:
+  # Both names, same reason as ci.yml: the default branch here is `master`.
   push:
-    branches: [main]
+    branches: [master, main]
     paths:
       - Dockerfile
       - .dockerignore

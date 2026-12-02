@@ -1,8 +1,12 @@
 name: CI
 
 on:
+  # Both names on purpose: this repo's default branch is `master`, but the
+  # sibling projects use `main`. A workflow that lists only `main` never runs on
+  # a push to `master` — and silently, because a workflow with no matching
+  # trigger is not an error.
   push:
-    branches: [main]
+    branches: [master, main]
   pull_request:
 
 permissions:
