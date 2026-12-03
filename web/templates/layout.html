@@ -11,6 +11,22 @@
   <title>{{.Title}} — caff-invoices</title>
   <link rel="stylesheet" href="/static/app.css">
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  {{/* Installable app (F12.10). The manifest is the only hard requirement — a
+       browser offers Install once it has a name, a start_url, a display mode and a
+       192px icon — and the icons are PNG because Chrome will not use an SVG for the
+       installed icon and iOS ignores it entirely. No service worker and no offline
+       cache: a stale invoice list is a wrong number, which is worse than an honest
+       network error. */}}
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
+  <meta name="theme-color" content="#0f172a">
+  {{/* iOS ignores the manifest's display mode, so the capability meta is the only
+       way to say "open without browser chrome" there; it is a constant so the page
+       does not vary with configuration. The icon label comes from the manifest's
+       short_name, which the launcher reads, rather than a second copy here — a name
+       in the head is a name the next screen would have to keep in step. */}}
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   {{/* HTMX injects a <style> element for its request indicators by default, which the
        CSP (style-src 'self', no 'unsafe-inline') blocks — measured in a real browser:
        a console error on every page load and a silently missing loading state. HTMX

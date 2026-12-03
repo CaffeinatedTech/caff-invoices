@@ -204,6 +204,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes(staticFS fs.FS) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /manifest.webmanifest", s.handleManifest)
 
 	mux.HandleFunc("GET /login", s.handleLoginPage)
 	mux.HandleFunc("POST /login", s.handleLogin)

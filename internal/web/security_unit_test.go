@@ -245,6 +245,7 @@ func TestIsPublicMatchesOnlyTheAllowList(t *testing.T) {
 		{http.MethodPost, "/login"},
 		{http.MethodGet, "/static/app.css"},
 		{http.MethodGet, "/static/htmx.min.js"},
+		{http.MethodGet, "/manifest.webmanifest"},
 		{http.MethodGet, "/favicon.ico"},
 	}
 	for _, p := range public {

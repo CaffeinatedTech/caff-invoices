@@ -25,7 +25,10 @@ import (
 //	GET  /healthz    a probe cannot log in, and it returns no data (F12.3)
 //	GET  /login      the login form, which is how a session is obtained
 //	POST /login      the submission itself
-//	GET  /static/*   CSS and the vendored HTMX file; public by definition
+//	GET  /static/*   CSS, the vendored HTMX file and the app icons; public by definition
+//	GET  /manifest.webmanifest  the install manifest; a browser fetches it
+//	                while deciding whether the page can be installed, which can be
+//	                before a session exists. It carries the business name and nothing else.
 //	GET  /favicon.ico a 404-shaped nicety, no data
 //
 // There is no /logout entry: logout is a POST with a CSRF token, so it requires a
@@ -45,6 +48,8 @@ var publicRoutes = []struct {
 	{http.MethodPost, "/login", true},
 	{http.MethodGet, "/static/", false},
 	{http.MethodHead, "/static/", false},
+	{http.MethodGet, "/manifest.webmanifest", true},
+	{http.MethodHead, "/manifest.webmanifest", true},
 	{http.MethodGet, "/favicon.ico", true},
 }
 

@@ -761,6 +761,27 @@ that screen's own reader rather than a second sum, so the two cannot disagree.
     business records kept for the ATO five-year requirement and live in `/data/blobs/`.
     The distinction is deliberate and documented: transient bank exports are deleted,
     business records are retained.
+- **F12.9** **No service worker and no offline cache**, ever. Installability and offline
+  caching are separate features in every browser, and only the first is wanted. A cache
+  here would show a stale invoice figure as current and could replay a POST as a duplicate
+  payment — the two failures this app exists to avoid. A test asserts no page registers one
+  and no worker script is served, so "finishing" the install work by adding a cache is a
+  red build rather than a plausible-looking improvement.
+- **F12.10** **The app is installable to a phone's home screen.** It is served over HTTPS
+  (which the Tailscale ingress supplies — a `*.ts.net` certificate is an ordinary HTTPS
+  origin to every browser, and nothing here is Tailscale-specific), so what is needed is a
+  manifest and icons: `GET /manifest.webmanifest` (public, because a browser fetches it
+  while deciding whether the page is installable, and it carries only the business name),
+  with `name`, `short_name`, `start_url: /`, `scope: /`, `display: standalone`, theme and
+  background colours, and **PNG** icons at 192 and 512 (`SVG` is refused by Chrome's
+  install icon and ignored by iOS). The shell links the manifest, an `apple-touch-icon`,
+  and the `apple-mobile-web-app-*` metas, because iOS ignores the manifest's display mode.
+  - **The service worker is the omission, not an unfinished task** (F12.9).
+  - **The manifest is cacheable** (`max-age=3600`): it is a function of configuration, which
+    changes at restart. The icons are static assets and are cached with them.
+  - **The install surface is not themed.** The manifest cannot carry a per-account colour,
+    so both `theme_color` and the page's `theme-color` meta are the light palette's chrome,
+    which matches the icon. The *page* still follows the account's Q9 choice.
 
 ## 6. Security requirements (non-functional, mandatory)
 
@@ -879,6 +900,7 @@ that screen's own reader rather than a second sum, so the two cannot disagree.
 | Quotes/estimates | Not requested. | Share the invoice document core. |
 | Multi-currency | Not needed. | Store `currency` from day one (already in F2/F4). |
 | 2FA mandatory | Single trusted user; keeps bootstrap simple. | TOTP is implemented optionally; flip to mandatory. |
+| Offline use / service worker | An offline invoice figure is a wrong figure and a cached POST is a duplicate payment (F12.9). | Never. The app installs to a home screen (F12.10) and needs the network to be right. |
 
 ## 9. Definition of done
 

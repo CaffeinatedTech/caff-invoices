@@ -25,7 +25,7 @@ var templatesFS embed.FS
 // also embeds static/README.md, which would then be publicly served at
 // /static/README.md. A provenance note is developer documentation, not an asset.
 //
-//go:embed static/*.js static/*.css static/*.svg
+//go:embed static/*.js static/*.css static/*.svg static/*.png
 var staticFS embed.FS
 
 // Renderer executes a page template inside the shared layout.
